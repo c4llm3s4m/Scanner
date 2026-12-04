@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer & inner radar rings -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z"
+        android:strokeWidth="2.0"
+        android:strokeColor="#FFFFFFFF" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,36 A18,18 0 1,1 53.99,36 Z"
+        android:strokeWidth="1.4"
+        android:strokeColor="#FFFFFFFF" />
+
+    <!-- Crosshairs -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M24,54 L84,54 M54,24 L54,84"
+        android:strokeWidth="1.1"
+        android:strokeColor="#FFFFFFFF" />
+
+    <!-- Sweep beam -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,54 L76.5,38"
+        android:strokeWidth="2.4"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round" />
+
+    <!-- Bullish & bearish candle silhouettes -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M36.5,60.5 h5 a0.8,0.8 0 0,1 0.8,0.8 v6.2 a0.8,0.8 0 0,1 -0.8,0.8 h-5 a0.8,0.8 0 0,1 -0.8,-0.8 v-6.2 a0.8,0.8 0 0,1 0.8,-0.8 z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M64.2,36 h5.6 a0.9,0.9 0 0,1 0.9,0.9 v8.4 a0.9,0.9 0 0,1 -0.9,0.9 h-5.6 a0.9,0.9 0 0,1 -0.9,-0.9 v-8.4 a0.9,0.9 0 0,1 0.9,-0.9 z" />
+
+    <!-- Center pivot -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M54,54m-3.0,0a3.0,3.0 0,1 1,6.0 0a3.0,3.0 0,1 1,-6.0 0" />
+</vector>

@@ -1,0 +1,654 @@
+package com.siam.perpradarscanner.ui.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.siam.perpradarscanner.data.engine.FlowConsensusEngine
+import com.siam.perpradarscanner.data.engine.OiFlowRegimeEngine
+import com.siam.perpradarscanner.data.engine.OrderFlowWyckoffEngine
+import com.siam.perpradarscanner.data.engine.ScannerEvaluator
+import com.siam.perpradarscanner.data.engine.SmpeEngine
+import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
+import com.siam.perpradarscanner.data.engine.UniverseResolver
+import com.siam.perpradarscanner.data.model.BearSubStage
+import com.siam.perpradarscanner.data.model.ExchangeSymbolInfo
+import com.siam.perpradarscanner.data.model.LimiterState
+import com.siam.perpradarscanner.data.model.RateLimitTelemetry
+import com.siam.perpradarscanner.data.model.ScanCadence
+import com.siam.perpradarscanner.data.model.ScannerFilter
+import com.siam.perpradarscanner.data.model.ScannerRowState
+import com.siam.perpradarscanner.data.model.SortColumn
+import com.siam.perpradarscanner.data.model.StageTransitionEvent
+import com.siam.perpradarscanner.data.model.SymbolDetailExtra
+import com.siam.perpradarscanner.data.model.SymbolSession
+import com.siam.perpradarscanner.data.model.Ticker24hrResponse
+import com.siam.perpradarscanner.data.model.UniversePreset
+import com.siam.perpradarscanner.data.network.BinanceFuturesClient
+import com.siam.perpradarscanner.data.pref.ScannerPreferences
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+
+data class ScannerUiState(
+    val timeframe: String = "5m",
+    val preset: UniversePreset = UniversePreset.TOP_20_VOL,
+    val cadence: ScanCadence = ScanCadence.SEC_45,
+    val pinnedSymbols: Set<String> = emptySet(),
+    val selectedFilter: ScannerFilter = ScannerFilter.ALL,
+    val sortColumn: SortColumn = SortColumn.TRADE,
+    val sortAscending: Boolean = false,
+    val isScanning: Boolean = false,
+    val scanProgressCompleted: Int = 0,
+    val scanProgressTotal: Int = 0,
+    val nextScanCountdownSec: Int = 0,
+    val lastScanCompletedAtMs: Long = 0L,
+    val lastError: String? = null,
+    val rateLimit: RateLimitTelemetry = RateLimitTelemetry(),
+    val rateLimitCountdownSec: Int = 0,
+    val allRows: List<ScannerRowState> = emptyList(),
+    val filteredRows: List<ScannerRowState> = emptyList(),
+    val filterCounts: Map<ScannerFilter, Int> = emptyMap(),
+    val earlyBullSpotlights: List<ScannerRowState> = emptyList(),
+    val earlyBearSpotlights: List<ScannerRowState> = emptyList(),
+    val transitionLog: List<StageTransitionEvent> = emptyList(),
+    val availableSymbols: List<ExchangeSymbolInfo> = emptyList(),
+    val selectedSymbolForDetail: String? = null,
+    val detailExtra: SymbolDetailExtra? = null,
+    val isDetailExtraLoading: Boolean = false,
+    val isPinDialogOpen: Boolean = false,
+    val isUniverseSheetOpen: Boolean = false,
+    val isTransitionLogExpanded: Boolean = false
+)
+
+class ScannerViewModel(application: Application) : AndroidViewModel(application) {
+
+    companion object {
+        private const val SESSION_STALE_MS = 15 * 60_000L
+        private const val MAX_TRANSITION_LOG = 100
+    }
+
+    private val prefs = ScannerPreferences(application)
+    private val client = BinanceFuturesClient()
+    private val rateLimiter = client.rateLimiter
+    private val sessions = ConcurrentHashMap<String, SymbolSession>()
+    private val rowCache = ConcurrentHashMap<String, ScannerRowState>()
+    private val hysteresisTracker = StageHysteresisTracker()
+
+    private var scanJob: Job? = null
+    private var detailExtraJob: Job? = null
+
+    private val _uiState = MutableStateFlow(
+        ScannerUiState(
+            timeframe = prefs.getTimeframe().let { if (it in listOf("5m", "15m", "1h")) it else "5m" },
+            preset = prefs.getPreset(),
+            cadence = prefs.getCadence(),
+            pinnedSymbols = prefs.getPinnedSymbols()
+        )
+    )
+    val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
+
+    init {
+        observeRateLimiter()
+        startCadenceTimerLoop()
+        triggerScanNow()
+    }
+
+    private fun observeRateLimiter() {
+        viewModelScope.launch {
+            rateLimiter.telemetry.collect { telemetry ->
+                val remainingSec = computePauseRemainingSec(telemetry)
+                _uiState.update { state ->
+                    state.copy(
+                        rateLimit = telemetry,
+                        rateLimitCountdownSec = remainingSec
+                    )
+                }
+            }
+        }
+    }
+
+    private fun startCadenceTimerLoop() {
+        viewModelScope.launch {
+            while (true) {
+                delay(1_000L)
+                rateLimiter.checkAndResetRolloverIfElapsed()
+                val telemetry = rateLimiter.telemetry.value
+                val pauseSec = computePauseRemainingSec(telemetry)
+                val current = _uiState.value
+
+                val nextCountdown = if (!current.isScanning &&
+                    current.cadence != ScanCadence.MANUAL &&
+                    pauseSec == 0
+                ) {
+                    if (current.nextScanCountdownSec <= 1) {
+                        triggerScanNow()
+                        current.cadence.seconds
+                    } else {
+                        current.nextScanCountdownSec - 1
+                    }
+                } else {
+                    current.nextScanCountdownSec
+                }
+
+                _uiState.update { state ->
+                    state.copy(
+                        rateLimit = telemetry,
+                        rateLimitCountdownSec = pauseSec,
+                        nextScanCountdownSec = nextCountdown
+                    )
+                }
+            }
+        }
+    }
+
+    private fun computePauseRemainingSec(telemetry: RateLimitTelemetry): Int {
+        if (telemetry.state != LimiterState.GLOBAL_PAUSE && telemetry.state != LimiterState.BACKOFF) {
+            return 0
+        }
+        val diffMs = telemetry.pauseUntilMs - System.currentTimeMillis()
+        return if (diffMs <= 0L) 0 else ((diffMs + 999L) / 1_000L).toInt()
+    }
+
+    fun triggerScanNow() {
+        if (scanJob?.isActive == true) return
+        val tl = rateLimiter.telemetry.value
+        if ((tl.state == LimiterState.GLOBAL_PAUSE || tl.state == LimiterState.BACKOFF) &&
+            System.currentTimeMillis() < tl.pauseUntilMs
+        ) {
+            return
+        }
+        launchScanCycle()
+    }
+
+    fun selectTimeframe(newTimeframe: String) {
+        if (newTimeframe !in listOf("5m", "15m", "1h")) return
+        if (_uiState.value.timeframe == newTimeframe) return
+
+        prefs.setTimeframe(newTimeframe)
+        scanJob?.cancel()
+        sessions.values.forEach { it.clearForTimeframeSwitch(newTimeframe) }
+        rowCache.clear()
+
+        _uiState.update { state ->
+            state.copy(
+                timeframe = newTimeframe,
+                isScanning = false,
+                scanProgressCompleted = 0,
+                scanProgressTotal = 0,
+                allRows = emptyList(),
+                filteredRows = emptyList(),
+                filterCounts = emptyMap(),
+                earlyBullSpotlights = emptyList(),
+                earlyBearSpotlights = emptyList()
+            )
+        }
+        launchScanCycle()
+    }
+
+    fun setUniverseSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isUniverseSheetOpen = open) }
+    }
+
+    fun selectPreset(preset: UniversePreset) {
+        if (_uiState.value.preset == preset) {
+            _uiState.update { it.copy(isUniverseSheetOpen = false) }
+            return
+        }
+        prefs.setPreset(preset)
+        scanJob?.cancel()
+        _uiState.update { state ->
+            state.copy(
+                preset = preset,
+                isUniverseSheetOpen = false,
+                isScanning = false
+            )
+        }
+        launchScanCycle()
+    }
+
+    fun selectCadence(cadence: ScanCadence) {
+        prefs.setCadence(cadence)
+        _uiState.update { state ->
+            state.copy(
+                cadence = cadence,
+                nextScanCountdownSec = if (cadence == ScanCadence.MANUAL) 0 else cadence.seconds
+            )
+        }
+    }
+
+    fun selectFilter(filter: ScannerFilter) {
+        _uiState.update { state ->
+            val next = state.copy(selectedFilter = filter)
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun toggleSort(column: SortColumn) {
+        _uiState.update { state ->
+            val ascending = if (state.sortColumn == column) {
+                !state.sortAscending
+            } else {
+                when (column) {
+                    SortColumn.SYMBOL -> true
+                    else -> false
+                }
+            }
+            val next = state.copy(sortColumn = column, sortAscending = ascending)
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun togglePinSymbol(symbol: String) {
+        val currentPinned = _uiState.value.pinnedSymbols
+        val updatedPinned = if (symbol in currentPinned) {
+            currentPinned - symbol
+        } else {
+            currentPinned + symbol
+        }
+        prefs.setPinnedSymbols(updatedPinned)
+
+        rowCache[symbol]?.let { existing ->
+            rowCache[symbol] = existing.copy(isPinned = symbol in updatedPinned)
+        }
+
+        _uiState.update { state ->
+            val updatedRows = state.allRows.map { row ->
+                if (row.symbol == symbol) row.copy(isPinned = symbol in updatedPinned) else row
+            }
+            val next = state.copy(
+                pinnedSymbols = updatedPinned,
+                allRows = updatedRows
+            )
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun pinSymbolFromDialog(symbol: String) {
+        val clean = symbol.trim().uppercase()
+        if (clean.isEmpty()) return
+        val currentPinned = _uiState.value.pinnedSymbols
+        if (clean !in currentPinned) {
+            val updatedPinned = currentPinned + clean
+            prefs.setPinnedSymbols(updatedPinned)
+            _uiState.update { state ->
+                val updatedRows = state.allRows.map { row ->
+                    if (row.symbol == clean) row.copy(isPinned = true) else row
+                }
+                recomputeDerivedLists(
+                    state.copy(
+                        pinnedSymbols = updatedPinned,
+                        allRows = updatedRows,
+                        isPinDialogOpen = false
+                    )
+                )
+            }
+            if (scanJob?.isActive != true) {
+                launchScanCycle()
+            }
+        } else {
+            _uiState.update { it.copy(isPinDialogOpen = false) }
+        }
+    }
+
+    fun setPinDialogOpen(open: Boolean) {
+        _uiState.update { it.copy(isPinDialogOpen = open) }
+        if (open && _uiState.value.availableSymbols.isEmpty()) {
+            viewModelScope.launch {
+                runCatching { client.getPerpetualUsdtSymbols() }
+                    .onSuccess { symbols ->
+                        _uiState.update { it.copy(availableSymbols = symbols) }
+                    }
+            }
+        }
+    }
+
+    fun toggleTransitionLogExpanded() {
+        _uiState.update { it.copy(isTransitionLogExpanded = !it.isTransitionLogExpanded) }
+    }
+
+    fun clearTransitionLog() {
+        _uiState.update { it.copy(transitionLog = emptyList()) }
+    }
+
+    fun openSymbolDetail(symbol: String) {
+        _uiState.update {
+            it.copy(
+                selectedSymbolForDetail = symbol,
+                detailExtra = null,
+                isDetailExtraLoading = true
+            )
+        }
+        detailExtraJob?.cancel()
+        detailExtraJob = viewModelScope.launch {
+            val tf = _uiState.value.timeframe
+            val extra = runCatching { client.fetchDetailExtras(symbol, tf) }.getOrNull()
+            _uiState.update { state ->
+                if (state.selectedSymbolForDetail == symbol) {
+                    state.copy(detailExtra = extra, isDetailExtraLoading = false)
+                } else {
+                    state
+                }
+            }
+        }
+    }
+
+    fun closeSymbolDetail() {
+        detailExtraJob?.cancel()
+        _uiState.update {
+            it.copy(
+                selectedSymbolForDetail = null,
+                detailExtra = null,
+                isDetailExtraLoading = false
+            )
+        }
+    }
+
+    private fun launchScanCycle() {
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            val tf = _uiState.value.timeframe
+            val preset = _uiState.value.preset
+            val pinned = _uiState.value.pinnedSymbols
+
+            _uiState.update {
+                it.copy(
+                    isScanning = true,
+                    scanProgressCompleted = 0,
+                    scanProgressTotal = 0,
+                    lastError = null
+                )
+            }
+
+            try {
+                val exchangeSymbols = client.getPerpetualUsdtSymbols()
+                val validSymbolSet = exchangeSymbols.map { it.symbol }.toHashSet()
+                val validPinned = pinned.filter { it in validSymbolSet }.sorted()
+
+                val tickerBySymbol: Map<String, Ticker24hrResponse>
+                val presetSymbols: List<String>
+
+                if (preset == UniversePreset.PINNED_ONLY) {
+                    tickerBySymbol = emptyMap()
+                    presetSymbols = emptyList()
+                } else {
+                    val tickers = client.fetchTickers24hr()
+                    tickerBySymbol = tickers.associateBy { it.symbol }
+                    val validTickers = tickers.filter { it.symbol in validSymbolSet }
+                    val premiumIndices = if (
+                        preset == UniversePreset.EXTREME_POS_FUNDING ||
+                        preset == UniversePreset.EXTREME_NEG_FUNDING
+                    ) {
+                        client.fetchAllPremiumIndex()
+                    } else {
+                        emptyList()
+                    }
+                    presetSymbols = UniverseResolver.resolvePresetSymbols(
+                        preset = preset,
+                        validTickers = validTickers,
+                        premiumIndices = premiumIndices
+                    )
+                }
+
+                val scanQueue = UniverseResolver.buildScanQueue(
+                    pinnedSymbols = pinned,
+                    validSymbolSet = validSymbolSet,
+                    presetSymbols = presetSymbols
+                )
+
+                _uiState.update {
+                    it.copy(
+                        availableSymbols = exchangeSymbols,
+                        scanProgressTotal = scanQueue.size
+                    )
+                }
+
+                // Prune stale unpinned sessions (> 15 minutes unseen)
+                val nowCutoff = System.currentTimeMillis() - SESSION_STALE_MS
+                val staleKeys = sessions.entries
+                    .filter { (sym, sess) -> sym !in validPinned && sess.lastSeenMs < nowCutoff }
+                    .map { it.key }
+                staleKeys.forEach { sym ->
+                    sessions.remove(sym)
+                    rowCache.remove(sym)
+                }
+
+                // Remove unpinned rows not in active scanQueue from visible list at cycle start?
+                // Keep existing rows while updating, then trim rows outside scanQueue at completion.
+                var completed = 0
+                val progressLock = Any()
+
+                coroutineScope {
+                    val jobs = scanQueue.map { sym ->
+                        launch {
+                            rateLimiter.withSymbolSlot {
+                                val stagger = rateLimiter.interSymbolStaggerMs()
+                                if (stagger > 0L) delay(stagger)
+
+                                val ticker = tickerBySymbol[sym]
+                                scanSingleSymbol(
+                                    symbol = sym,
+                                    timeframe = tf,
+                                    ticker = ticker,
+                                    isPinned = sym in _uiState.value.pinnedSymbols
+                                )
+                            }
+                            synchronized(progressLock) {
+                                completed++
+                            }
+                            _uiState.update { state ->
+                                val activeRows = scanQueue.mapNotNull { rowCache[it] }
+                                val next = state.copy(
+                                    scanProgressCompleted = completed,
+                                    allRows = activeRows
+                                )
+                                recomputeDerivedLists(next)
+                            }
+                        }
+                    }
+                    jobs.forEach { it.join() }
+                }
+
+                val finalQueueSet = scanQueue.toHashSet()
+                rowCache.keys.filter { it !in finalQueueSet }.forEach { rowCache.remove(it) }
+
+                val completedAt = System.currentTimeMillis()
+                _uiState.update { state ->
+                    val finalRows = scanQueue.mapNotNull { rowCache[it] }
+                    val cadenceSec = state.cadence.seconds
+                    recomputeDerivedLists(
+                        state.copy(
+                            isScanning = false,
+                            lastScanCompletedAtMs = completedAt,
+                            nextScanCountdownSec = if (state.cadence == ScanCadence.MANUAL) 0 else cadenceSec,
+                            allRows = finalRows
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update { state ->
+                    val cadenceSec = state.cadence.seconds
+                    state.copy(
+                        isScanning = false,
+                        lastError = t.message ?: "Scan error",
+                        nextScanCountdownSec = if (state.cadence == ScanCadence.MANUAL) 0 else cadenceSec
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun scanSingleSymbol(
+        symbol: String,
+        timeframe: String,
+        ticker: Ticker24hrResponse?,
+        isPinned: Boolean
+    ) {
+        val bundle = runCatching { client.fetchSymbolTelemetry(symbol, timeframe) }.getOrNull() ?: return
+        val nowMs = System.currentTimeMillis()
+        val livePrice = bundle.premiumIndex?.markPriceDouble?.takeIf { it > 0.0 }
+            ?: ticker?.lastPriceDouble?.takeIf { it > 0.0 }
+            ?: bundle.klines.lastOrNull()?.close
+            ?: 0.0
+
+        val session = sessions.getOrPut(symbol) { SymbolSession(symbol) }
+        session.updateTelemetry(
+            timeframe = timeframe,
+            livePrice = livePrice,
+            quoteVolume24h = ticker?.quoteVolumeDouble ?: session.quoteVolume24h,
+            priceChange24hPct = ticker?.priceChangePercentDouble ?: session.priceChange24hPct,
+            premiumIndex = bundle.premiumIndex,
+            openInterestHist = bundle.openInterestHist,
+            globalLongShort = bundle.globalLongShort,
+            topTraderPosition = bundle.topTraderPosition,
+            klines = bundle.klines,
+            nowMs = nowMs
+        )
+
+        // Run exact PerpRadar V5 engines in order
+        val smpeState = SmpeEngine.evaluate(session, nowMs)
+        val ofState = OrderFlowWyckoffEngine.evaluate(session, timeframe)
+        OiFlowRegimeEngine.seedAndAppendLiveSnapshot(
+            session = session,
+            liveOi = bundle.liveOpenInterest?.openInterestDouble,
+            nowMs = nowMs
+        )
+        val oiState = OiFlowRegimeEngine.evaluate(
+            session = session,
+            timeframe = timeframe,
+            smpeState = smpeState,
+            ofState = ofState,
+            nowMs = nowMs
+        )
+        val card8 = FlowConsensusEngine.evaluate(
+            session = session,
+            smpeState = smpeState,
+            oiState = oiState,
+            ofState = ofState,
+            timeframe = timeframe
+        )
+
+        val (row, transition) = ScannerEvaluator.buildRowState(
+            symbol = symbol,
+            timeframe = timeframe,
+            livePrice = livePrice,
+            priceChange24hPct = session.priceChange24hPct,
+            quoteVolume24h = session.quoteVolume24h,
+            isPinned = isPinned,
+            card3 = smpeState,
+            card6 = oiState,
+            card7 = ofState,
+            card8 = card8,
+            hysteresisTracker = hysteresisTracker,
+            nowMs = nowMs
+        )
+
+        rowCache[symbol] = row
+        if (transition != null) {
+            _uiState.update { state ->
+                val updatedLog = (listOf(transition) + state.transitionLog).take(MAX_TRANSITION_LOG)
+                state.copy(transitionLog = updatedLog)
+            }
+        }
+    }
+
+
+
+    private fun recomputeDerivedLists(state: ScannerUiState): ScannerUiState {
+        val rows = state.allRows
+
+        val counts = ScannerFilter.entries.associateWith { filter ->
+            rows.count { matchesFilter(it, filter) }
+        }
+
+        val filtered = rows.filter { matchesFilter(it, state.selectedFilter) }
+        val sorted = sortRows(filtered, state.sortColumn, state.sortAscending)
+
+        val bullSpotlights = rows
+            .filter { it.confirmedStage == "EARLY BULL" }
+            .sortedWith(
+                compareByDescending<ScannerRowState> { it.cleanBullChecklist.isClean }
+                    .thenByDescending { it.card8.tradeabilityScore }
+                    .thenByDescending { it.card8.structuralDirectionScore }
+            )
+
+        val bearSpotlights = rows
+            .filter {
+                it.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
+                    it.confirmedBearSubStage == BearSubStage.EARLY_BEAR
+            }
+            .sortedWith(
+                compareByDescending<ScannerRowState> { it.cleanBearChecklist.isClean }
+                    .thenByDescending { it.card8.tradeabilityScore }
+                    .thenBy { it.card8.structuralDirectionScore }
+            )
+
+        return state.copy(
+            filteredRows = sorted,
+            filterCounts = counts,
+            earlyBullSpotlights = bullSpotlights,
+            earlyBearSpotlights = bearSpotlights
+        )
+    }
+
+    private fun matchesFilter(row: ScannerRowState, filter: ScannerFilter): Boolean = when (filter) {
+        ScannerFilter.ALL -> true
+        ScannerFilter.PINNED_ONLY -> row.isPinned
+        ScannerFilter.EARLY_BULL_ONLY -> row.confirmedStage == "EARLY BULL"
+        ScannerFilter.CLEAN_EARLY_BULL -> row.cleanBullChecklist.isClean
+        ScannerFilter.NEAR_EARLY_BULL -> row.isNearEarlyBull
+        ScannerFilter.EARLY_BEAR_ONLY ->
+            row.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
+                row.card8.crowdingRiskScore < 40
+        ScannerFilter.CLEAN_EARLY_BEAR -> row.cleanBearChecklist.isClean
+        ScannerFilter.HIGH_TRADEABILITY -> row.card8.tradeabilityScore >= 61
+    }
+
+    private fun sortRows(
+        rows: List<ScannerRowState>,
+        column: SortColumn,
+        ascending: Boolean
+    ): List<ScannerRowState> {
+        val comparator = when (column) {
+            SortColumn.PIN -> compareBy<ScannerRowState> { it.isPinned }
+                .thenBy { it.card8.tradeabilityScore }
+            SortColumn.SYMBOL -> compareBy<ScannerRowState> { it.symbol }
+            SortColumn.PRICE -> compareBy<ScannerRowState> { it.livePrice }
+            SortColumn.STAGE -> compareBy<ScannerRowState> { stageSortRank(it) }
+                .thenBy { it.card8.tradeabilityScore }
+            SortColumn.STRUCT -> compareBy<ScannerRowState> { it.card8.structuralDirectionScore }
+            SortColumn.TACT -> compareBy<ScannerRowState> { it.card8.tacticalDirectionScore }
+            SortColumn.INV -> compareBy<ScannerRowState> { it.card8.inventoryScore }
+            SortColumn.CROWD -> compareBy<ScannerRowState> { it.card8.crowdingRiskScore }
+            SortColumn.TRADE -> compareBy<ScannerRowState> { it.card8.tradeabilityScore }
+            SortColumn.OI_DELTA -> compareBy<ScannerRowState> { it.card6.oiDeltaPercent }
+            SortColumn.EFFORT -> compareBy<ScannerRowState> { it.card7.debugState.effortRatio }
+        }
+        return if (ascending) rows.sortedWith(comparator) else rows.sortedWith(comparator.reversed())
+    }
+
+    private fun stageSortRank(row: ScannerRowState): Int = when (row.confirmedStage) {
+        "EARLY BULL" -> 8
+        "ESTABLISHED BULL" -> 7
+        "EARLY / ESTABLISHED BEAR" -> if (row.confirmedBearSubStage == BearSubStage.EARLY_BEAR) 6 else 5
+        "LATE-STAGE BULL" -> 4
+        "LATE-STAGE BEAR / SQUEEZE RISK" -> 3
+        "DISTRIBUTION" -> 2
+        "BULL EXHAUSTION" -> 1
+        else -> 0
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        scanJob?.cancel()
+        detailExtraJob?.cancel()
+    }
+}

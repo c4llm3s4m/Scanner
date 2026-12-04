@@ -1,0 +1,209 @@
+package com.siam.perpradarscanner.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.siam.perpradarscanner.ui.components.FilterChipsRow
+import com.siam.perpradarscanner.ui.components.PinSymbolDialog
+import com.siam.perpradarscanner.ui.components.ScannerTableHeader
+import com.siam.perpradarscanner.ui.components.ScannerTableRow
+import com.siam.perpradarscanner.ui.components.SpotlightCardsRow
+import com.siam.perpradarscanner.ui.components.SymbolDetailSheet
+import com.siam.perpradarscanner.ui.components.TopControlBar
+import com.siam.perpradarscanner.ui.components.TransitionLogPanel
+import com.siam.perpradarscanner.ui.components.UniverseSelectorSheet
+import com.siam.perpradarscanner.ui.theme.AccentBlue
+import com.siam.perpradarscanner.ui.theme.AppBackground
+import com.siam.perpradarscanner.ui.theme.DebugPanelBg
+import com.siam.perpradarscanner.ui.theme.ElevatedBorder
+import com.siam.perpradarscanner.ui.theme.GrayText
+import com.siam.perpradarscanner.ui.viewmodel.ScannerViewModel
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun ScannerScreen(
+    viewModel: ScannerViewModel,
+    modifier: Modifier = Modifier
+) {
+    val state by viewModel.uiState.collectAsState()
+    val tableHorizontalScroll = rememberScrollState()
+
+    val selectedDetailRow = state.selectedSymbolForDetail?.let { sym ->
+        state.allRows.firstOrNull { it.symbol == sym }
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = AppBackground,
+        contentWindowInsets = WindowInsets.safeDrawing
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(AppBackground)
+                .padding(innerPadding),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item(key = "top_control_bar") {
+                TopControlBar(
+                    timeframe = state.timeframe,
+                    preset = state.preset,
+                    cadence = state.cadence,
+                    isScanning = state.isScanning,
+                    scanCompleted = state.scanProgressCompleted,
+                    scanTotal = state.scanProgressTotal,
+                    nextScanCountdownSec = state.nextScanCountdownSec,
+                    rateLimit = state.rateLimit,
+                    rateLimitCountdownSec = state.rateLimitCountdownSec,
+                    pinnedCount = state.pinnedSymbols.size,
+                    lastError = state.lastError,
+                    onSelectTimeframe = viewModel::selectTimeframe,
+                    onOpenUniverseSheet = { viewModel.setUniverseSheetOpen(true) },
+                    onSelectCadence = viewModel::selectCadence,
+                    onOpenPinDialog = { viewModel.setPinDialogOpen(true) },
+                    onScanNow = viewModel::triggerScanNow
+                )
+            }
+
+            item(key = "filter_chips") {
+                FilterChipsRow(
+                    selectedFilter = state.selectedFilter,
+                    filterCounts = state.filterCounts,
+                    onSelectFilter = viewModel::selectFilter
+                )
+            }
+
+            item(key = "spotlights") {
+                SpotlightCardsRow(
+                    timeframe = state.timeframe,
+                    bullSpotlights = state.earlyBullSpotlights,
+                    bearSpotlights = state.earlyBearSpotlights,
+                    onTogglePin = viewModel::togglePinSymbol,
+                    onSelectRow = { row -> viewModel.openSymbolDetail(row.symbol) }
+                )
+            }
+
+            stickyHeader(key = "scanner_table_header") {
+                Surface(
+                    color = DebugPanelBg,
+                    shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp),
+                    border = BorderStroke(1.dp, ElevatedBorder)
+                ) {
+                    ScannerTableHeader(
+                        sortColumn = state.sortColumn,
+                        sortAscending = state.sortAscending,
+                        horizontalScrollState = tableHorizontalScroll,
+                        onToggleSort = viewModel::toggleSort
+                    )
+                }
+            }
+
+            if (state.filteredRows.isEmpty()) {
+                item(key = "empty_table") {
+                    Surface(
+                        color = DebugPanelBg,
+                        shape = RoundedCornerShape(bottomStart = 10.dp, bottomEnd = 10.dp),
+                        border = BorderStroke(1.dp, ElevatedBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 28.dp, horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (state.isScanning && state.allRows.isEmpty()) {
+                                CircularProgressIndicator(color = AccentBlue)
+                            } else {
+                                Text(
+                                    text = if (state.allRows.isEmpty()) {
+                                        "No symbols scanned yet — tap Scan Now or wait for cycle completion."
+                                    } else {
+                                        "No symbols match filter \"${state.selectedFilter.label}\"."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = GrayText
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                items(
+                    items = state.filteredRows,
+                    key = { it.symbol }
+                ) { row ->
+                    ScannerTableRow(
+                        row = row,
+                        horizontalScrollState = tableHorizontalScroll,
+                        onTogglePin = viewModel::togglePinSymbol,
+                        onClick = { viewModel.openSymbolDetail(row.symbol) }
+                    )
+                }
+            }
+
+            item(key = "transition_log") {
+                TransitionLogPanel(
+                    events = state.transitionLog,
+                    expanded = state.isTransitionLogExpanded,
+                    onToggleExpanded = viewModel::toggleTransitionLogExpanded,
+                    onClearLog = viewModel::clearTransitionLog,
+                    onSelectSymbol = viewModel::openSymbolDetail
+                )
+            }
+        }
+    }
+
+    if (state.isPinDialogOpen) {
+        PinSymbolDialog(
+            availableSymbols = state.availableSymbols,
+            pinnedSymbols = state.pinnedSymbols,
+            onTogglePin = viewModel::togglePinSymbol,
+            onAddCustomSymbol = viewModel::pinSymbolFromDialog,
+            onDismiss = { viewModel.setPinDialogOpen(false) }
+        )
+    }
+
+    if (state.isUniverseSheetOpen) {
+        UniverseSelectorSheet(
+            activeUniverse = state.preset,
+            pinnedCount = state.pinnedSymbols.size,
+            onSelectUniverse = viewModel::selectPreset,
+            onDismiss = { viewModel.setUniverseSheetOpen(false) }
+        )
+    }
+
+    if (selectedDetailRow != null) {
+        SymbolDetailSheet(
+            row = selectedDetailRow,
+            detailExtra = state.detailExtra,
+            isExtraLoading = state.isDetailExtraLoading,
+            onTogglePin = viewModel::togglePinSymbol,
+            onDismiss = viewModel::closeSymbolDetail
+        )
+    }
+}

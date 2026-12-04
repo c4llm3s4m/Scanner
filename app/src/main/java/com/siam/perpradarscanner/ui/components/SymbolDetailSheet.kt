@@ -1,0 +1,504 @@
+package com.siam.perpradarscanner.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Cancel
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
+import com.siam.perpradarscanner.data.model.BearSubStage
+import com.siam.perpradarscanner.data.model.CleanGateChecklist
+import com.siam.perpradarscanner.data.model.ScannerRowState
+import com.siam.perpradarscanner.data.model.SymbolDetailExtra
+import com.siam.perpradarscanner.ui.theme.AccentBlue
+import com.siam.perpradarscanner.ui.theme.CardBackground
+import com.siam.perpradarscanner.ui.theme.CoralNegative
+import com.siam.perpradarscanner.ui.theme.DebugPanelBg
+import com.siam.perpradarscanner.ui.theme.ElevatedBorder
+import com.siam.perpradarscanner.ui.theme.GoldNeutral
+import com.siam.perpradarscanner.ui.theme.GrayText
+import com.siam.perpradarscanner.ui.theme.GreenPositive
+import com.siam.perpradarscanner.ui.theme.LightText
+import com.siam.perpradarscanner.ui.theme.TabularStyle
+import java.util.Locale
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun SymbolDetailSheet(
+    row: ScannerRowState,
+    detailExtra: SymbolDetailExtra?,
+    isExtraLoading: Boolean,
+    onTogglePin: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        sheetMaxWidth = 880.dp,
+        containerColor = DebugPanelBg,
+        contentColor = LightText
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(onClick = { onTogglePin(row.symbol) }, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = if (row.isPinned) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                            contentDescription = "Pin",
+                            tint = if (row.isPinned) GoldNeutral else GrayText
+                        )
+                    }
+                    Column {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "${row.symbol} (${row.timeframe})",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = LightText
+                            )
+                            Text(
+                                text = TelemetryFormat.price(row.livePrice),
+                                style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                                color = LightText
+                            )
+                        }
+                        Text(
+                            text = "24h Vol ${TelemetryFormat.compactUsd(row.quoteVolume24h)} • 24h ${TelemetryFormat.signedPct(row.priceChange24hPct)}",
+                            style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                            color = GrayText
+                        )
+                    }
+                }
+
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close",
+                        tint = GrayText
+                    )
+                }
+            }
+
+            // Stage, Consensus, Intent & Market Summary
+            val stageColor = TelemetryFormat.stageColor(row.confirmedStage, row.confirmedBearSubStage)
+            val stageDisplay = TelemetryFormat.stageDisplayName(row.confirmedStage, row.confirmedBearSubStage)
+            Surface(
+                color = CardBackground,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, stageColor.copy(alpha = 0.5f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        DetailPill("STAGE: $stageDisplay", stageColor)
+                        if (row.pendingStage != null) {
+                            val pendText = StageHysteresisTracker.formatStageLabel(
+                                row.pendingStage,
+                                row.pendingBearSubStage ?: BearSubStage.NONE
+                            )
+                            DetailPill("PENDING: $pendText (${row.pendingCount}/2)", GoldNeutral)
+                        }
+                        DetailPill("CONSENSUS: ${row.card8.consensusState}", Color(row.card8.consensusColorHex))
+                        DetailPill("INTENT: ${row.card8.intentState}", Color(row.card8.intentColorHex))
+                        DetailPill(
+                            "CONFIDENCE: ${row.card8.totalConfidence}% (${row.card8.confidenceLabel})",
+                            AccentBlue
+                        )
+                        DetailPill(
+                            "CONVICTION: ${row.card8.tradeConviction}",
+                            TelemetryFormat.tradeabilityColor(row.card8.tradeabilityTier)
+                        )
+                    }
+
+                    Text(
+                        text = row.card8.marketStateSummary.headline,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = LightText,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = row.card8.marketStateSummary.expectedBehavior,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = GrayText
+                    )
+                    Text(
+                        text = "Intent: ${row.card8.intentDescription}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(row.card8.intentColorHex)
+                    )
+                    Text(
+                        text = row.card8.narrative,
+                        style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                        color = LightText.copy(alpha = 0.85f)
+                    )
+                }
+            }
+
+            // 3-Gate Checklists (Clean Early Bull & Clean Early Bear)
+            Text(
+                text = "CLEAN SETUP 3-GATE CHECKLISTS",
+                style = MaterialTheme.typography.titleMedium,
+                color = LightText,
+                fontWeight = FontWeight.Bold
+            )
+
+            val highlightBull = row.card8.structuralDirectionScore >= 50
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                if (maxWidth >= 600.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        GateChecklistCard(
+                            title = "CLEAN EARLY BULL",
+                            checklist = row.cleanBullChecklist,
+                            accent = GreenPositive,
+                            highlighted = highlightBull,
+                            modifier = Modifier.weight(1f)
+                        )
+                        GateChecklistCard(
+                            title = "CLEAN EARLY BEAR",
+                            checklist = row.cleanBearChecklist,
+                            accent = CoralNegative,
+                            highlighted = !highlightBull,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        GateChecklistCard(
+                            title = "CLEAN EARLY BULL",
+                            checklist = row.cleanBullChecklist,
+                            accent = GreenPositive,
+                            highlighted = highlightBull,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        GateChecklistCard(
+                            title = "CLEAN EARLY BEAR",
+                            checklist = row.cleanBearChecklist,
+                            accent = CoralNegative,
+                            highlighted = !highlightBull,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            // Exact Card 8 Point-by-Point Breakdown
+            Text(
+                text = "CARD 8 V5 POINT-BY-POINT BREAKDOWN",
+                style = MaterialTheme.typography.titleMedium,
+                color = LightText,
+                fontWeight = FontWeight.Bold
+            )
+
+            val b = row.card8.breakdown
+            Surface(
+                color = CardBackground,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ElevatedBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    BreakdownRow(
+                        title = "Structural Direction (${b.structuralDirectionScore} • ${row.card8.structuralDirectionLabel})",
+                        formula = "50 base ${fmtPts(b.smpeRegimePts)} SMPE Regime ${fmtPts(b.smpeDomPts)} SMPE Dom " +
+                            "${fmtPts(b.cvdTrendPts)} CVD Trend ${fmtPts(b.whalePosPts)} Whale Pos = ${b.rawStructuralScore}" +
+                            if (b.decayPts > 0) " | Decay: -${b.decayPts} (${b.counterFlowBars} counter bars) -> ${b.structuralDirectionScore}" else "",
+                        color = TelemetryFormat.directionScoreColor(b.structuralDirectionScore)
+                    )
+                    HorizontalDivider(color = ElevatedBorder)
+                    BreakdownRow(
+                        title = "Flow Score (${b.rawFlowScore} • ${row.card8.flowLabel})",
+                        formula = "50 base ${fmtPts(b.flowRegimePts)} Flow Regime ${fmtPts(b.flowEffPts)} Flow Eff " +
+                            "${fmtPts(b.dirEffBiasPts)} Dir Eff ${fmtPts(b.persistencePts)} Persist " +
+                            "${fmtPts(b.momentumPts)} Momentum = ${b.rawFlowScore}",
+                        color = TelemetryFormat.directionScoreColor(b.rawFlowScore)
+                    )
+                    HorizontalDivider(color = ElevatedBorder)
+                    BreakdownRow(
+                        title = "Tactical Direction (${b.rawTacticalScore} • ${row.card8.tacticalDirectionLabel})",
+                        formula = "50 base ${fmtPts(b.flowDevPts)} Flow Dev ${fmtPts(b.oiRegimePts)} OI Regime " +
+                            "${fmtPts(b.momentumPts)} Momentum = ${b.rawTacticalScore}",
+                        color = TelemetryFormat.directionScoreColor(b.rawTacticalScore)
+                    )
+                    HorizontalDivider(color = ElevatedBorder)
+                    BreakdownRow(
+                        title = "Inventory Score (${b.inventoryScore} • ${row.card8.inventoryLabel})",
+                        formula = "50 base ${fmtPts(b.capDeltaPts)} CapΔ ${fmtPts(b.oi20RegimePts)} OI20 " +
+                            "${fmtPts(b.whaleAlignPts)} Whale Align = ${b.inventoryScore} | " +
+                            "LongΔ ${TelemetryFormat.signedPct(b.longCapitalDeltaPct)}, ShortΔ ${TelemetryFormat.signedPct(b.shortCapitalDeltaPct)}",
+                        color = TelemetryFormat.directionScoreColor(b.inventoryScore)
+                    )
+                    HorizontalDivider(color = ElevatedBorder)
+                    BreakdownRow(
+                        title = "Crowding Risk (${b.crowdingRiskScore} • ${row.card8.crowdingRiskLabel} • Side: ${b.crowdingSide})",
+                        formula = "${b.fundingMagPts} Funding (${"%.4f".format(Locale.US, b.fundingRatePct)}%) " +
+                            "+ ${b.basisAlignPts} Basis (${"%.3f".format(Locale.US, b.markIndexBasisPct)}%) " +
+                            "+ ${b.skewAlignPts} Global L/S (${"%.2f".format(Locale.US, b.globalLsRatio)}) " +
+                            "+ ${b.oiDivergencePts} OI Div/Lev (${b.leverageScore}) = ${b.crowdingRiskScore}",
+                        color = TelemetryFormat.crowdingColor(b.crowdingRiskScore)
+                    )
+                    HorizontalDivider(color = ElevatedBorder)
+                    val multStr = if (b.isAlignedWithCrowding) "0.28x aligned" else "0.15x counter"
+                    BreakdownRow(
+                        title = "Tradeability (${b.tradeabilityScore} • ${b.tradeabilityTier})",
+                        formula = "Edge ${"%.1f".format(Locale.US, b.directionalEdge)} " +
+                            "- Crowding ${"%.1f".format(Locale.US, b.crowdingDeduction)} ($multStr) " +
+                            "+ Floor ${b.structuralFloor} = ${b.tradeabilityScore}",
+                        color = TelemetryFormat.tradeabilityColor(b.tradeabilityTier)
+                    )
+                }
+            }
+
+            // Upstream Card Summaries
+            Text(
+                text = "UPSTREAM ENGINE SUMMARIES",
+                style = MaterialTheme.typography.titleMedium,
+                color = LightText,
+                fontWeight = FontWeight.Bold
+            )
+
+            Surface(
+                color = CardBackground,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ElevatedBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val c3 = row.card3
+                    BreakdownRow(
+                        title = "Card 3 • SMPE (${c3.regimeLabel} • ${c3.dominanceLabel})",
+                        formula = "CapRatio ${"%.2f".format(Locale.US, c3.capitalRatio)}x | " +
+                            "Notional OI ${TelemetryFormat.compactUsd(c3.totalNotionalOI)} | " +
+                            "Net Inv ${TelemetryFormat.compactUsd(c3.netInventory)} | " +
+                            "LongΔ ${TelemetryFormat.signedPct(c3.longCapitalDeltaPct)} ShortΔ ${TelemetryFormat.signedPct(c3.shortCapitalDeltaPct)}",
+                        color = Color(c3.regimeColorHex)
+                    )
+                    HorizontalDivider(color = ElevatedBorder)
+                    val c6 = row.card6
+                    val exitInfo = if (c6.exitClassification.isApplicable) {
+                        " | Exit: ${c6.exitClassification.classification} (${c6.exitClassification.confidencePct}%, V=${c6.exitClassification.violenceScore})"
+                    } else {
+                        ""
+                    }
+                    BreakdownRow(
+                        title = "Card 6 • OI Flow (${c6.activeRegime} • ${c6.strengthLevel} • ${c6.cvdConfirmation})",
+                        formula = "OI Δ ${TelemetryFormat.signedPct(c6.oiDeltaPercent)} | " +
+                            "Price Δ ${TelemetryFormat.signedPct(c6.priceDeltaPct)} | " +
+                            "20b: ${c6.oiRegime20} (${TelemetryFormat.signedPct(c6.oiDelta20Pct)}) | " +
+                            "Lev ${c6.leverageScore} (${c6.leverageEnvironment})$exitInfo",
+                        color = Color(c6.activeRegimeColorHex)
+                    )
+                    HorizontalDivider(color = ElevatedBorder)
+                    val c7 = row.card7
+                    BreakdownRow(
+                        title = "Card 7 • Wyckoff V3.5 (${c7.activeRegime} • ${c7.persistenceLabel})",
+                        formula = "Delta ${TelemetryFormat.signedPct(c7.deltaPct)} | " +
+                            "Effort ${TelemetryFormat.effort(c7.debugState.effortRatio)} | " +
+                            "FlowEff ${"%.3f".format(Locale.US, c7.debugState.flowEfficiency)} (${c7.debugState.flowEffLabel}) | " +
+                            "${c7.momentumLabel} | 20w Bull Conv ${c7.convictionBullPct}%",
+                        color = Color(c7.activeRegimeColorHex)
+                    )
+
+                    if (isExtraLoading) {
+                        HorizontalDivider(color = ElevatedBorder)
+                        Text(
+                            text = "Fetching optional Taker L/S & Top Account ratios...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GrayText
+                        )
+                    } else if (detailExtra != null &&
+                        (detailExtra.takerBuySellRatio != null || detailExtra.topAccountRatio != null)
+                    ) {
+                        HorizontalDivider(color = ElevatedBorder)
+                        val takerStr = detailExtra.takerBuySellRatio?.let { "%.3f".format(Locale.US, it) } ?: "N/A"
+                        val topAccStr = detailExtra.topAccountRatio?.let { "%.3f".format(Locale.US, it) } ?: "N/A"
+                        BreakdownRow(
+                            title = "Supplemental Binance Ratios (${row.timeframe})",
+                            formula = "Taker Buy/Sell Ratio: $takerStr | Top Trader Account L/S Ratio: $topAccStr",
+                            color = AccentBlue
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun GateChecklistCard(
+    title: String,
+    checklist: CleanGateChecklist,
+    accent: Color,
+    highlighted: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        color = CardBackground,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(
+            width = if (highlighted) 1.5.dp else 1.dp,
+            color = if (checklist.isClean) accent else if (highlighted) accent.copy(alpha = 0.5f) else ElevatedBorder
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent,
+                    fontWeight = FontWeight.Bold
+                )
+                DetailPill(
+                    text = if (checklist.isClean) "ALL 3 GATES PASSED" else "INCOMPLETE",
+                    color = if (checklist.isClean) accent else GrayText
+                )
+            }
+
+            checklist.gates.forEach { gate ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = if (gate.passed) Icons.Filled.CheckCircle else Icons.Outlined.Cancel,
+                        contentDescription = if (gate.passed) "Passed" else "Failed",
+                        tint = if (gate.passed) GreenPositive else CoralNegative,
+                        modifier = Modifier
+                            .padding(top = 1.dp)
+                            .size(16.dp)
+                    )
+                    Column {
+                        Text(
+                            text = gate.label,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = LightText,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = gate.detail,
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            color = GrayText
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BreakdownRow(
+    title: String,
+    formula: String,
+    color: Color
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyMedium,
+            color = color,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = formula,
+            style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+            color = LightText.copy(alpha = 0.85f)
+        )
+    }
+}
+
+@Composable
+private fun DetailPill(text: String, color: Color) {
+    Surface(
+        color = color.copy(alpha = 0.16f),
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.55f))
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = color,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+        )
+    }
+}
+
+private fun fmtPts(pts: Int): String = if (pts >= 0) "+$pts" else "$pts"
