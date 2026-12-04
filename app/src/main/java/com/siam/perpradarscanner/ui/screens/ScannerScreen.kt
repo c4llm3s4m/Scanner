@@ -79,6 +79,7 @@ fun ScannerScreen(
                     nextScanCountdownSec = state.nextScanCountdownSec,
                     rateLimit = state.rateLimit,
                     rateLimitCountdownSec = state.rateLimitCountdownSec,
+                    wsState = state.wsState,
                     pinnedCount = state.pinnedSymbols.size,
                     lastError = state.lastError,
                     onSelectTimeframe = viewModel::selectTimeframe,

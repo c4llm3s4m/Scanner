@@ -123,6 +123,13 @@ enum class LimiterState {
     BACKOFF
 }
 
+enum class WsConnectionState(val label: String) {
+    DISCONNECTED("WS: OFF"),
+    CONNECTING("WS: CONNECTING"),
+    CONNECTED("WS: LIVE"),
+    RECONNECTING("WS: RECONNECT")
+}
+
 data class RateLimitTelemetry(
     val usedWeight1m: Int = 0,
     val limit1m: Int = 2400,

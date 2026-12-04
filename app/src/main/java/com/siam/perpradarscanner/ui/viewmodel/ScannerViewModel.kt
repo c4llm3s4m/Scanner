@@ -23,7 +23,10 @@ import com.siam.perpradarscanner.data.model.SymbolDetailExtra
 import com.siam.perpradarscanner.data.model.SymbolSession
 import com.siam.perpradarscanner.data.model.Ticker24hrResponse
 import com.siam.perpradarscanner.data.model.UniversePreset
+import com.siam.perpradarscanner.data.model.WsConnectionState
 import com.siam.perpradarscanner.data.network.BinanceFuturesClient
+import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
+import com.siam.perpradarscanner.data.network.MarkPriceWsTick
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -52,6 +55,7 @@ data class ScannerUiState(
     val lastError: String? = null,
     val rateLimit: RateLimitTelemetry = RateLimitTelemetry(),
     val rateLimitCountdownSec: Int = 0,
+    val wsState: WsConnectionState = WsConnectionState.DISCONNECTED,
     val allRows: List<ScannerRowState> = emptyList(),
     val filteredRows: List<ScannerRowState> = emptyList(),
     val filterCounts: Map<ScannerFilter, Int> = emptyMap(),
@@ -77,8 +81,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val prefs = ScannerPreferences(application)
     private val client = BinanceFuturesClient()
     private val rateLimiter = client.rateLimiter
+    private val wsClient = BinanceMarkPriceWsClient(scope = viewModelScope)
     private val sessions = ConcurrentHashMap<String, SymbolSession>()
     private val rowCache = ConcurrentHashMap<String, ScannerRowState>()
+    private val latestWsTicks = ConcurrentHashMap<String, MarkPriceWsTick>()
     private val hysteresisTracker = StageHysteresisTracker()
 
     private var scanJob: Job? = null
@@ -96,8 +102,47 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         observeRateLimiter()
+        observeWebSocketPrices()
+        wsClient.start()
         startCadenceTimerLoop()
         triggerScanNow()
+    }
+
+    private fun observeWebSocketPrices() {
+        viewModelScope.launch {
+            wsClient.connectionState.collect { wsState ->
+                _uiState.update { it.copy(wsState = wsState) }
+            }
+        }
+        viewModelScope.launch {
+            wsClient.markPriceFlow.collect { ticks ->
+                applyLiveMarkPriceTicks(ticks)
+            }
+        }
+    }
+
+    private fun applyLiveMarkPriceTicks(ticks: List<MarkPriceWsTick>) {
+        var anyRowUpdated = false
+        for (tick in ticks) {
+            latestWsTicks[tick.symbol] = tick
+            sessions[tick.symbol]?.let { session ->
+                session.livePrice = tick.markPrice
+                session.premiumIndex = tick.toPremiumIndexResponse()
+            }
+            val existingRow = rowCache[tick.symbol]
+            if (existingRow != null && existingRow.livePrice != tick.markPrice) {
+                rowCache[tick.symbol] = existingRow.copy(livePrice = tick.markPrice)
+                anyRowUpdated = true
+            }
+        }
+        if (anyRowUpdated) {
+            _uiState.update { state ->
+                val updatedRows = state.allRows.map { row ->
+                    rowCache[row.symbol] ?: row
+                }
+                recomputeDerivedLists(state.copy(allRows = updatedRows))
+            }
+        }
     }
 
     private fun observeRateLimiter() {
@@ -494,10 +539,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     ) {
         val bundle = runCatching { client.fetchSymbolTelemetry(symbol, timeframe) }.getOrNull() ?: return
         val nowMs = System.currentTimeMillis()
-        val livePrice = bundle.premiumIndex?.markPriceDouble?.takeIf { it > 0.0 }
+        val wsTick = latestWsTicks[symbol]
+        val livePrice = wsTick?.markPrice?.takeIf { it > 0.0 }
+            ?: bundle.premiumIndex?.markPriceDouble?.takeIf { it > 0.0 }
             ?: ticker?.lastPriceDouble?.takeIf { it > 0.0 }
             ?: bundle.klines.lastOrNull()?.close
             ?: 0.0
+        val effectivePremium = wsTick?.toPremiumIndexResponse() ?: bundle.premiumIndex
 
         val session = sessions.getOrPut(symbol) { SymbolSession(symbol) }
         session.updateTelemetry(
@@ -505,7 +553,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             livePrice = livePrice,
             quoteVolume24h = ticker?.quoteVolumeDouble ?: session.quoteVolume24h,
             priceChange24hPct = ticker?.priceChangePercentDouble ?: session.priceChange24hPct,
-            premiumIndex = bundle.premiumIndex,
+            premiumIndex = effectivePremium,
             openInterestHist = bundle.openInterestHist,
             globalLongShort = bundle.globalLongShort,
             topTraderPosition = bundle.topTraderPosition,
@@ -648,6 +696,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        wsClient.stop()
         scanJob?.cancel()
         detailExtraJob?.cancel()
     }

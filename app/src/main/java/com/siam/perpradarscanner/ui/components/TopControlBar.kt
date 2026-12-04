@@ -48,6 +48,7 @@ import com.siam.perpradarscanner.data.model.LimiterState
 import com.siam.perpradarscanner.data.model.RateLimitTelemetry
 import com.siam.perpradarscanner.data.model.ScanCadence
 import com.siam.perpradarscanner.data.model.UniversePreset
+import com.siam.perpradarscanner.data.model.WsConnectionState
 import com.siam.perpradarscanner.ui.theme.AccentBlue
 import com.siam.perpradarscanner.ui.theme.AmberWarning
 import com.siam.perpradarscanner.ui.theme.CardBackground
@@ -55,6 +56,7 @@ import com.siam.perpradarscanner.ui.theme.CoralNegative
 import com.siam.perpradarscanner.ui.theme.DebugPanelBg
 import com.siam.perpradarscanner.ui.theme.ElevatedBorder
 import com.siam.perpradarscanner.ui.theme.EmeraldBull
+import com.siam.perpradarscanner.ui.theme.GoldNeutral
 import com.siam.perpradarscanner.ui.theme.GrayText
 import com.siam.perpradarscanner.ui.theme.LightText
 import com.siam.perpradarscanner.ui.theme.TabularStyle
@@ -71,6 +73,7 @@ fun TopControlBar(
     nextScanCountdownSec: Int,
     rateLimit: RateLimitTelemetry,
     rateLimitCountdownSec: Int,
+    wsState: WsConnectionState,
     pinnedCount: Int,
     lastError: String?,
     onSelectTimeframe: (String) -> Unit,
@@ -136,6 +139,8 @@ fun TopControlBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    WsStatusPill(wsState = wsState)
+
                     ApiWeightPill(
                         rateLimit = rateLimit,
                         countdownSec = rateLimitCountdownSec
@@ -255,6 +260,28 @@ fun TopControlBar(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun WsStatusPill(wsState: WsConnectionState) {
+    val color = when (wsState) {
+        WsConnectionState.CONNECTED -> EmeraldBull
+        WsConnectionState.CONNECTING -> GoldNeutral
+        WsConnectionState.RECONNECTING -> AmberWarning
+        WsConnectionState.DISCONNECTED -> GrayText
+    }
+    Surface(
+        color = color.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.5f))
+    ) {
+        Text(
+            text = wsState.label,
+            style = MaterialTheme.typography.labelMedium,
+            color = color,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+        )
     }
 }
 
