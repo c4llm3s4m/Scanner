@@ -10,6 +10,7 @@ import com.siam.perpradarscanner.data.engine.ScannerEvaluator
 import com.siam.perpradarscanner.data.engine.SmpeEngine
 import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
 import com.siam.perpradarscanner.data.engine.UniverseResolver
+import com.siam.perpradarscanner.data.engine.ValtEngine
 import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.model.ExchangeSymbolInfo
 import com.siam.perpradarscanner.data.model.LimiterState
@@ -23,6 +24,7 @@ import com.siam.perpradarscanner.data.model.SymbolDetailExtra
 import com.siam.perpradarscanner.data.model.SymbolSession
 import com.siam.perpradarscanner.data.model.Ticker24hrResponse
 import com.siam.perpradarscanner.data.model.UniversePreset
+import com.siam.perpradarscanner.data.model.ValtMoveMode
 import com.siam.perpradarscanner.data.model.WsConnectionState
 import com.siam.perpradarscanner.data.network.BinanceFuturesClient
 import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
@@ -68,7 +70,10 @@ data class ScannerUiState(
     val isDetailExtraLoading: Boolean = false,
     val isPinDialogOpen: Boolean = false,
     val isUniverseSheetOpen: Boolean = false,
-    val isTransitionLogExpanded: Boolean = false
+    val isSortSheetOpen: Boolean = false,
+    val isTransitionLogExpanded: Boolean = false,
+    val targetVolPct: Double = ValtEngine.DEFAULT_TARGET_VOL_PCT,
+    val valtMoveMode: ValtMoveMode = ValtMoveMode.BODY_ONLY
 )
 
 class ScannerViewModel(application: Application) : AndroidViewModel(application) {
@@ -91,12 +96,17 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private var detailExtraJob: Job? = null
 
     private val _uiState = MutableStateFlow(
-        ScannerUiState(
-            timeframe = prefs.getTimeframe().let { if (it in listOf("5m", "15m", "1h")) it else "5m" },
-            preset = prefs.getPreset(),
-            cadence = prefs.getCadence(),
-            pinnedSymbols = prefs.getPinnedSymbols()
-        )
+        run {
+            val initialTf = prefs.getTimeframe().let { if (it in listOf("5m", "15m", "1h")) it else "5m" }
+            ScannerUiState(
+                timeframe = initialTf,
+                preset = prefs.getPreset(),
+                cadence = prefs.getCadence(),
+                pinnedSymbols = prefs.getPinnedSymbols(),
+                targetVolPct = prefs.getTargetVolPct(initialTf),
+                valtMoveMode = prefs.getValtMoveMode()
+            )
+        }
     )
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
@@ -224,6 +234,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { state ->
             state.copy(
                 timeframe = newTimeframe,
+                targetVolPct = prefs.getTargetVolPct(newTimeframe),
                 isScanning = false,
                 scanProgressCompleted = 0,
                 scanProgressTotal = 0,
@@ -239,6 +250,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun setUniverseSheetOpen(open: Boolean) {
         _uiState.update { it.copy(isUniverseSheetOpen = open) }
+    }
+
+    fun setSortSheetOpen(open: Boolean) {
+        _uiState.update { it.copy(isSortSheetOpen = open) }
     }
 
     fun selectPreset(preset: UniversePreset) {
@@ -287,6 +302,109 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
             val next = state.copy(sortColumn = column, sortAscending = ascending)
             recomputeDerivedLists(next)
+        }
+    }
+
+    fun selectSortFromSheet(column: SortColumn) {
+        _uiState.update { state ->
+            val ascending = if (state.sortColumn == column) {
+                !state.sortAscending
+            } else {
+                when (column) {
+                    SortColumn.SYMBOL -> true
+                    else -> false
+                }
+            }
+            val next = state.copy(
+                sortColumn = column,
+                sortAscending = ascending,
+                isSortSheetOpen = false
+            )
+            recomputeDerivedLists(next)
+        }
+    }
+
+    fun updateTargetVolPct(timeframe: String, value: Double) {
+        val clamped = value.coerceIn(0.25, 10.0)
+        prefs.setTargetVolPct(timeframe, clamped)
+        recomputeAllRowsValt(
+            targetVolPct = if (_uiState.value.timeframe == timeframe) clamped else _uiState.value.targetVolPct,
+            moveMode = _uiState.value.valtMoveMode
+        )
+    }
+
+    fun selectValtMoveMode(mode: ValtMoveMode) {
+        if (_uiState.value.valtMoveMode == mode) return
+        prefs.setValtMoveMode(mode)
+        recomputeAllRowsValt(
+            targetVolPct = _uiState.value.targetVolPct,
+            moveMode = mode
+        )
+    }
+
+    private fun recomputeAllRowsValt(targetVolPct: Double, moveMode: ValtMoveMode) {
+        _uiState.update { state ->
+            val updatedRows = state.allRows.map { existing ->
+                val session = sessions[existing.symbol]
+                val newValt = if (session != null && session.klines.isNotEmpty()) {
+                    ValtEngine.evaluate(
+                        session = session,
+                        targetVolPct = targetVolPct,
+                        moveMode = moveMode
+                    )
+                } else {
+                    val safeTarget = targetVolPct.coerceIn(0.1, 20.0)
+                    val newScale = (existing.valtState.rawIntensityYardstick / safeTarget).coerceIn(0.0, 1.0)
+                    existing.valtState.copy(
+                        moveMode = moveMode,
+                        targetVolPct = safeTarget,
+                        volScaleFactor = newScale,
+                        isDeadMarket = newScale < 1.0,
+                        isHighIntensity = existing.valtState.rawIntensityYardstick >= ValtEngine.HIGH_INTENSITY_MIN_PCT
+                    )
+                }
+
+                val newFlags = ScannerEvaluator.computeWarningFlags(
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    stageOverride = existing.confirmedStage,
+                    valtState = newValt
+                )
+                val newCleanBull = ScannerEvaluator.evaluateCleanEarlyBull(
+                    confirmedStage = existing.confirmedStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt,
+                    timeframe = existing.timeframe
+                )
+                val newCleanBear = ScannerEvaluator.evaluateCleanEarlyBear(
+                    confirmedStage = existing.confirmedStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt,
+                    timeframe = existing.timeframe
+                )
+                val updated = existing.copy(
+                    valtState = newValt,
+                    warningFlags = newFlags,
+                    cleanBullChecklist = newCleanBull,
+                    cleanBearChecklist = newCleanBear
+                )
+                rowCache[existing.symbol] = updated
+                updated
+            }
+            recomputeDerivedLists(
+                state.copy(
+                    targetVolPct = targetVolPct,
+                    valtMoveMode = moveMode,
+                    allRows = updatedRows
+                )
+            )
         }
     }
 
@@ -583,6 +701,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             ofState = ofState,
             timeframe = timeframe
         )
+        val currentState = _uiState.value
+        val targetVolPct = prefs.getTargetVolPct(timeframe)
+        val valtState = ValtEngine.evaluate(
+            session = session,
+            targetVolPct = targetVolPct,
+            moveMode = currentState.valtMoveMode
+        )
 
         val (row, transition) = ScannerEvaluator.buildRowState(
             symbol = symbol,
@@ -595,6 +720,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             card6 = oiState,
             card7 = ofState,
             card8 = card8,
+            valtState = valtState,
             hysteresisTracker = hysteresisTracker,
             nowMs = nowMs
         )
@@ -621,7 +747,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val sorted = sortRows(filtered, state.sortColumn, state.sortAscending)
 
         val bullSpotlights = rows
-            .filter { it.confirmedStage == "EARLY BULL" }
+            .filter { it.confirmedStage == "EARLY BULL" && !it.valtState.isDeadMarket }
             .sortedWith(
                 compareByDescending<ScannerRowState> { it.cleanBullChecklist.isClean }
                     .thenByDescending { it.card8.tradeabilityScore }
@@ -631,7 +757,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val bearSpotlights = rows
             .filter {
                 it.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
-                    it.confirmedBearSubStage == BearSubStage.EARLY_BEAR
+                    it.confirmedBearSubStage == BearSubStage.EARLY_BEAR &&
+                    !it.valtState.isDeadMarket
             }
             .sortedWith(
                 compareByDescending<ScannerRowState> { it.cleanBearChecklist.isClean }
@@ -650,13 +777,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private fun matchesFilter(row: ScannerRowState, filter: ScannerFilter): Boolean = when (filter) {
         ScannerFilter.ALL -> true
         ScannerFilter.PINNED_ONLY -> row.isPinned
+        ScannerFilter.VOL_ACTIVE -> ScannerEvaluator.isValtVolatilityGatePassed(row.valtState, row.timeframe)
         ScannerFilter.EARLY_BULL_ONLY -> row.confirmedStage == "EARLY BULL"
-        ScannerFilter.CLEAN_EARLY_BULL -> row.cleanBullChecklist.isClean
+        ScannerFilter.CLEAN_EARLY_BULL -> !row.valtState.isDeadMarket && row.cleanBullChecklist.isClean
         ScannerFilter.NEAR_EARLY_BULL -> row.isNearEarlyBull
         ScannerFilter.EARLY_BEAR_ONLY ->
             row.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
                 row.card8.crowdingRiskScore < 40
-        ScannerFilter.CLEAN_EARLY_BEAR -> row.cleanBearChecklist.isClean
+        ScannerFilter.CLEAN_EARLY_BEAR -> !row.valtState.isDeadMarket && row.cleanBearChecklist.isClean
         ScannerFilter.HIGH_TRADEABILITY -> row.card8.tradeabilityScore >= 61
     }
 
@@ -677,6 +805,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             SortColumn.INV -> compareBy<ScannerRowState> { it.card8.inventoryScore }
             SortColumn.CROWD -> compareBy<ScannerRowState> { it.card8.crowdingRiskScore }
             SortColumn.TRADE -> compareBy<ScannerRowState> { it.card8.tradeabilityScore }
+            SortColumn.VALT_VOL_SCALE -> compareBy<ScannerRowState> { it.valtState.volScaleFactor }
+                .thenBy { it.valtState.rawIntensityYardstick }
             SortColumn.OI_DELTA -> compareBy<ScannerRowState> { it.card6.oiDeltaPercent }
             SortColumn.EFFORT -> compareBy<ScannerRowState> { it.card7.debugState.effortRatio }
         }

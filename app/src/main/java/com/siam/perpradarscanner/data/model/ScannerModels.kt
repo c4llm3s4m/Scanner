@@ -23,6 +23,7 @@ enum class ScanCadence(val seconds: Int, val label: String) {
 enum class ScannerFilter(val label: String) {
     ALL("ALL"),
     PINNED_ONLY("PINNED ONLY"),
+    VOL_ACTIVE("VOL ACTIVE (≥1.0x)"),
     EARLY_BULL_ONLY("EARLY BULL ONLY"),
     CLEAN_EARLY_BULL("CLEAN EARLY BULL"),
     NEAR_EARLY_BULL("NEAR EARLY BULL"),
@@ -31,25 +32,27 @@ enum class ScannerFilter(val label: String) {
     HIGH_TRADEABILITY("HIGH TRADEABILITY")
 }
 
-enum class SortColumn {
-    PIN,
-    SYMBOL,
-    PRICE,
-    STAGE,
-    STRUCT,
-    TACT,
-    INV,
-    CROWD,
-    TRADE,
-    OI_DELTA,
-    EFFORT
+enum class SortColumn(val label: String, val subtitle: String) {
+    TRADE("Tradeability", "Card 8 directional edge minus crowding risk"),
+    VALT_VOL_SCALE("Vol Scale / Intensity", "VALT 20-bar volatility scale & raw candle intensity"),
+    STAGE("Campaign Stage", "Hysteresis-confirmed V5 flow campaign stage"),
+    STRUCT("Structural", "Longer-horizon positioning & SMPE direction"),
+    TACT("Tactical", "Short-term flow deviation & OI reaction"),
+    INV("Inventory", "Capital delta & 20-bar OI expansion alignment"),
+    CROWD("Crowding Risk", "Funding, mark/index basis & retail skew"),
+    OI_DELTA("OI Δ% / 20b", "Short-term open interest change"),
+    EFFORT("Vol / Flow", "Wyckoff effort ratio vs 20-bar average"),
+    PRICE("Price / TF Δ%", "Live mark price & active timeframe delta"),
+    PIN("Pinned", "Starred / pinned symbols first"),
+    SYMBOL("Symbol", "Alphabetical contract ticker")
 }
 
-enum class WarningFlag(val label: String) {
+enum class WarningFlag(val label: String, val detailLabel: String = label) {
     LOW_TRADEABILITY("LOW TRADEABILITY"),
     LONG_TRAP("LONG TRAP"),
     SQUEEZE_RISK("SQUEEZE RISK"),
-    LEVERAGED_STANDOFF("LEVERAGED STANDOFF")
+    LEVERAGED_STANDOFF("LEVERAGED STANDOFF"),
+    DEAD_MARKET("DEAD MKT", "DEAD MARKET (VolScale < 1.0x)")
 }
 
 enum class BearSubStage(val label: String) {
@@ -103,6 +106,7 @@ data class ScannerRowState(
     val card6: Card6OiFlowRegimeState,
     val card7: Card7OrderFlowRegimeState,
     val card8: Card8FlowConsensusState,
+    val valtState: ValtVolatilityState = ValtVolatilityState(),
     val confirmedStage: String,
     val confirmedBearSubStage: BearSubStage,
     val pendingStage: String?,

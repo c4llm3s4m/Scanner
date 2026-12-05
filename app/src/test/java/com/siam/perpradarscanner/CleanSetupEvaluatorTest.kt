@@ -4,6 +4,8 @@ import com.siam.perpradarscanner.data.engine.ScannerEvaluator
 import com.siam.perpradarscanner.data.model.Card6OiFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
+import com.siam.perpradarscanner.data.model.ValtVolatilityState
+import com.siam.perpradarscanner.data.model.WarningFlag
 import com.siam.perpradarscanner.data.model.WyckoffDebugState
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -153,5 +155,95 @@ class CleanSetupEvaluatorTest {
         val trapOf = Card7OrderFlowRegimeState(activeRegime = "LONG TRAP", deltaPct = 18.0)
         val trapFlags = ScannerEvaluator.computeWarningFlags(oi, trapOf, c2)
         assertFalse(ScannerEvaluator.isNearEarlyBull("RANGEBOUND / ROTATION", c2, trapFlags))
+    }
+
+    @Test
+    fun valtDeadMarket_emitsDeadMarketFlag_andBlocksCleanBullAndCleanBearGate3() {
+        val deadValt = ValtVolatilityState(
+            targetVolPct = 1.5,
+            rawIntensityYardstick = 1.10,
+            volScaleFactor = 1.10 / 1.5,
+            latestRawMovePct = 1.0,
+            intensityRatio = 0.91,
+            isDeadMarket = true,
+            isHighIntensity = false
+        )
+        val activeValt = ValtVolatilityState(
+            targetVolPct = 1.5,
+            rawIntensityYardstick = 1.65,
+            volScaleFactor = 1.0,
+            latestRawMovePct = 1.80,
+            intensityRatio = 1.09,
+            isDeadMarket = false,
+            isHighIntensity = true
+        )
+
+        val bullOi = Card6OiFlowRegimeState(activeRegime = "NEW LONGS", oiRegime20 = "NEW LONG EXPANSION")
+        val bullFlow = Card7OrderFlowRegimeState(activeRegime = "EXPANSIVE BUYING", deltaPct = 15.0)
+        val bull8 = bullConsensus()
+
+        val deadBullFlags = ScannerEvaluator.computeWarningFlags(bullOi, bullFlow, bull8, valtState = deadValt)
+        assertTrue(WarningFlag.DEAD_MARKET in deadBullFlags)
+
+        val deadBull = ScannerEvaluator.evaluateCleanEarlyBull(
+            confirmedStage = "EARLY BULL",
+            card6 = bullOi,
+            card7 = bullFlow,
+            card8 = bull8,
+            warningFlags = deadBullFlags,
+            valtState = deadValt,
+            timeframe = "5m"
+        )
+        assertTrue(deadBull.gate1Passed)
+        assertTrue(deadBull.gate2Passed)
+        assertFalse(deadBull.gate3Passed)
+        assertFalse(deadBull.isClean)
+
+        val activeBullFlags = ScannerEvaluator.computeWarningFlags(bullOi, bullFlow, bull8, valtState = activeValt)
+        assertFalse(WarningFlag.DEAD_MARKET in activeBullFlags)
+        val activeBull = ScannerEvaluator.evaluateCleanEarlyBull(
+            confirmedStage = "EARLY BULL",
+            card6 = bullOi,
+            card7 = bullFlow,
+            card8 = bull8,
+            warningFlags = activeBullFlags,
+            valtState = activeValt,
+            timeframe = "5m"
+        )
+        assertTrue(activeBull.gate3Passed)
+        assertTrue(activeBull.isClean)
+
+        val bearOi = Card6OiFlowRegimeState(activeRegime = "NEW SHORTS", oiRegime20 = "NEW SHORT EXPANSION")
+        val bearFlow = Card7OrderFlowRegimeState(activeRegime = "EXPANSIVE SELLING", deltaPct = -15.0)
+        val bear8 = bearConsensus()
+        val deadBearFlags = ScannerEvaluator.computeWarningFlags(bearOi, bearFlow, bear8, valtState = deadValt)
+        assertTrue(WarningFlag.DEAD_MARKET in deadBearFlags)
+
+        val deadBear = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            card6 = bearOi,
+            card7 = bearFlow,
+            card8 = bear8,
+            warningFlags = deadBearFlags,
+            valtState = deadValt,
+            timeframe = "5m"
+        )
+        assertTrue(deadBear.gate1Passed)
+        assertTrue(deadBear.gate2Passed)
+        assertFalse(deadBear.gate3Passed)
+        assertFalse(deadBear.isClean)
+    }
+
+    @Test
+    fun valtGate3_on5mRequiresHighIntensityEvenIfTargetLowered() {
+        val lowRawFullScale = ValtVolatilityState(
+            targetVolPct = 1.0,
+            rawIntensityYardstick = 1.2,
+            volScaleFactor = 1.0,
+            isDeadMarket = false,
+            isHighIntensity = false
+        )
+        assertFalse(ScannerEvaluator.isValtVolatilityGatePassed(lowRawFullScale, "5m"))
+        assertTrue(ScannerEvaluator.isValtVolatilityGatePassed(lowRawFullScale, "15m"))
     }
 }

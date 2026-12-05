@@ -37,11 +37,18 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.OutlinedButton
+import com.siam.perpradarscanner.data.engine.ScannerEvaluator
 import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.model.CleanGateChecklist
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.SymbolDetailExtra
+import com.siam.perpradarscanner.data.model.ValtMoveMode
 import com.siam.perpradarscanner.ui.theme.AccentBlue
+import com.siam.perpradarscanner.ui.theme.AmberWarning
 import com.siam.perpradarscanner.ui.theme.CardBackground
 import com.siam.perpradarscanner.ui.theme.CoralNegative
 import com.siam.perpradarscanner.ui.theme.DebugPanelBg
@@ -60,6 +67,8 @@ fun SymbolDetailSheet(
     detailExtra: SymbolDetailExtra?,
     isExtraLoading: Boolean,
     onTogglePin: (String) -> Unit,
+    onUpdateTargetVolPct: (String, Double) -> Unit,
+    onSelectValtMoveMode: (ValtMoveMode) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -163,6 +172,12 @@ fun SymbolDetailSheet(
                             "CONVICTION: ${row.card8.tradeConviction}",
                             TelemetryFormat.tradeabilityColor(row.card8.tradeabilityTier)
                         )
+                        row.warningFlags.forEach { flag ->
+                            DetailPill(
+                                flag.detailLabel,
+                                TelemetryFormat.warningFlagColor(flag)
+                            )
+                        }
                     }
 
                     Text(
@@ -238,6 +253,13 @@ fun SymbolDetailSheet(
                     }
                 }
             }
+
+            // VALT Volatility Gate Section
+            ValtVolatilityDetailSection(
+                row = row,
+                onUpdateTargetVolPct = onUpdateTargetVolPct,
+                onSelectValtMoveMode = onSelectValtMoveMode
+            )
 
             // Exact Card 8 Point-by-Point Breakdown
             Text(
@@ -502,3 +524,203 @@ private fun DetailPill(text: String, color: Color) {
 }
 
 private fun fmtPts(pts: Int): String = if (pts >= 0) "+$pts" else "$pts"
+
+@Composable
+private fun ValtVolatilityDetailSection(
+    row: ScannerRowState,
+    onUpdateTargetVolPct: (String, Double) -> Unit,
+    onSelectValtMoveMode: (ValtMoveMode) -> Unit
+) {
+    val v = row.valtState
+    val gatePassed = ScannerEvaluator.isValtVolatilityGatePassed(v, row.timeframe)
+    val scaleColor = TelemetryFormat.valtScaleColor(v.volScaleFactor, v.isHighIntensity)
+
+    Text(
+        text = "VALT VOLATILITY GATE (${row.timeframe})",
+        style = MaterialTheme.typography.titleMedium,
+        color = LightText,
+        fontWeight = FontWeight.Bold
+    )
+
+    Surface(
+        color = CardBackground,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(
+            1.dp,
+            if (gatePassed) GreenPositive.copy(alpha = 0.5f) else AmberWarning.copy(alpha = 0.55f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DetailPill(
+                    text = if (v.isDeadMarket) "DEAD MARKET (VolScale < 1.0x)" else "VOL ACTIVE (≥1.0x)",
+                    color = if (v.isDeadMarket) AmberWarning else GreenPositive
+                )
+                DetailPill(
+                    text = if (gatePassed) "GATE 3 VOL: PASS" else "GATE 3 VOL: FAIL",
+                    color = if (gatePassed) GreenPositive else CoralNegative
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ValtMetricBlock(
+                    label = "Vol Scale Factor",
+                    value = "${"%.2f".format(Locale.US, v.volScaleFactor)}x",
+                    color = scaleColor
+                )
+                ValtMetricBlock(
+                    label = "Raw Intensity Yardstick (20b)",
+                    value = "${"%.2f".format(Locale.US, v.rawIntensityYardstick)}%",
+                    color = if (v.isHighIntensity) GreenPositive else AmberWarning
+                )
+                ValtMetricBlock(
+                    label = "Latest Candle Move %",
+                    value = "${"%.2f".format(Locale.US, v.latestRawMovePct)}% (${"%.2f".format(Locale.US, v.intensityRatio)}x avg)",
+                    color = LightText
+                )
+            }
+
+            HorizontalDivider(color = ElevatedBorder)
+
+            // Target Vol % inline adjuster
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Target Vol % (${row.timeframe}): ${"%.2f".format(Locale.US, v.targetVolPct)}%",
+                        style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+                        color = LightText,
+                        fontWeight = FontWeight.SemiBold
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateTargetVolPct(row.timeframe, (v.targetVolPct - 0.25).coerceAtLeast(0.25))
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, ElevatedBorder),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("-0.25%", style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = LightText)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                onUpdateTargetVolPct(row.timeframe, (v.targetVolPct + 0.25).coerceAtMost(10.0))
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, ElevatedBorder),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("+0.25%", style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = LightText)
+                        }
+                    }
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(1.0, 1.5, 2.0, 2.5).forEach { presetVal ->
+                        val active = kotlin.math.abs(v.targetVolPct - presetVal) < 0.01
+                        Surface(
+                            color = if (active) AccentBlue.copy(alpha = 0.2f) else DebugPanelBg,
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, if (active) AccentBlue else ElevatedBorder),
+                            modifier = Modifier.clickable { onUpdateTargetVolPct(row.timeframe, presetVal) }
+                        ) {
+                            Text(
+                                text = "${"%.1f".format(Locale.US, presetVal)}%",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                color = if (active) AccentBlue else GrayText,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    ValtMoveMode.entries.forEach { mode ->
+                        val active = v.moveMode == mode
+                        Surface(
+                            color = if (active) AccentBlue.copy(alpha = 0.2f) else DebugPanelBg,
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, if (active) AccentBlue else ElevatedBorder),
+                            modifier = Modifier.clickable { onSelectValtMoveMode(mode) }
+                        ) {
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (active) AccentBlue else GrayText,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(color = ElevatedBorder)
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = if (gatePassed) Icons.Filled.CheckCircle else Icons.Outlined.Cancel,
+                    contentDescription = null,
+                    tint = if (gatePassed) GreenPositive else CoralNegative,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = "Gate 3 Volatility Check: VolScale ${"%.2f".format(Locale.US, v.volScaleFactor)}x (>= 1.00x) " +
+                        "& Raw Intensity ${"%.2f".format(Locale.US, v.rawIntensityYardstick)}% (>= 1.50%)",
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    color = if (gatePassed) LightText else GrayText
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ValtMetricBlock(
+    label: String,
+    value: String,
+    color: Color
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = GrayText
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+            color = color,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}

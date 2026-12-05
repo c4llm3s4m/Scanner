@@ -10,6 +10,7 @@ import com.siam.perpradarscanner.data.model.GateCheckItem
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.StageHysteresisState
 import com.siam.perpradarscanner.data.model.StageTransitionEvent
+import com.siam.perpradarscanner.data.model.ValtVolatilityState
 import com.siam.perpradarscanner.data.model.WarningFlag
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -132,9 +133,14 @@ object ScannerEvaluator {
         card6: Card6OiFlowRegimeState,
         card7: Card7OrderFlowRegimeState,
         card8: Card8FlowConsensusState,
-        stageOverride: String = card8.campaignStage
+        stageOverride: String = card8.campaignStage,
+        valtState: ValtVolatilityState = ValtVolatilityState.activeDefault()
     ): List<WarningFlag> {
         val flags = mutableListOf<WarningFlag>()
+
+        if (valtState.isDeadMarket) {
+            flags.add(WarningFlag.DEAD_MARKET)
+        }
 
         if (card8.tradeabilityScore <= 40) {
             flags.add(WarningFlag.LOW_TRADEABILITY)
@@ -165,12 +171,23 @@ object ScannerEvaluator {
         return flags
     }
 
+    fun isValtVolatilityGatePassed(
+        valtState: ValtVolatilityState,
+        timeframe: String = "5m"
+    ): Boolean {
+        val scaleOk = !valtState.isDeadMarket && valtState.volScaleFactor >= 1.0
+        val highIntensityOk = timeframe != "5m" || valtState.isHighIntensity
+        return scaleOk && highIntensityOk
+    }
+
     fun evaluateCleanEarlyBull(
         confirmedStage: String,
         card6: Card6OiFlowRegimeState,
         card7: Card7OrderFlowRegimeState,
         card8: Card8FlowConsensusState,
-        warningFlags: List<WarningFlag>
+        warningFlags: List<WarningFlag>,
+        valtState: ValtVolatilityState = ValtVolatilityState.activeDefault(),
+        timeframe: String = "5m"
     ): CleanGateChecklist {
         val gate1 = confirmedStage == "EARLY BULL"
         val gate1Detail = "Stage=$confirmedStage | Struct ${card8.structuralDirectionScore} (>55), " +
@@ -190,9 +207,13 @@ object ScannerEvaluator {
         val invClean = card8.inventoryScore >= 50 &&
             card8.invVsFlowBias != "BEARISH" &&
             card8.invVsFlowBias != "STRONG BEARISH"
-        val gate3 = noStandoff && noTraps && invClean
+        val valtPassed = isValtVolatilityGatePassed(valtState, timeframe)
+        val gate3 = noStandoff && noTraps && invClean && valtPassed
         val gate3Detail = "Standoff=${card8.isLeveragedStandoff}, LongTrap=${WarningFlag.LONG_TRAP in warningFlags}, " +
-            "SqueezeRisk=${WarningFlag.SQUEEZE_RISK in warningFlags}, Inv=${card8.inventoryScore} (${card8.invVsFlowBias})"
+            "SqueezeRisk=${WarningFlag.SQUEEZE_RISK in warningFlags}, Inv=${card8.inventoryScore} (${card8.invVsFlowBias}), " +
+            "VolScale=${"%.2f".format(Locale.US, valtState.volScaleFactor)}x, " +
+            "Raw=${"%.2f".format(Locale.US, valtState.rawIntensityYardstick)}% " +
+            "(Target ${"%.2f".format(Locale.US, valtState.targetVolPct)}%, HighInt>=1.5%)"
 
         return CleanGateChecklist(
             isClean = gate1 && gate2 && gate3,
@@ -202,7 +223,7 @@ object ScannerEvaluator {
             gates = listOf(
                 GateCheckItem("Gate 1: V5 Early Bull Stage", gate1, gate1Detail),
                 GateCheckItem("Gate 2: Fresh Longs + Flow + Trade>=61", gate2, gate2Detail),
-                GateCheckItem("Gate 3: Clean Risk & No Traps", gate3, gate3Detail)
+                GateCheckItem("Gate 3: Clean Risk & Volatility Gate", gate3, gate3Detail)
             )
         )
     }
@@ -212,7 +233,9 @@ object ScannerEvaluator {
         card6: Card6OiFlowRegimeState,
         card7: Card7OrderFlowRegimeState,
         card8: Card8FlowConsensusState,
-        warningFlags: List<WarningFlag>
+        warningFlags: List<WarningFlag>,
+        valtState: ValtVolatilityState = ValtVolatilityState.activeDefault(),
+        timeframe: String = "5m"
     ): CleanGateChecklist {
         val gate1 = confirmedStage == "EARLY / ESTABLISHED BEAR" && card8.crowdingRiskScore < 40
         val gate1Detail = "Stage=$confirmedStage | Struct ${card8.structuralDirectionScore} (<45), " +
@@ -234,10 +257,14 @@ object ScannerEvaluator {
         val invClean = card8.inventoryScore <= 50 &&
             card8.invVsFlowBias != "BULLISH" &&
             card8.invVsFlowBias != "STRONG BULLISH"
-        val gate3 = noStandoff && noSqueezeOrShortTrap && invClean
+        val valtPassed = isValtVolatilityGatePassed(valtState, timeframe)
+        val gate3 = noStandoff && noSqueezeOrShortTrap && invClean && valtPassed
         val gate3Detail = "Standoff=${card8.isLeveragedStandoff}, SqueezeRisk=${WarningFlag.SQUEEZE_RISK in warningFlags}, " +
             "ShortTrap=${card8.consensusState == "SHORT TRAP" || card7.activeRegime == "SHORT TRAP"}, " +
-            "Inv=${card8.inventoryScore} (${card8.invVsFlowBias})"
+            "Inv=${card8.inventoryScore} (${card8.invVsFlowBias}), " +
+            "VolScale=${"%.2f".format(Locale.US, valtState.volScaleFactor)}x, " +
+            "Raw=${"%.2f".format(Locale.US, valtState.rawIntensityYardstick)}% " +
+            "(Target ${"%.2f".format(Locale.US, valtState.targetVolPct)}%, HighInt>=1.5%)"
 
         return CleanGateChecklist(
             isClean = gate1 && gate2 && gate3,
@@ -247,7 +274,7 @@ object ScannerEvaluator {
             gates = listOf(
                 GateCheckItem("Gate 1: V5 Early Bear Stage", gate1, gate1Detail),
                 GateCheckItem("Gate 2: Fresh Shorts + Flow + Trade>=61", gate2, gate2Detail),
-                GateCheckItem("Gate 3: Clean Risk & No Traps", gate3, gate3Detail)
+                GateCheckItem("Gate 3: Clean Risk & Volatility Gate", gate3, gate3Detail)
             )
         )
     }
@@ -282,6 +309,7 @@ object ScannerEvaluator {
         card6: Card6OiFlowRegimeState,
         card7: Card7OrderFlowRegimeState,
         card8: Card8FlowConsensusState,
+        valtState: ValtVolatilityState = ValtVolatilityState.activeDefault(),
         hysteresisTracker: StageHysteresisTracker,
         nowMs: Long = System.currentTimeMillis()
     ): Pair<ScannerRowState, StageTransitionEvent?> {
@@ -300,21 +328,26 @@ object ScannerEvaluator {
             card6 = card6,
             card7 = card7,
             card8 = card8,
-            stageOverride = hyst.confirmedStage
+            stageOverride = hyst.confirmedStage,
+            valtState = valtState
         )
         val cleanBull = evaluateCleanEarlyBull(
             confirmedStage = hyst.confirmedStage,
             card6 = card6,
             card7 = card7,
             card8 = card8,
-            warningFlags = warningFlags
+            warningFlags = warningFlags,
+            valtState = valtState,
+            timeframe = timeframe
         )
         val cleanBear = evaluateCleanEarlyBear(
             confirmedStage = hyst.confirmedStage,
             card6 = card6,
             card7 = card7,
             card8 = card8,
-            warningFlags = warningFlags
+            warningFlags = warningFlags,
+            valtState = valtState,
+            timeframe = timeframe
         )
         val nearEarlyBull = isNearEarlyBull(
             confirmedStage = hyst.confirmedStage,
@@ -333,6 +366,7 @@ object ScannerEvaluator {
             card6 = card6,
             card7 = card7,
             card8 = card8,
+            valtState = valtState,
             confirmedStage = hyst.confirmedStage,
             confirmedBearSubStage = hyst.confirmedBearSubStage,
             pendingStage = hyst.pendingStage,

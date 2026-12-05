@@ -78,6 +78,7 @@ fun FilterChipsRow(
 private fun filterAccentColor(filter: ScannerFilter): Color = when (filter) {
     ScannerFilter.ALL -> AccentBlue
     ScannerFilter.PINNED_ONLY -> GoldNeutral
+    ScannerFilter.VOL_ACTIVE -> GreenPositive
     ScannerFilter.EARLY_BULL_ONLY -> EmeraldBull
     ScannerFilter.CLEAN_EARLY_BULL -> GreenPositive
     ScannerFilter.NEAR_EARLY_BULL -> GoldNeutral

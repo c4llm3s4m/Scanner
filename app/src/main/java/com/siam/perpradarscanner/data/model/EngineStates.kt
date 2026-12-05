@@ -169,3 +169,42 @@ data class Card8FlowConsensusState(
     val narrative: String = "",
     val breakdown: Card8Breakdown = Card8Breakdown()
 )
+
+enum class ValtMoveMode(val label: String) {
+    BODY_ONLY("Body Only"),
+    FULL_CANDLE("Full Candle")
+}
+
+data class ValtVolatilityState(
+    val moveMode: ValtMoveMode = ValtMoveMode.BODY_ONLY,
+    val valtPeriod: Int = 20,
+    val targetVolPct: Double = 1.5,
+    val rawIntensityYardstick: Double = 0.0,
+    val volScaleFactor: Double = 0.0,
+    val latestRawMovePct: Double = 0.0,
+    val intensityRatio: Double = 0.0,
+    val isDeadMarket: Boolean = true,
+    val isHighIntensity: Boolean = false
+) {
+    companion object {
+        fun activeDefault(
+            targetVolPct: Double = 1.5,
+            rawIntensityYardstick: Double = 1.5,
+            moveMode: ValtMoveMode = ValtMoveMode.BODY_ONLY
+        ): ValtVolatilityState {
+            val safeTarget = targetVolPct.coerceAtLeast(0.01)
+            val scale = (rawIntensityYardstick / safeTarget).coerceIn(0.0, 1.0)
+            return ValtVolatilityState(
+                moveMode = moveMode,
+                valtPeriod = 20,
+                targetVolPct = safeTarget,
+                rawIntensityYardstick = rawIntensityYardstick,
+                volScaleFactor = scale,
+                latestRawMovePct = rawIntensityYardstick,
+                intensityRatio = if (rawIntensityYardstick > 0.0) 1.0 else 0.0,
+                isDeadMarket = scale < 1.0,
+                isHighIntensity = rawIntensityYardstick >= 1.5
+            )
+        }
+    }
+}

@@ -60,9 +60,10 @@ private object TableColWidths {
     val INV = 84.dp
     val CROWD = 68.dp
     val TRADE = 112.dp
+    val VALT = 134.dp
     val OI = 156.dp
     val FLOW = 166.dp
-    val FLAGS = 200.dp
+    val FLAGS = 216.dp
 }
 
 @Composable
@@ -94,6 +95,7 @@ fun ScannerTableHeader(
             SortableHeaderCell("Inv", TableColWidths.INV, SortColumn.INV, sortColumn, sortAscending, TextAlign.Center, onToggleSort)
             SortableHeaderCell("Crowd", TableColWidths.CROWD, SortColumn.CROWD, sortColumn, sortAscending, TextAlign.Center, onToggleSort)
             SortableHeaderCell("Tradeability", TableColWidths.TRADE, SortColumn.TRADE, sortColumn, sortAscending, TextAlign.Center, onToggleSort)
+            SortableHeaderCell("Vol Scale / Intensity", TableColWidths.VALT, SortColumn.VALT_VOL_SCALE, sortColumn, sortAscending, TextAlign.Center, onToggleSort)
             SortableHeaderCell("OI Δ% / 20b", TableColWidths.OI, SortColumn.OI_DELTA, sortColumn, sortAscending, TextAlign.Start, onToggleSort)
             SortableHeaderCell("Vol / Flow", TableColWidths.FLOW, SortColumn.EFFORT, sortColumn, sortAscending, TextAlign.Start, onToggleSort)
             Box(modifier = Modifier.width(TableColWidths.FLAGS).padding(horizontal = 4.dp)) {
@@ -353,6 +355,31 @@ fun ScannerTableRow(
                     color = tColor,
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 9.sp,
+                    maxLines = 1
+                )
+            }
+
+            // Vol Scale / Intensity (VALT)
+            Column(
+                modifier = Modifier
+                    .width(TableColWidths.VALT)
+                    .padding(horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                val v = row.valtState
+                val vColor = TelemetryFormat.valtScaleColor(v.volScaleFactor, v.isHighIntensity)
+                Text(
+                    text = "${"%.2f".format(java.util.Locale.US, v.volScaleFactor)}x",
+                    style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+                    color = vColor,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+                Text(
+                    text = "Raw: ${"%.2f".format(java.util.Locale.US, v.rawIntensityYardstick)}%",
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    color = GrayText,
+                    fontSize = 10.sp,
                     maxLines = 1
                 )
             }

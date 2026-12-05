@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import com.siam.perpradarscanner.data.model.LimiterState
 import com.siam.perpradarscanner.data.model.RateLimitTelemetry
 import com.siam.perpradarscanner.data.model.ScanCadence
+import com.siam.perpradarscanner.data.model.SortColumn
 import com.siam.perpradarscanner.data.model.UniversePreset
 import com.siam.perpradarscanner.data.model.WsConnectionState
 import com.siam.perpradarscanner.ui.theme.AccentBlue
@@ -67,6 +68,8 @@ fun TopControlBar(
     timeframe: String,
     preset: UniversePreset,
     cadence: ScanCadence,
+    sortColumn: SortColumn,
+    sortAscending: Boolean,
     isScanning: Boolean,
     scanCompleted: Int,
     scanTotal: Int,
@@ -78,6 +81,7 @@ fun TopControlBar(
     lastError: String?,
     onSelectTimeframe: (String) -> Unit,
     onOpenUniverseSheet: () -> Unit,
+    onOpenSortSheet: () -> Unit,
     onSelectCadence: (ScanCadence) -> Unit,
     onOpenPinDialog: () -> Unit,
     onScanNow: () -> Unit,
@@ -221,6 +225,13 @@ fun TopControlBar(
                     onClick = onOpenUniverseSheet
                 )
 
+                // Sort selector chip (opens Coinglass-style ModalBottomSheet)
+                SortSelectorChip(
+                    sortColumn = sortColumn,
+                    sortAscending = sortAscending,
+                    onClick = onOpenSortSheet
+                )
+
                 // Cadence selector
                 CadenceDropdown(
                     selected = cadence,
@@ -347,6 +358,36 @@ private fun UniverseSelectorChip(
         ) {
             Text(
                 text = "Universe: ${selected.label} ▾",
+                style = MaterialTheme.typography.labelMedium,
+                color = LightText,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun SortSelectorChip(
+    sortColumn: SortColumn,
+    sortAscending: Boolean,
+    onClick: () -> Unit
+) {
+    val dirArrow = if (sortAscending) "▲" else "▼"
+    Surface(
+        color = CardBackground,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, ElevatedBorder),
+        modifier = Modifier
+            .height(32.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "Sort: ${sortColumn.label} $dirArrow",
                 style = MaterialTheme.typography.labelMedium,
                 color = LightText,
                 fontWeight = FontWeight.SemiBold

@@ -30,6 +30,7 @@ import com.siam.perpradarscanner.ui.components.FilterChipsRow
 import com.siam.perpradarscanner.ui.components.PinSymbolDialog
 import com.siam.perpradarscanner.ui.components.ScannerTableHeader
 import com.siam.perpradarscanner.ui.components.ScannerTableRow
+import com.siam.perpradarscanner.ui.components.SortSelectorSheet
 import com.siam.perpradarscanner.ui.components.SpotlightCardsRow
 import com.siam.perpradarscanner.ui.components.SymbolDetailSheet
 import com.siam.perpradarscanner.ui.components.TopControlBar
@@ -73,6 +74,8 @@ fun ScannerScreen(
                     timeframe = state.timeframe,
                     preset = state.preset,
                     cadence = state.cadence,
+                    sortColumn = state.sortColumn,
+                    sortAscending = state.sortAscending,
                     isScanning = state.isScanning,
                     scanCompleted = state.scanProgressCompleted,
                     scanTotal = state.scanProgressTotal,
@@ -84,6 +87,7 @@ fun ScannerScreen(
                     lastError = state.lastError,
                     onSelectTimeframe = viewModel::selectTimeframe,
                     onOpenUniverseSheet = { viewModel.setUniverseSheetOpen(true) },
+                    onOpenSortSheet = { viewModel.setSortSheetOpen(true) },
                     onSelectCadence = viewModel::selectCadence,
                     onOpenPinDialog = { viewModel.setPinDialogOpen(true) },
                     onScanNow = viewModel::triggerScanNow
@@ -198,12 +202,23 @@ fun ScannerScreen(
         )
     }
 
+    if (state.isSortSheetOpen) {
+        SortSelectorSheet(
+            activeColumn = state.sortColumn,
+            sortAscending = state.sortAscending,
+            onSelectSort = viewModel::selectSortFromSheet,
+            onDismiss = { viewModel.setSortSheetOpen(false) }
+        )
+    }
+
     if (selectedDetailRow != null) {
         SymbolDetailSheet(
             row = selectedDetailRow,
             detailExtra = state.detailExtra,
             isExtraLoading = state.isDetailExtraLoading,
             onTogglePin = viewModel::togglePinSymbol,
+            onUpdateTargetVolPct = viewModel::updateTargetVolPct,
+            onSelectValtMoveMode = viewModel::selectValtMoveMode,
             onDismiss = viewModel::closeSymbolDetail
         )
     }
