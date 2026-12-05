@@ -179,6 +179,7 @@ data class ValtVolatilityState(
     val moveMode: ValtMoveMode = ValtMoveMode.BODY_ONLY,
     val valtPeriod: Int = 20,
     val targetVolPct: Double = 1.5,
+    val highIntensityPct: Double = 4.0,
     val rawIntensityYardstick: Double = 0.0,
     val volScaleFactor: Double = 0.0,
     val latestRawMovePct: Double = 0.0,
@@ -190,6 +191,7 @@ data class ValtVolatilityState(
         fun activeDefault(
             targetVolPct: Double = 1.5,
             rawIntensityYardstick: Double = 1.5,
+            highIntensityPct: Double = 4.0,
             moveMode: ValtMoveMode = ValtMoveMode.BODY_ONLY
         ): ValtVolatilityState {
             val safeTarget = targetVolPct.coerceAtLeast(0.01)
@@ -198,12 +200,13 @@ data class ValtVolatilityState(
                 moveMode = moveMode,
                 valtPeriod = 20,
                 targetVolPct = safeTarget,
+                highIntensityPct = highIntensityPct,
                 rawIntensityYardstick = rawIntensityYardstick,
                 volScaleFactor = scale,
                 latestRawMovePct = rawIntensityYardstick,
                 intensityRatio = if (rawIntensityYardstick > 0.0) 1.0 else 0.0,
                 isDeadMarket = scale < 1.0,
-                isHighIntensity = rawIntensityYardstick >= 1.5
+                isHighIntensity = rawIntensityYardstick >= highIntensityPct
             )
         }
     }

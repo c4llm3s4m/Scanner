@@ -9,6 +9,7 @@ import com.siam.perpradarscanner.data.model.OpenInterestResponse
 import com.siam.perpradarscanner.data.model.PremiumIndexResponse
 import com.siam.perpradarscanner.data.model.SymbolDetailExtra
 import com.siam.perpradarscanner.data.model.Ticker24hrResponse
+import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.TopTraderLongShortRatioResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -22,6 +23,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 data class SymbolTelemetryBundle(
@@ -45,6 +47,15 @@ class BinanceFuturesClient(
 ) {
     companion object {
         private const val EXCHANGE_INFO_TTL_MS = 60 * 60 * 1_000L
+
+        fun futuresDataPeriodFor(timeframe: String): String {
+            val normalized = timeframe.trim().lowercase(Locale.US)
+            return when (normalized) {
+                "1m" -> "5m"
+                "5m", "15m", "30m", "1h", "4h", "1d" -> normalized
+                else -> "5m"
+            }
+        }
     }
 
     private val json = Json {
@@ -128,15 +139,16 @@ class BinanceFuturesClient(
     }
 
     suspend fun fetchDetailExtras(symbol: String, timeframe: String): SymbolDetailExtra = coroutineScope {
+        val period = futuresDataPeriodFor(timeframe)
         val takerDeferred = async {
             runCatching {
-                val body = executeGet("$baseUrl/futures/data/takerlongshortRatio?symbol=$symbol&period=$timeframe&limit=1")
+                val body = executeGet("$baseUrl/futures/data/takerlongshortRatio?symbol=$symbol&period=$period&limit=1")
                 json.decodeFromString<List<TakerLongShortRatioDto>>(body).lastOrNull()?.buySellRatio?.toDoubleOrNull()
             }.getOrNull()
         }
         val topAccDeferred = async {
             runCatching {
-                val body = executeGet("$baseUrl/futures/data/topLongShortAccountRatio?symbol=$symbol&period=$timeframe&limit=1")
+                val body = executeGet("$baseUrl/futures/data/topLongShortAccountRatio?symbol=$symbol&period=$period&limit=1")
                 json.decodeFromString<List<TopTraderLongShortRatioResponse>>(body).lastOrNull()?.ratioDouble
             }.getOrNull()
         }
@@ -158,22 +170,26 @@ class BinanceFuturesClient(
     }
 
     suspend fun fetchOpenInterestHist(symbol: String, timeframe: String): List<OpenInterestHistResponse> {
-        val body = executeGet("$baseUrl/futures/data/openInterestHist?symbol=$symbol&period=$timeframe&limit=50")
+        val period = futuresDataPeriodFor(timeframe)
+        val body = executeGet("$baseUrl/futures/data/openInterestHist?symbol=$symbol&period=$period&limit=50")
         return json.decodeFromString(body)
     }
 
     suspend fun fetchGlobalLongShort(symbol: String, timeframe: String): List<GlobalLongShortRatioResponse> {
-        val body = executeGet("$baseUrl/futures/data/globalLongShortAccountRatio?symbol=$symbol&period=$timeframe&limit=50")
+        val period = futuresDataPeriodFor(timeframe)
+        val body = executeGet("$baseUrl/futures/data/globalLongShortAccountRatio?symbol=$symbol&period=$period&limit=50")
         return json.decodeFromString(body)
     }
 
     suspend fun fetchTopTraderPosition(symbol: String, timeframe: String): List<TopTraderLongShortRatioResponse> {
-        val body = executeGet("$baseUrl/futures/data/topLongShortPositionRatio?symbol=$symbol&period=$timeframe&limit=50")
+        val period = futuresDataPeriodFor(timeframe)
+        val body = executeGet("$baseUrl/futures/data/topLongShortPositionRatio?symbol=$symbol&period=$period&limit=50")
         return json.decodeFromString(body)
     }
 
     suspend fun fetchKlines(symbol: String, timeframe: String): List<KlineCandle> {
-        val body = executeGet("$baseUrl/fapi/v1/klines?symbol=$symbol&interval=$timeframe&limit=50")
+        val interval = Timeframe.fromApi(timeframe).apiValue
+        val body = executeGet("$baseUrl/fapi/v1/klines?symbol=$symbol&interval=$interval&limit=50")
         val root: JsonArray = json.parseToJsonElement(body).jsonArray
         return root.mapNotNull { elem ->
             val arr = elem.jsonArray

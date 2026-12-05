@@ -218,6 +218,7 @@ fun ScannerScreen(
             isExtraLoading = state.isDetailExtraLoading,
             onTogglePin = viewModel::togglePinSymbol,
             onUpdateTargetVolPct = viewModel::updateTargetVolPct,
+            onResetTargetVolPct = viewModel::resetTargetVolPct,
             onSelectValtMoveMode = viewModel::selectValtMoveMode,
             onDismiss = viewModel::closeSymbolDetail
         )

@@ -103,8 +103,9 @@ object TelemetryFormat {
         WarningFlag.DEAD_MARKET -> AmberWarning
     }
 
-    fun valtScaleColor(volScaleFactor: Double, isHighIntensity: Boolean): Color = when {
+    fun valtScaleColor(volScaleFactor: Double, isHighIntensity: Boolean = false): Color = when {
         volScaleFactor >= 1.0 && isHighIntensity -> GreenPositive
+        volScaleFactor >= 1.0 -> GreenPositive
         volScaleFactor >= 0.65 -> AmberWarning
         else -> CoralNegative
     }

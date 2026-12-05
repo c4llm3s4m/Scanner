@@ -51,6 +51,9 @@ object OiFlowRegimeEngine {
         }
     }
 
+    fun getTimeframeDurationMs(timeframe: String): Long =
+        Timeframe.durationMsFor(timeframe)
+
     fun evaluate(
         session: SymbolSession,
         timeframe: String,
@@ -71,7 +74,7 @@ object OiFlowRegimeEngine {
             return Card6OiFlowRegimeState()
         }
 
-        val windowMs = Timeframe.durationMsFor(timeframe)
+        val windowMs = getTimeframeDurationMs(timeframe)
         val currentSnap = validSnapshots.last()
         val targetTs = nowMs - windowMs
         val anchorSnap = validSnapshots.findLast { it.timestampMs <= targetTs } ?: validSnapshots.first()

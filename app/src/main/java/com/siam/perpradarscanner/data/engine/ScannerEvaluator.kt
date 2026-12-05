@@ -171,14 +171,11 @@ object ScannerEvaluator {
         return flags
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun isValtVolatilityGatePassed(
         valtState: ValtVolatilityState,
         timeframe: String = "5m"
-    ): Boolean {
-        val scaleOk = !valtState.isDeadMarket && valtState.volScaleFactor >= 1.0
-        val highIntensityOk = timeframe != "5m" || valtState.isHighIntensity
-        return scaleOk && highIntensityOk
-    }
+    ): Boolean = !valtState.isDeadMarket && valtState.volScaleFactor >= 1.0
 
     fun evaluateCleanEarlyBull(
         confirmedStage: String,
@@ -212,8 +209,9 @@ object ScannerEvaluator {
         val gate3Detail = "Standoff=${card8.isLeveragedStandoff}, LongTrap=${WarningFlag.LONG_TRAP in warningFlags}, " +
             "SqueezeRisk=${WarningFlag.SQUEEZE_RISK in warningFlags}, Inv=${card8.inventoryScore} (${card8.invVsFlowBias}), " +
             "VolScale=${"%.2f".format(Locale.US, valtState.volScaleFactor)}x, " +
-            "Raw=${"%.2f".format(Locale.US, valtState.rawIntensityYardstick)}% " +
-            "(Target ${"%.2f".format(Locale.US, valtState.targetVolPct)}%, HighInt>=1.5%)"
+            "Raw=${"%.2f".format(Locale.US, valtState.rawIntensityYardstick)}%, " +
+            "Active Range=${"%.2f".format(Locale.US, valtState.targetVolPct)}%..${"%.2f".format(Locale.US, valtState.highIntensityPct)}%, " +
+            "HighInt=${valtState.isHighIntensity}"
 
         return CleanGateChecklist(
             isClean = gate1 && gate2 && gate3,
@@ -263,8 +261,9 @@ object ScannerEvaluator {
             "ShortTrap=${card8.consensusState == "SHORT TRAP" || card7.activeRegime == "SHORT TRAP"}, " +
             "Inv=${card8.inventoryScore} (${card8.invVsFlowBias}), " +
             "VolScale=${"%.2f".format(Locale.US, valtState.volScaleFactor)}x, " +
-            "Raw=${"%.2f".format(Locale.US, valtState.rawIntensityYardstick)}% " +
-            "(Target ${"%.2f".format(Locale.US, valtState.targetVolPct)}%, HighInt>=1.5%)"
+            "Raw=${"%.2f".format(Locale.US, valtState.rawIntensityYardstick)}%, " +
+            "Active Range=${"%.2f".format(Locale.US, valtState.targetVolPct)}%..${"%.2f".format(Locale.US, valtState.highIntensityPct)}%, " +
+            "HighInt=${valtState.isHighIntensity}"
 
         return CleanGateChecklist(
             isClean = gate1 && gate2 && gate3,

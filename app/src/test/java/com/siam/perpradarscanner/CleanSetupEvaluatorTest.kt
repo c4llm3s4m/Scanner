@@ -235,15 +235,56 @@ class CleanSetupEvaluatorTest {
     }
 
     @Test
-    fun valtGate3_on5mRequiresHighIntensityEvenIfTargetLowered() {
-        val lowRawFullScale = ValtVolatilityState(
-            targetVolPct = 1.0,
-            rawIntensityYardstick = 1.2,
+    fun valtGate3_usesTimeframeScaledThresholdAndPassesActiveRange() {
+        // On 15m (default 4.0% - 7.5%), < 4.0% is DEAD_MARKET and fails Gate 3
+        val dead15m = ValtVolatilityState(
+            targetVolPct = 4.0,
+            highIntensityPct = 7.5,
+            rawIntensityYardstick = 3.5,
+            volScaleFactor = 3.5 / 4.0,
+            isDeadMarket = true,
+            isHighIntensity = false
+        )
+        val bearOi = Card6OiFlowRegimeState(activeRegime = "NEW SHORTS", oiRegime20 = "NEW SHORT EXPANSION")
+        val bearFlow = Card7OrderFlowRegimeState(activeRegime = "EXPANSIVE SELLING", deltaPct = -15.0)
+        val bear8 = bearConsensus()
+        val dead15mFlags = ScannerEvaluator.computeWarningFlags(bearOi, bearFlow, bear8, valtState = dead15m)
+        assertTrue(WarningFlag.DEAD_MARKET in dead15mFlags)
+        assertFalse(ScannerEvaluator.isValtVolatilityGatePassed(dead15m, "15m"))
+
+        // On 15m, >= 4.0% passes Gate 3 even before reaching 7.5% highIntensityPct
+        val active15m = ValtVolatilityState(
+            targetVolPct = 4.0,
+            highIntensityPct = 7.5,
+            rawIntensityYardstick = 4.5,
             volScaleFactor = 1.0,
             isDeadMarket = false,
             isHighIntensity = false
         )
-        assertFalse(ScannerEvaluator.isValtVolatilityGatePassed(lowRawFullScale, "5m"))
-        assertTrue(ScannerEvaluator.isValtVolatilityGatePassed(lowRawFullScale, "15m"))
+        val active15mFlags = ScannerEvaluator.computeWarningFlags(bearOi, bearFlow, bear8, valtState = active15m)
+        assertFalse(WarningFlag.DEAD_MARKET in active15mFlags)
+        assertTrue(ScannerEvaluator.isValtVolatilityGatePassed(active15m, "15m"))
+        val clean15mBear = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            card6 = bearOi,
+            card7 = bearFlow,
+            card8 = bear8,
+            warningFlags = active15mFlags,
+            valtState = active15m,
+            timeframe = "15m"
+        )
+        assertTrue(clean15mBear.gate3Passed)
+        assertTrue(clean15mBear.isClean)
+
+        // On 5m (default 1.5% - 4.0%), >= 1.5% passes Gate 3 in active range
+        val active5m = ValtVolatilityState(
+            targetVolPct = 1.5,
+            highIntensityPct = 4.0,
+            rawIntensityYardstick = 2.0,
+            volScaleFactor = 1.0,
+            isDeadMarket = false,
+            isHighIntensity = false
+        )
+        assertTrue(ScannerEvaluator.isValtVolatilityGatePassed(active5m, "5m"))
     }
 }

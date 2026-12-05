@@ -42,6 +42,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.OutlinedButton
 import com.siam.perpradarscanner.data.engine.ScannerEvaluator
+import com.siam.perpradarscanner.data.engine.ValtEngine
 import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.model.CleanGateChecklist
 import com.siam.perpradarscanner.data.model.ScannerRowState
@@ -53,6 +54,7 @@ import com.siam.perpradarscanner.ui.theme.CardBackground
 import com.siam.perpradarscanner.ui.theme.CoralNegative
 import com.siam.perpradarscanner.ui.theme.DebugPanelBg
 import com.siam.perpradarscanner.ui.theme.ElevatedBorder
+import com.siam.perpradarscanner.ui.theme.EmeraldBull
 import com.siam.perpradarscanner.ui.theme.GoldNeutral
 import com.siam.perpradarscanner.ui.theme.GrayText
 import com.siam.perpradarscanner.ui.theme.GreenPositive
@@ -68,6 +70,7 @@ fun SymbolDetailSheet(
     isExtraLoading: Boolean,
     onTogglePin: (String) -> Unit,
     onUpdateTargetVolPct: (String, Double) -> Unit,
+    onResetTargetVolPct: (String) -> Unit,
     onSelectValtMoveMode: (ValtMoveMode) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -258,6 +261,7 @@ fun SymbolDetailSheet(
             ValtVolatilityDetailSection(
                 row = row,
                 onUpdateTargetVolPct = onUpdateTargetVolPct,
+                onResetTargetVolPct = onResetTargetVolPct,
                 onSelectValtMoveMode = onSelectValtMoveMode
             )
 
@@ -525,15 +529,22 @@ private fun DetailPill(text: String, color: Color) {
 
 private fun fmtPts(pts: Int): String = if (pts >= 0) "+$pts" else "$pts"
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ValtVolatilityDetailSection(
     row: ScannerRowState,
     onUpdateTargetVolPct: (String, Double) -> Unit,
+    onResetTargetVolPct: (String) -> Unit,
     onSelectValtMoveMode: (ValtMoveMode) -> Unit
 ) {
     val v = row.valtState
     val gatePassed = ScannerEvaluator.isValtVolatilityGatePassed(v, row.timeframe)
     val scaleColor = TelemetryFormat.valtScaleColor(v.volScaleFactor, v.isHighIntensity)
+    val (rangeBadgeText, rangeBadgeColor) = when {
+        v.isDeadMarket -> "DEAD MARKET" to AmberWarning
+        v.isHighIntensity -> "HIGH INTENSITY" to GreenPositive
+        else -> "ACTIVE RANGE" to EmeraldBull
+    }
 
     Text(
         text = "VALT VOLATILITY GATE (${row.timeframe})",
@@ -562,8 +573,8 @@ private fun ValtVolatilityDetailSection(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DetailPill(
-                    text = if (v.isDeadMarket) "DEAD MARKET (VolScale < 1.0x)" else "VOL ACTIVE (≥1.0x)",
-                    color = if (v.isDeadMarket) AmberWarning else GreenPositive
+                    text = rangeBadgeText,
+                    color = rangeBadgeColor
                 )
                 DetailPill(
                     text = if (gatePassed) "GATE 3 VOL: PASS" else "GATE 3 VOL: FAIL",
@@ -583,38 +594,69 @@ private fun ValtVolatilityDetailSection(
                 ValtMetricBlock(
                     label = "Raw Intensity Yardstick (20b)",
                     value = "${"%.2f".format(Locale.US, v.rawIntensityYardstick)}%",
-                    color = if (v.isHighIntensity) GreenPositive else AmberWarning
+                    color = if (!v.isDeadMarket) GreenPositive else AmberWarning
                 )
                 ValtMetricBlock(
                     label = "Latest Candle Move %",
                     value = "${"%.2f".format(Locale.US, v.latestRawMovePct)}% (${"%.2f".format(Locale.US, v.intensityRatio)}x avg)",
                     color = LightText
                 )
+                ValtMetricBlock(
+                    label = "Active Range",
+                    value = "${"%.2f".format(Locale.US, v.targetVolPct)}% – ${"%.2f".format(Locale.US, v.highIntensityPct)}%",
+                    color = if (v.isHighIntensity) GreenPositive else AccentBlue
+                )
             }
+
+            Text(
+                text = "Active Range: ${"%.2f".format(Locale.US, v.targetVolPct)}% – ${"%.2f".format(Locale.US, v.highIntensityPct)}%",
+                style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                color = GrayText
+            )
 
             HorizontalDivider(color = ElevatedBorder)
 
             // Target Vol % inline adjuster
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
                         text = "Target Vol % (${row.timeframe}): ${"%.2f".format(Locale.US, v.targetVolPct)}%",
                         style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
                         color = LightText,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.align(Alignment.CenterVertically)
                     )
 
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        if (v.targetVolPct >= 5.0) {
+                            OutlinedButton(
+                                onClick = {
+                                    onUpdateTargetVolPct(
+                                        row.timeframe,
+                                        (v.targetVolPct - 1.0).coerceAtLeast(ValtEngine.MIN_TARGET_VOL_PCT)
+                                    )
+                                },
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, ElevatedBorder),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("-1.0%", style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = LightText)
+                            }
+                        }
                         OutlinedButton(
                             onClick = {
-                                onUpdateTargetVolPct(row.timeframe, (v.targetVolPct - 0.25).coerceAtLeast(0.25))
+                                onUpdateTargetVolPct(
+                                    row.timeframe,
+                                    (v.targetVolPct - 0.25).coerceAtLeast(ValtEngine.MIN_TARGET_VOL_PCT)
+                                )
                             },
                             shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(1.dp, ElevatedBorder),
@@ -625,7 +667,10 @@ private fun ValtVolatilityDetailSection(
                         }
                         OutlinedButton(
                             onClick = {
-                                onUpdateTargetVolPct(row.timeframe, (v.targetVolPct + 0.25).coerceAtMost(10.0))
+                                onUpdateTargetVolPct(
+                                    row.timeframe,
+                                    (v.targetVolPct + 0.25).coerceAtMost(ValtEngine.MAX_TARGET_VOL_PCT)
+                                )
                             },
                             shape = RoundedCornerShape(6.dp),
                             border = BorderStroke(1.dp, ElevatedBorder),
@@ -634,6 +679,31 @@ private fun ValtVolatilityDetailSection(
                         ) {
                             Text("+0.25%", style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = LightText)
                         }
+                        if (v.targetVolPct >= 5.0) {
+                            OutlinedButton(
+                                onClick = {
+                                    onUpdateTargetVolPct(
+                                        row.timeframe,
+                                        (v.targetVolPct + 1.0).coerceAtMost(ValtEngine.MAX_TARGET_VOL_PCT)
+                                    )
+                                },
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, ElevatedBorder),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(28.dp)
+                            ) {
+                                Text("+1.0%", style = MaterialTheme.typography.labelSmall.merge(TabularStyle), color = LightText)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { onResetTargetVolPct(row.timeframe) },
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("Reset Default", style = MaterialTheme.typography.labelSmall, color = AccentBlue)
+                        }
                     }
                 }
 
@@ -641,7 +711,7 @@ private fun ValtVolatilityDetailSection(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    listOf(1.0, 1.5, 2.0, 2.5).forEach { presetVal ->
+                    ValtEngine.quickPresetsForTimeframe(row.timeframe).forEach { presetVal ->
                         val active = kotlin.math.abs(v.targetVolPct - presetVal) < 0.01
                         Surface(
                             color = if (active) AccentBlue.copy(alpha = 0.2f) else DebugPanelBg,
@@ -695,7 +765,8 @@ private fun ValtVolatilityDetailSection(
                 )
                 Text(
                     text = "Gate 3 Volatility Check: VolScale ${"%.2f".format(Locale.US, v.volScaleFactor)}x (>= 1.00x) " +
-                        "& Raw Intensity ${"%.2f".format(Locale.US, v.rawIntensityYardstick)}% (>= 1.50%)",
+                        "| Raw ${"%.2f".format(Locale.US, v.rawIntensityYardstick)}% " +
+                        "| Active Range ${"%.2f".format(Locale.US, v.targetVolPct)}%..${"%.2f".format(Locale.US, v.highIntensityPct)}%",
                     style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                     color = if (gatePassed) LightText else GrayText
                 )

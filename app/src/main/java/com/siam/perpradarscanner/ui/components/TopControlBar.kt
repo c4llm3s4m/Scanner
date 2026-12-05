@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -48,6 +50,7 @@ import com.siam.perpradarscanner.data.model.LimiterState
 import com.siam.perpradarscanner.data.model.RateLimitTelemetry
 import com.siam.perpradarscanner.data.model.ScanCadence
 import com.siam.perpradarscanner.data.model.SortColumn
+import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.UniversePreset
 import com.siam.perpradarscanner.data.model.WsConnectionState
 import com.siam.perpradarscanner.ui.theme.AccentBlue
@@ -190,27 +193,28 @@ fun TopControlBar(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Timeframe segmented control
+                // Timeframe segmented control (scrollable for all 7 timeframes)
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(CardBackground)
                         .border(1.dp, ElevatedBorder, RoundedCornerShape(8.dp))
+                        .horizontalScroll(rememberScrollState())
                         .padding(2.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    listOf("5m", "15m", "1h").forEach { tf ->
-                        val selected = timeframe == tf
+                    Timeframe.entries.forEach { tf ->
+                        val selected = timeframe.equals(tf.apiValue, ignoreCase = true)
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(if (selected) AccentBlue else Color.Transparent)
-                                .clickable { onSelectTimeframe(tf) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                .clickable { onSelectTimeframe(tf.apiValue) }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = tf,
+                                text = tf.label,
                                 style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
                                 color = if (selected) LightText else GrayText,
                                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium

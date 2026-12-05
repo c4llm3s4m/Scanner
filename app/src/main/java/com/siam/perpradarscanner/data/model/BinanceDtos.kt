@@ -2,23 +2,20 @@ package com.siam.perpradarscanner.data.model
 
 import kotlinx.serialization.Serializable
 
-enum class Timeframe(val apiValue: String, val durationMs: Long) {
-    TF_1M("1m", 60_000L),
-    TF_5M("5m", 300_000L),
-    TF_15M("15m", 900_000L),
-    TF_1H("1h", 3_600_000L);
+enum class Timeframe(val apiValue: String, val label: String, val durationMs: Long) {
+    TF_1M("1m", "1m", 60_000L),
+    TF_5M("5m", "5m", 300_000L),
+    TF_15M("15m", "15m", 900_000L),
+    TF_30M("30m", "30m", 1_800_000L),
+    TF_1H("1h", "1h", 3_600_000L),
+    TF_4H("4h", "4h", 14_400_000L),
+    TF_1D("1d", "1D", 86_400_000L);
 
     companion object {
         fun fromApi(value: String): Timeframe =
-            entries.firstOrNull { it.apiValue == value } ?: TF_5M
+            entries.firstOrNull { it.apiValue.equals(value.trim(), ignoreCase = true) } ?: TF_5M
 
-        fun durationMsFor(tf: String): Long = when (tf) {
-            "1m" -> 60_000L
-            "5m" -> 300_000L
-            "15m" -> 900_000L
-            "1h" -> 3_600_000L
-            else -> 300_000L
-        }
+        fun durationMsFor(tf: String): Long = fromApi(tf).durationMs
     }
 }
 

@@ -23,6 +23,7 @@ import com.siam.perpradarscanner.data.model.StageTransitionEvent
 import com.siam.perpradarscanner.data.model.SymbolDetailExtra
 import com.siam.perpradarscanner.data.model.SymbolSession
 import com.siam.perpradarscanner.data.model.Ticker24hrResponse
+import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.UniversePreset
 import com.siam.perpradarscanner.data.model.ValtMoveMode
 import com.siam.perpradarscanner.data.model.WsConnectionState
@@ -97,7 +98,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     private val _uiState = MutableStateFlow(
         run {
-            val initialTf = prefs.getTimeframe().let { if (it in listOf("5m", "15m", "1h")) it else "5m" }
+            val supported = Timeframe.entries.map { it.apiValue }
+            val initialTf = prefs.getTimeframe().let { tf ->
+                supported.firstOrNull { it.equals(tf, ignoreCase = true) } ?: Timeframe.TF_5M.apiValue
+            }
             ScannerUiState(
                 timeframe = initialTf,
                 preset = prefs.getPreset(),
@@ -223,18 +227,19 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun selectTimeframe(newTimeframe: String) {
-        if (newTimeframe !in listOf("5m", "15m", "1h")) return
-        if (_uiState.value.timeframe == newTimeframe) return
+        val supported = Timeframe.entries.map { it.apiValue }
+        val canonicalTf = supported.firstOrNull { it.equals(newTimeframe, ignoreCase = true) } ?: return
+        if (_uiState.value.timeframe == canonicalTf) return
 
-        prefs.setTimeframe(newTimeframe)
+        prefs.setTimeframe(canonicalTf)
         scanJob?.cancel()
-        sessions.values.forEach { it.clearForTimeframeSwitch(newTimeframe) }
+        sessions.values.forEach { it.clearForTimeframeSwitch(canonicalTf) }
         rowCache.clear()
 
         _uiState.update { state ->
             state.copy(
-                timeframe = newTimeframe,
-                targetVolPct = prefs.getTargetVolPct(newTimeframe),
+                timeframe = canonicalTf,
+                targetVolPct = prefs.getTargetVolPct(canonicalTf),
                 isScanning = false,
                 scanProgressCompleted = 0,
                 scanProgressTotal = 0,
@@ -325,10 +330,21 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateTargetVolPct(timeframe: String, value: Double) {
-        val clamped = value.coerceIn(0.25, 10.0)
-        prefs.setTargetVolPct(timeframe, clamped)
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        val clamped = value.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
+        prefs.setTargetVolPct(canonicalTf, clamped)
         recomputeAllRowsValt(
-            targetVolPct = if (_uiState.value.timeframe == timeframe) clamped else _uiState.value.targetVolPct,
+            targetVolPct = if (_uiState.value.timeframe.equals(canonicalTf, ignoreCase = true)) clamped else _uiState.value.targetVolPct,
+            moveMode = _uiState.value.valtMoveMode
+        )
+    }
+
+    fun resetTargetVolPct(timeframe: String) {
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        prefs.resetTargetVolPct(canonicalTf)
+        val restoredDefault = prefs.getTargetVolPct(canonicalTf)
+        recomputeAllRowsValt(
+            targetVolPct = if (_uiState.value.timeframe.equals(canonicalTf, ignoreCase = true)) restoredDefault else _uiState.value.targetVolPct,
             moveMode = _uiState.value.valtMoveMode
         )
     }
@@ -349,18 +365,21 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 val newValt = if (session != null && session.klines.isNotEmpty()) {
                     ValtEngine.evaluate(
                         session = session,
+                        timeframe = existing.timeframe,
                         targetVolPct = targetVolPct,
                         moveMode = moveMode
                     )
                 } else {
-                    val safeTarget = targetVolPct.coerceIn(0.1, 20.0)
+                    val spec = ValtEngine.defaultSpecForTimeframe(existing.timeframe)
+                    val safeTarget = targetVolPct.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
                     val newScale = (existing.valtState.rawIntensityYardstick / safeTarget).coerceIn(0.0, 1.0)
                     existing.valtState.copy(
                         moveMode = moveMode,
                         targetVolPct = safeTarget,
+                        highIntensityPct = spec.highIntensityPct,
                         volScaleFactor = newScale,
                         isDeadMarket = newScale < 1.0,
-                        isHighIntensity = existing.valtState.rawIntensityYardstick >= ValtEngine.HIGH_INTENSITY_MIN_PCT
+                        isHighIntensity = existing.valtState.rawIntensityYardstick >= spec.highIntensityPct
                     )
                 }
 
@@ -705,6 +724,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val targetVolPct = prefs.getTargetVolPct(timeframe)
         val valtState = ValtEngine.evaluate(
             session = session,
+            timeframe = timeframe,
             targetVolPct = targetVolPct,
             moveMode = currentState.valtMoveMode
         )

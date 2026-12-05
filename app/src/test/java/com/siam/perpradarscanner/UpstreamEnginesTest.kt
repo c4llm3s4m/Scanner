@@ -10,13 +10,76 @@ import com.siam.perpradarscanner.data.model.KlineCandle
 import com.siam.perpradarscanner.data.model.OpenInterestHistResponse
 import com.siam.perpradarscanner.data.model.PremiumIndexResponse
 import com.siam.perpradarscanner.data.model.SymbolSession
+import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.TopTraderLongShortRatioResponse
 import com.siam.perpradarscanner.data.model.WyckoffDebugState
+import com.siam.perpradarscanner.data.network.BinanceFuturesClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class UpstreamEnginesTest {
+
+    @Test
+    fun timeframeMapping_supportsAll7TimeframesAndCaseInsensitiveApiStrings() {
+        assertEquals(7, Timeframe.entries.size)
+        assertEquals(60_000L, Timeframe.durationMsFor("1m"))
+        assertEquals(300_000L, Timeframe.durationMsFor("5m"))
+        assertEquals(900_000L, Timeframe.durationMsFor("15m"))
+        assertEquals(1_800_000L, Timeframe.durationMsFor("30m"))
+        assertEquals(3_600_000L, Timeframe.durationMsFor("1h"))
+        assertEquals(14_400_000L, Timeframe.durationMsFor("4h"))
+        assertEquals(86_400_000L, Timeframe.durationMsFor("1d"))
+        assertEquals(86_400_000L, Timeframe.durationMsFor("1D"))
+
+        assertEquals(Timeframe.TF_1D, Timeframe.fromApi("1d"))
+        assertEquals(Timeframe.TF_1D, Timeframe.fromApi("1D"))
+        assertEquals("1D", Timeframe.TF_1D.label)
+
+        assertEquals(1_800_000L, OiFlowRegimeEngine.getTimeframeDurationMs("30m"))
+        assertEquals(14_400_000L, OiFlowRegimeEngine.getTimeframeDurationMs("4h"))
+        assertEquals(86_400_000L, OiFlowRegimeEngine.getTimeframeDurationMs("1D"))
+    }
+
+    @Test
+    fun binanceFuturesDataPeriod_maps1mTo5mAndPassesOther6Through() {
+        assertEquals("5m", BinanceFuturesClient.futuresDataPeriodFor("1m"))
+        assertEquals("5m", BinanceFuturesClient.futuresDataPeriodFor("1M"))
+        assertEquals("5m", BinanceFuturesClient.futuresDataPeriodFor("5m"))
+        assertEquals("15m", BinanceFuturesClient.futuresDataPeriodFor("15m"))
+        assertEquals("30m", BinanceFuturesClient.futuresDataPeriodFor("30m"))
+        assertEquals("1h", BinanceFuturesClient.futuresDataPeriodFor("1h"))
+        assertEquals("4h", BinanceFuturesClient.futuresDataPeriodFor("4h"))
+        assertEquals("1d", BinanceFuturesClient.futuresDataPeriodFor("1d"))
+        assertEquals("1d", BinanceFuturesClient.futuresDataPeriodFor("1D"))
+    }
+
+    @Test
+    fun wyckoffThresholds_calibratedForAll7Timeframes() {
+        val t1m = OrderFlowWyckoffEngine.getThresholds("1m")
+        assertEquals(0.03, t1m.absMax, 1e-9)
+        assertEquals(0.20, t1m.vacMin, 1e-9)
+        assertEquals(15.0, t1m.trigger, 1e-9)
+        assertEquals(1.0, t1m.scaleFactor, 1e-9)
+
+        val t30m = OrderFlowWyckoffEngine.getThresholds("30m")
+        assertEquals(0.17, t30m.absMax, 1e-9)
+        assertEquals(1.05, t30m.vacMin, 1e-9)
+        assertEquals(11.0, t30m.trigger, 1e-9)
+        assertEquals(5.4, t30m.scaleFactor, 1e-9)
+
+        val t4h = OrderFlowWyckoffEngine.getThresholds("4h")
+        assertEquals(0.45, t4h.absMax, 1e-9)
+        assertEquals(3.00, t4h.vacMin, 1e-9)
+        assertEquals(8.5, t4h.trigger, 1e-9)
+        assertEquals(15.0, t4h.scaleFactor, 1e-9)
+
+        val t1d = OrderFlowWyckoffEngine.getThresholds("1D")
+        assertEquals(1.10, t1d.absMax, 1e-9)
+        assertEquals(7.00, t1d.vacMin, 1e-9)
+        assertEquals(7.0, t1d.trigger, 1e-9)
+        assertEquals(36.0, t1d.scaleFactor, 1e-9)
+    }
 
     @Test
     fun wyckoffEngine_precedenceAndEffort_exact() {

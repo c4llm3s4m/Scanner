@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.content.edit
 import com.siam.perpradarscanner.data.engine.ValtEngine
 import com.siam.perpradarscanner.data.model.ScanCadence
+import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.UniversePreset
 import com.siam.perpradarscanner.data.model.ValtMoveMode
 
@@ -20,12 +21,19 @@ class ScannerPreferences(context: Context) {
         }
     }
 
-    fun getTimeframe(): String =
-        prefs.getString(KEY_TIMEFRAME, "5m") ?: "5m"
+    fun getTimeframe(): String {
+        val raw = prefs.getString(KEY_TIMEFRAME, Timeframe.TF_5M.apiValue)
+        return Timeframe.entries.firstOrNull {
+            it.apiValue.equals(raw, ignoreCase = true)
+        }?.apiValue ?: Timeframe.TF_5M.apiValue
+    }
 
     fun setTimeframe(tf: String) {
+        val valid = Timeframe.entries.firstOrNull {
+            it.apiValue.equals(tf, ignoreCase = true)
+        }?.apiValue ?: Timeframe.TF_5M.apiValue
         prefs.edit {
-            putString(KEY_TIMEFRAME, tf)
+            putString(KEY_TIMEFRAME, valid)
         }
     }
 
@@ -54,14 +62,28 @@ class ScannerPreferences(context: Context) {
     }
 
     fun getTargetVolPct(timeframe: String): Double {
-        val raw = prefs.getFloat("${KEY_TARGET_VOL_PREFIX}$timeframe", ValtEngine.DEFAULT_TARGET_VOL_PCT.toFloat())
-        return raw.toDouble().coerceIn(0.25, 10.0)
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        val key = "${KEY_TARGET_VOL_PREFIX}$canonicalTf"
+        val defaultVal = ValtEngine.defaultSpecForTimeframe(canonicalTf).minTargetVolPct
+        if (!prefs.contains(key)) {
+            return defaultVal
+        }
+        val raw = prefs.getFloat(key, defaultVal.toFloat())
+        return raw.toDouble().coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
     }
 
     fun setTargetVolPct(timeframe: String, value: Double) {
-        val clamped = value.coerceIn(0.25, 10.0)
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        val clamped = value.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
         prefs.edit {
-            putFloat("${KEY_TARGET_VOL_PREFIX}$timeframe", clamped.toFloat())
+            putFloat("${KEY_TARGET_VOL_PREFIX}$canonicalTf", clamped.toFloat())
+        }
+    }
+
+    fun resetTargetVolPct(timeframe: String) {
+        val canonicalTf = Timeframe.fromApi(timeframe).apiValue
+        prefs.edit {
+            remove("${KEY_TARGET_VOL_PREFIX}$canonicalTf")
         }
     }
 

@@ -32,13 +32,17 @@ object OrderFlowWyckoffEngine {
         "THIN-BID DROP"
     )
 
-    fun getThresholds(timeframe: String): WyckoffThresholds = when (timeframe) {
-        "1m" -> WyckoffThresholds(absMax = 0.03, vacMin = 0.20, trigger = 15.0, scaleFactor = 1.0)
-        "5m" -> WyckoffThresholds(absMax = 0.07, vacMin = 0.45, trigger = 14.0, scaleFactor = 2.2)
-        "15m" -> WyckoffThresholds(absMax = 0.12, vacMin = 0.75, trigger = 12.0, scaleFactor = 3.8)
-        "1h" -> WyckoffThresholds(absMax = 0.22, vacMin = 1.50, trigger = 10.0, scaleFactor = 7.5)
-        else -> WyckoffThresholds(absMax = 0.07, vacMin = 0.45, trigger = 14.0, scaleFactor = 2.2)
-    }
+    fun getThresholds(timeframe: String): WyckoffThresholds =
+        when (timeframe.trim().lowercase(Locale.US)) {
+            "1m" -> WyckoffThresholds(absMax = 0.03, vacMin = 0.20, trigger = 15.0, scaleFactor = 1.0)
+            "5m" -> WyckoffThresholds(absMax = 0.07, vacMin = 0.45, trigger = 14.0, scaleFactor = 2.2)
+            "15m" -> WyckoffThresholds(absMax = 0.12, vacMin = 0.75, trigger = 12.0, scaleFactor = 3.8)
+            "30m" -> WyckoffThresholds(absMax = 0.17, vacMin = 1.05, trigger = 11.0, scaleFactor = 5.4)
+            "1h" -> WyckoffThresholds(absMax = 0.22, vacMin = 1.50, trigger = 10.0, scaleFactor = 7.5)
+            "4h" -> WyckoffThresholds(absMax = 0.45, vacMin = 3.00, trigger = 8.5, scaleFactor = 15.0)
+            "1d" -> WyckoffThresholds(absMax = 1.10, vacMin = 7.00, trigger = 7.0, scaleFactor = 36.0)
+            else -> WyckoffThresholds(absMax = 0.07, vacMin = 0.45, trigger = 14.0, scaleFactor = 2.2)
+        }
 
     fun classifyRegime(
         deltaPct: Double,
