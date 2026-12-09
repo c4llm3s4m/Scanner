@@ -116,6 +116,7 @@ fun ScannerScreen(
                     wsState = state.wsState,
                     pinnedCount = state.pinnedSymbols.size,
                     alertsEnabled = state.alertsEnabled,
+                    cleanSignalsOnly = state.cleanSignalsOnly,
                     bgScanEnabled = state.bgScanEnabled,
                     lastError = state.lastError,
                     onSelectTimeframe = viewModel::selectTimeframe,
@@ -127,6 +128,7 @@ fun ScannerScreen(
                         if (!state.alertsEnabled) ensureNotificationPermissionIfNeeded()
                         viewModel.toggleAlertsEnabled()
                     },
+                    onToggleCleanSignalsOnly = viewModel::toggleCleanSignalsOnly,
                     onToggleBgScan = {
                         if (!state.bgScanEnabled) ensureNotificationPermissionIfNeeded()
                         viewModel.toggleBgScanEnabled()

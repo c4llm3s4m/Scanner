@@ -1,10 +1,10 @@
 package com.siam.perpradarscanner.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,34 +22,40 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SyncDisabled
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroup
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SplitButtonDefaults
+import androidx.compose.material3.SplitButtonLayout
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.material3.ToggleButtonSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.siam.perpradarscanner.data.model.LimiterState
 import com.siam.perpradarscanner.data.model.RateLimitTelemetry
 import com.siam.perpradarscanner.data.model.ScanCadence
@@ -86,6 +92,7 @@ fun TopControlBar(
     wsState: WsConnectionState,
     pinnedCount: Int,
     alertsEnabled: Boolean,
+    cleanSignalsOnly: Boolean,
     bgScanEnabled: Boolean,
     lastError: String?,
     onSelectTimeframe: (String) -> Unit,
@@ -94,6 +101,7 @@ fun TopControlBar(
     onSelectCadence: (ScanCadence) -> Unit,
     onOpenPinDialog: () -> Unit,
     onToggleAlerts: () -> Unit,
+    onToggleCleanSignalsOnly: () -> Unit,
     onToggleBgScan: () -> Unit,
     onScanNow: () -> Unit,
     modifier: Modifier = Modifier
@@ -113,21 +121,23 @@ fun TopControlBar(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Row 1: Title, Scan Status Badge, Live API Weight Pill, Scan Now Button
-            Row(
+            // Row 1: Title, Scan Status Badge, WS Pill, Live API Weight Pill, Scan Now + Cadence SplitButton
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
                         text = "PERP RADAR SCANNER",
                         style = MaterialTheme.typography.titleLarge,
-                        color = LightText
+                        color = LightText,
+                        maxLines = 1
                     )
 
                     val progressText = when {
@@ -150,9 +160,10 @@ fun TopControlBar(
                     }
                 }
 
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
                     WsStatusPill(wsState = wsState)
 
@@ -161,71 +172,88 @@ fun TopControlBar(
                         countdownSec = rateLimitCountdownSec
                     )
 
-                    Button(
-                        onClick = onScanNow,
-                        enabled = !isScanning && !isGloballyPaused,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AccentBlue,
-                            disabledContainerColor = CardBackground,
-                            contentColor = LightText,
-                            disabledContentColor = GrayText
-                        ),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        modifier = Modifier.height(36.dp)
-                    ) {
-                        if (isScanning) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = AccentBlue
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Scanning", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Scan Now",
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Scan Now", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
+                    ScanNowCadenceSplitButton(
+                        isScanning = isScanning,
+                        isGloballyPaused = isGloballyPaused,
+                        cadence = cadence,
+                        onScanNow = onScanNow,
+                        onSelectCadence = onSelectCadence
+                    )
                 }
             }
 
-            // Row 2: Timeframe segmented chips, Universe preset dropdown, Pin Symbol button, Cadence selector
+            // Row 2: Timeframe ButtonGroup, Universe, Sort, Pin Symbol, Alerts, Clean Only / All Early, Bg Scan
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                // Timeframe segmented control (scrollable for all 7 timeframes)
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(CardBackground)
-                        .border(1.dp, ElevatedBorder, RoundedCornerShape(8.dp))
-                        .horizontalScroll(rememberScrollState())
-                        .padding(2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Timeframe.entries.forEach { tf ->
-                        val selected = timeframe.equals(tf.apiValue, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(if (selected) AccentBlue else Color.Transparent)
-                                .clickable { onSelectTimeframe(tf.apiValue) }
-                                .padding(horizontal = 11.dp, vertical = 6.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = tf.label,
-                                style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
-                                color = if (selected) LightText else GrayText,
-                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                // Material 3 Expressive connected ButtonGroup for all 7 timeframes
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
+                    val leadingShapes = ButtonGroupDefaults.connectedLeadingButtonShapes()
+                    val middleShapes = ButtonGroupDefaults.connectedMiddleButtonShapes()
+                    val trailingShapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
+                    ButtonGroup(
+                        overflowIndicator = { menuState ->
+                            ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                        },
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val entries = Timeframe.entries
+                        entries.forEachIndexed { index, tf ->
+                            val selected = timeframe.equals(tf.apiValue, ignoreCase = true)
+                            val shapes = when (index) {
+                                0 -> leadingShapes
+                                entries.lastIndex -> trailingShapes
+                                else -> middleShapes
+                            }
+                            customItem(
+                                buttonGroupContent = {
+                                    val interactionSource = remember { MutableInteractionSource() }
+                                    ToggleButton(
+                                        checked = selected,
+                                        onCheckedChange = { onSelectTimeframe(tf.apiValue) },
+                                        modifier = Modifier.animateWidth(interactionSource),
+                                        buttonSize = ToggleButtonSize.ExtraSmall,
+                                        shapes = shapes,
+                                        colors = ToggleButtonDefaults.colors(
+                                            containerColor = CardBackground,
+                                            contentColor = GrayText,
+                                            checkedContainerColor = AccentBlue,
+                                            checkedContentColor = LightText
+                                        ),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) AccentBlue else ElevatedBorder
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 11.dp, vertical = 4.dp),
+                                        interactionSource = interactionSource
+                                    ) {
+                                        Text(
+                                            text = tf.label,
+                                            style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                },
+                                menuContent = { menuState ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = tf.label,
+                                                style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+                                                color = if (selected) AccentBlue else LightText
+                                            )
+                                        },
+                                        onClick = {
+                                            menuState.dismiss()
+                                            onSelectTimeframe(tf.apiValue)
+                                        }
+                                    )
+                                }
                             )
                         }
                     }
@@ -242,12 +270,6 @@ fun TopControlBar(
                     sortColumn = sortColumn,
                     sortAscending = sortAscending,
                     onClick = onOpenSortSheet
-                )
-
-                // Cadence selector
-                CadenceDropdown(
-                    selected = cadence,
-                    onSelect = onSelectCadence
                 )
 
                 // + Pin Symbol button
@@ -306,6 +328,36 @@ fun TopControlBar(
                     }
                 }
 
+                // Clean Only / All Early alert mode pill (enabled when alerts are active)
+                val cleanModeColor = when {
+                    !alertsEnabled -> GrayText.copy(alpha = 0.45f)
+                    cleanSignalsOnly -> EmeraldBull
+                    else -> AmberWarning
+                }
+                Surface(
+                    color = if (alertsEnabled) cleanModeColor.copy(alpha = 0.14f) else CardBackground.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (alertsEnabled) cleanModeColor.copy(alpha = 0.55f) else ElevatedBorder.copy(alpha = 0.45f)
+                    ),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clickable(enabled = alertsEnabled, onClick = onToggleCleanSignalsOnly)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (cleanSignalsOnly) "Clean Only" else "All Early",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = cleanModeColor,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
                 // Bg Scan toggle chip
                 Surface(
                     color = if (bgScanEnabled) AccentBlue.copy(alpha = 0.16f) else CardBackground,
@@ -344,6 +396,119 @@ fun TopControlBar(
                     text = "Last warning: $lastError",
                     style = MaterialTheme.typography.bodySmall,
                     color = CoralNegative
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScanNowCadenceSplitButton(
+    isScanning: Boolean,
+    isGloballyPaused: Boolean,
+    cadence: ScanCadence,
+    onScanNow: () -> Unit,
+    onSelectCadence: (ScanCadence) -> Unit
+) {
+    var cadenceExpanded by remember { mutableStateOf(false) }
+    val arrowRotation by animateFloatAsState(
+        targetValue = if (cadenceExpanded) 180f else 0f,
+        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+        label = "CadenceArrowRotation"
+    )
+
+    Box {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
+            SplitButtonLayout(
+                leadingButton = {
+                    SplitButtonDefaults.LeadingButton(
+                        onClick = onScanNow,
+                        enabled = !isScanning && !isGloballyPaused,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentBlue,
+                            disabledContainerColor = CardBackground,
+                            contentColor = LightText,
+                            disabledContentColor = GrayText
+                        ),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                    ) {
+                        if (isScanning) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = AccentBlue
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Scanning",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "Scan Now",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Scan Now",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                },
+                trailingButton = {
+                    SplitButtonDefaults.TrailingButton(
+                        checked = cadenceExpanded,
+                        onCheckedChange = { cadenceExpanded = it },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentBlue,
+                            contentColor = LightText
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = cadence.label,
+                            style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                        Icon(
+                            imageVector = Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Select Cadence (${cadence.label})",
+                            modifier = Modifier
+                                .size(16.dp)
+                                .graphicsLayer { rotationZ = arrowRotation }
+                        )
+                    }
+                }
+            )
+        }
+
+        DropdownMenu(
+            expanded = cadenceExpanded,
+            onDismissRequest = { cadenceExpanded = false },
+            containerColor = CardBackground
+        ) {
+            ScanCadence.entries.forEach { item ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = "Cadence: ${item.label}",
+                            color = if (item == cadence) AccentBlue else LightText,
+                            style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+                            fontWeight = if (item == cadence) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    onClick = {
+                        cadenceExpanded = false
+                        onSelectCadence(item)
+                    }
                 )
             }
         }
@@ -468,63 +633,6 @@ private fun SortSelectorChip(
                 color = LightText,
                 fontWeight = FontWeight.SemiBold
             )
-        }
-    }
-}
-
-@Composable
-private fun CadenceDropdown(
-    selected: ScanCadence,
-    onSelect: (ScanCadence) -> Unit
-) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        Surface(
-            color = CardBackground,
-            shape = RoundedCornerShape(8.dp),
-            border = BorderStroke(1.dp, ElevatedBorder),
-            modifier = Modifier
-                .height(32.dp)
-                .clickable { expanded = true }
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = "Cadence: ${selected.label}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = LightText
-                )
-                Icon(
-                    imageVector = Icons.Default.ArrowDropDown,
-                    contentDescription = "Select Cadence",
-                    tint = GrayText,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            containerColor = CardBackground
-        ) {
-            ScanCadence.entries.forEach { item ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            text = item.label,
-                            color = if (item == selected) AccentBlue else LightText,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(item)
-                    }
-                )
-            }
         }
     }
 }

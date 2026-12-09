@@ -14,12 +14,25 @@ import com.siam.perpradarscanner.data.model.ValtVolatilityState
 import com.siam.perpradarscanner.data.model.WyckoffDebugState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SignalAlertAndReportTest {
 
-    private fun sampleRow(isDeadMarket: Boolean = false) = ScannerEvaluator.buildRowState(
+    private fun sampleRow(
+        isDeadMarket: Boolean = false,
+        tradeabilityScore: Int = 82,
+        tradeabilityTier: String = "PREMIUM",
+        campaignStage: String = "EARLY BULL",
+        crowdingRiskScore: Int = 18,
+        structuralDirectionScore: Int = 76,
+        tacticalDirectionScore: Int = 71,
+        inventoryScore: Int = 68,
+        oiActiveRegime: String = "NEW LONGS",
+        ofActiveRegime: String = "EXPANSIVE BUYING"
+    ) = ScannerEvaluator.buildRowState(
         symbol = "SOLUSDT",
         timeframe = "5m",
         livePrice = 152.345,
@@ -27,32 +40,32 @@ class SignalAlertAndReportTest {
         quoteVolume24h = 250_000_000.0,
         isPinned = true,
         card3 = Card3SmpeState(
-            regimeLabel = "ACCUMULATION",
+            regimeLabel = if (campaignStage == "EARLY BULL") "ACCUMULATION" else "DISTRIBUTION",
             capitalRatio = 1.85
         ),
         card6 = Card6OiFlowRegimeState(
-            activeRegime = "NEW LONGS",
+            activeRegime = oiActiveRegime,
             oiDeltaPercent = 2.40,
-            oiRegime20 = "NEW LONG EXPANSION",
+            oiRegime20 = if (campaignStage == "EARLY BULL") "NEW LONG EXPANSION" else "NEW SHORT EXPANSION",
             oiDelta20Pct = 6.10
         ),
         card7 = Card7OrderFlowRegimeState(
-            activeRegime = "EXPANSIVE BUYING",
-            deltaPct = 18.5,
+            activeRegime = ofActiveRegime,
+            deltaPct = if (campaignStage == "EARLY BULL") 18.5 else -18.5,
             persistenceLabel = "20w HIGH CONVICTION",
             debugState = WyckoffDebugState(effortRatio = 1.65)
         ),
         card8 = Card8FlowConsensusState(
-            structuralDirectionScore = 76,
-            tacticalDirectionScore = 71,
-            inventoryScore = 68,
-            crowdingRiskScore = 18,
-            tradeabilityScore = 82,
-            tradeabilityTier = "PREMIUM",
-            campaignStage = "EARLY BULL",
-            consensusState = "STRONG BULLISH CONTINUATION",
+            structuralDirectionScore = structuralDirectionScore,
+            tacticalDirectionScore = tacticalDirectionScore,
+            inventoryScore = inventoryScore,
+            crowdingRiskScore = crowdingRiskScore,
+            tradeabilityScore = tradeabilityScore,
+            tradeabilityTier = tradeabilityTier,
+            campaignStage = campaignStage,
+            consensusState = if (campaignStage == "EARLY BULL") "STRONG BULLISH CONTINUATION" else "STRONG BEARISH CONTINUATION",
             intentState = "TREND INITIATION",
-            invVsFlowBias = "STRONG BULLISH"
+            invVsFlowBias = if (campaignStage == "EARLY BULL") "STRONG BULLISH" else "STRONG BEARISH"
         ),
         valtState = ValtVolatilityState(
             moveMode = ValtMoveMode.FULL_CANDLE,
@@ -69,9 +82,31 @@ class SignalAlertAndReportTest {
         nowMs = 1_000_000L
     ).first
 
+    private fun sampleCleanEarlyBearRow(
+        isDeadMarket: Boolean = false,
+        tradeabilityScore: Int = 78,
+        tradeabilityTier: String = "HIGH",
+        crowdingRiskScore: Int = 22
+    ) = sampleRow(
+        isDeadMarket = isDeadMarket,
+        tradeabilityScore = tradeabilityScore,
+        tradeabilityTier = tradeabilityTier,
+        campaignStage = "EARLY / ESTABLISHED BEAR",
+        crowdingRiskScore = crowdingRiskScore,
+        structuralDirectionScore = 24,
+        tacticalDirectionScore = 28,
+        inventoryScore = 30,
+        oiActiveRegime = "NEW SHORTS",
+        ofActiveRegime = "EXPANSIVE SELLING"
+    )
+
     @Test
-    fun shouldTriggerTransitionAlert_respectsAlertsEnabledDeadMarketAndTargetStage() {
-        val activeRow = sampleRow(isDeadMarket = false)
+    fun shouldTriggerTransitionAlert_defaultsToCleanSignalsOnlyAndRespectsToggle() {
+        val cleanBullRow = sampleRow(isDeadMarket = false)
+        val cleanBearRow = sampleCleanEarlyBearRow(isDeadMarket = false)
+        val lowTradeBullRow = sampleRow(tradeabilityScore = 33, tradeabilityTier = "LOW")
+        val trapBullRow = sampleRow(ofActiveRegime = "LONG TRAP")
+        val lowTradeBearRow = sampleCleanEarlyBearRow(tradeabilityScore = 35, tradeabilityTier = "LOW")
         val deadRow = sampleRow(isDeadMarket = true)
 
         val bullTransition = StageTransitionEvent(
@@ -88,17 +123,111 @@ class SignalAlertAndReportTest {
         val earlyBearTransition = bullTransition.copy(toStage = "EARLY BEAR")
         val lateBullTransition = bullTransition.copy(toStage = "LATE-STAGE BULL")
 
-        assertTrue(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, activeRow, alertsEnabled = true))
-        assertTrue(SignalAlertNotifier.shouldTriggerTransitionAlert(earlyBearTransition, activeRow, alertsEnabled = true))
+        assertTrue(cleanBullRow.cleanBullChecklist.isClean)
+        assertTrue(cleanBearRow.cleanBearChecklist.isClean)
+        assertFalse(lowTradeBullRow.cleanBullChecklist.isClean)
+        assertFalse(trapBullRow.cleanBullChecklist.isClean)
+        assertFalse(lowTradeBearRow.cleanBearChecklist.isClean)
 
-        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, activeRow, alertsEnabled = false))
-        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, deadRow, alertsEnabled = true))
-        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(lateBullTransition, activeRow, alertsEnabled = true))
-        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(null, activeRow, alertsEnabled = true))
+        // Default cleanSignalsOnly = true: permits 3-gate CLEAN setups only
+        assertTrue(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, cleanBullRow, alertsEnabled = true))
+        assertTrue(SignalAlertNotifier.shouldTriggerTransitionAlert(earlyBearTransition, cleanBearRow, alertsEnabled = true))
+
+        // Suppresses non-clean Early Bull/Bear transitions when cleanSignalsOnly = true
+        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, lowTradeBullRow, alertsEnabled = true, cleanSignalsOnly = true))
+        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, trapBullRow, alertsEnabled = true, cleanSignalsOnly = true))
+        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(earlyBearTransition, lowTradeBearRow, alertsEnabled = true, cleanSignalsOnly = true))
+
+        // Optional All Early mode (cleanSignalsOnly = false) allows non-clean active-volatility transitions
+        assertTrue(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, lowTradeBullRow, alertsEnabled = true, cleanSignalsOnly = false))
+        assertTrue(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, trapBullRow, alertsEnabled = true, cleanSignalsOnly = false))
+        assertTrue(SignalAlertNotifier.shouldTriggerTransitionAlert(earlyBearTransition, lowTradeBearRow, alertsEnabled = true, cleanSignalsOnly = false))
+
+        // Always blocks disabled alerts, dead market, non-Early stages, and null transitions
+        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, cleanBullRow, alertsEnabled = false, cleanSignalsOnly = false))
+        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(bullTransition, deadRow, alertsEnabled = true, cleanSignalsOnly = false))
+        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(lateBullTransition, cleanBullRow, alertsEnabled = true, cleanSignalsOnly = false))
+        assertFalse(SignalAlertNotifier.shouldTriggerTransitionAlert(null, cleanBullRow, alertsEnabled = true, cleanSignalsOnly = false))
 
         assertEquals(
-            "SOLUSDT (5m): EARLY BULL • Trade 82 (PREMIUM) • VolScale 1.00x",
-            SignalAlertNotifier.formatNotificationBody(bullTransition, activeRow)
+            "SOLUSDT (5m): CLEAN EARLY BULL • Trade 82 (PREMIUM) • VolScale 1.00x",
+            SignalAlertNotifier.formatNotificationBody(bullTransition, cleanBullRow)
+        )
+        assertEquals(
+            "SOLUSDT (5m): EARLY BULL • Trade 33 (LOW) • VolScale 1.00x",
+            SignalAlertNotifier.formatNotificationBody(
+                bullTransition.copy(tradeabilityScore = 33, tradeabilityTier = "LOW"),
+                lowTradeBullRow
+            )
+        )
+    }
+
+    @Test
+    fun transitionAlertTracker_firesOnceOnDelayedGate3CompletionAndResetsAfterLeavingStage() {
+        val tracker = SignalAlertNotifier.TransitionAlertTracker()
+        val bullTransition = StageTransitionEvent(
+            id = 1L,
+            timestampMs = 1_000_000L,
+            symbol = "SOLUSDT",
+            timeframe = "5m",
+            fromStage = "RANGEBOUND / ROTATION",
+            toStage = "EARLY BULL",
+            tradeabilityScore = 45,
+            tradeabilityTier = "LOW",
+            price = 152.345
+        )
+        val gate2Of3DeadRow = sampleRow(isDeadMarket = true)
+        val cleanBullRow = sampleRow(isDeadMarket = false)
+        val trendingBullRow = sampleRow(campaignStage = "TRENDING BULL")
+
+        // 1) Enters EARLY BULL while still DEAD MKT (Gate 2/3) -> suppressed
+        assertNull(
+            tracker.evaluateAlertEvent(
+                transition = bullTransition,
+                row = gate2Of3DeadRow,
+                alertsEnabled = true,
+                cleanSignalsOnly = true
+            )
+        )
+
+        // 2) Stays in EARLY BULL (transition == null) and clears Gate 3 -> fires once!
+        val delayedEvent = tracker.evaluateAlertEvent(
+            transition = null,
+            row = cleanBullRow,
+            alertsEnabled = true,
+            cleanSignalsOnly = true
+        )
+        assertNotNull(delayedEvent)
+        assertEquals("EARLY BULL", delayedEvent!!.toStage)
+
+        // 3) Next scan cycle still in CLEAN EARLY BULL -> deduplicated (no duplicate ping)
+        assertNull(
+            tracker.evaluateAlertEvent(
+                transition = null,
+                row = cleanBullRow,
+                alertsEnabled = true,
+                cleanSignalsOnly = true
+            )
+        )
+
+        // 4) Leaves EARLY BULL -> deduplication key clears
+        assertNull(
+            tracker.evaluateAlertEvent(
+                transition = null,
+                row = trendingBullRow,
+                alertsEnabled = true,
+                cleanSignalsOnly = true
+            )
+        )
+
+        // 5) Re-enters CLEAN EARLY BULL later -> fires again cleanly
+        assertNotNull(
+            tracker.evaluateAlertEvent(
+                transition = bullTransition.copy(tradeabilityScore = 82, tradeabilityTier = "PREMIUM"),
+                row = cleanBullRow,
+                alertsEnabled = true,
+                cleanSignalsOnly = true
+            )
         )
     }
 

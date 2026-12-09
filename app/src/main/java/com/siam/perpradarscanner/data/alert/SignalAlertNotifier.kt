@@ -19,9 +19,11 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.siam.perpradarscanner.MainActivity
 import com.siam.perpradarscanner.R
+import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.StageTransitionEvent
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 class SignalAlertNotifier(private val context: Context) {
 
@@ -69,10 +71,11 @@ class SignalAlertNotifier(private val context: Context) {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
+            val cleanPrefix = if (isCleanSetup(row, transition.toStage)) "CLEAN " else ""
             val body = formatNotificationBody(transition, row)
             val notification = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle("PerpRadar Signal • ${transition.toStage}")
+                .setContentTitle("PerpRadar Signal • $cleanPrefix${transition.toStage}")
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -119,25 +122,117 @@ class SignalAlertNotifier(private val context: Context) {
         }
     }
 
+    class TransitionAlertTracker {
+        private val alertedStageKeys = HashSet<Triple<String, String, String>>()
+        private val syntheticIdCounter = AtomicLong(1_000_000L)
+
+        @Synchronized
+        fun markBaselineIfAlreadyClean(row: ScannerRowState) {
+            val activeEarlyStage = activeEarlyStageLabel(row)
+            if (activeEarlyStage != "EARLY BULL") {
+                alertedStageKeys.remove(Triple(row.symbol, row.timeframe, "EARLY BULL"))
+            }
+            if (activeEarlyStage != "EARLY BEAR") {
+                alertedStageKeys.remove(Triple(row.symbol, row.timeframe, "EARLY BEAR"))
+            }
+            if (activeEarlyStage != null && isCleanSetup(row, activeEarlyStage)) {
+                alertedStageKeys.add(Triple(row.symbol, row.timeframe, activeEarlyStage))
+            }
+        }
+
+        @Synchronized
+        fun evaluateAlertEvent(
+            transition: StageTransitionEvent?,
+            row: ScannerRowState,
+            alertsEnabled: Boolean,
+            cleanSignalsOnly: Boolean = true
+        ): StageTransitionEvent? {
+            val activeEarlyStage = activeEarlyStageLabel(row)
+
+            if (activeEarlyStage != "EARLY BULL") {
+                alertedStageKeys.remove(Triple(row.symbol, row.timeframe, "EARLY BULL"))
+            }
+            if (activeEarlyStage != "EARLY BEAR") {
+                alertedStageKeys.remove(Triple(row.symbol, row.timeframe, "EARLY BEAR"))
+            }
+
+            if (activeEarlyStage == null) return null
+
+            val dedupKey = Triple(row.symbol, row.timeframe, activeEarlyStage)
+            if (dedupKey in alertedStageKeys) return null
+
+            val candidateEvent = when {
+                transition != null && transition.toStage == activeEarlyStage -> transition
+                isCleanSetup(row, activeEarlyStage) -> StageTransitionEvent(
+                    id = syntheticIdCounter.getAndIncrement(),
+                    timestampMs = row.updatedAtMs,
+                    symbol = row.symbol,
+                    timeframe = row.timeframe,
+                    fromStage = activeEarlyStage,
+                    toStage = activeEarlyStage,
+                    tradeabilityScore = row.card8.tradeabilityScore,
+                    tradeabilityTier = row.card8.tradeabilityTier,
+                    price = row.livePrice
+                )
+                else -> null
+            } ?: return null
+
+            return if (
+                shouldTriggerTransitionAlert(
+                    transition = candidateEvent,
+                    row = row,
+                    alertsEnabled = alertsEnabled,
+                    cleanSignalsOnly = cleanSignalsOnly
+                )
+            ) {
+                alertedStageKeys.add(dedupKey)
+                candidateEvent
+            } else {
+                null
+            }
+        }
+
+        companion object {
+            fun activeEarlyStageLabel(row: ScannerRowState): String? = when {
+                row.confirmedStage == "EARLY BULL" -> "EARLY BULL"
+                row.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
+                    row.confirmedBearSubStage == BearSubStage.EARLY_BEAR -> "EARLY BEAR"
+                else -> null
+            }
+        }
+    }
+
     companion object {
         const val CHANNEL_ID = "perp_radar_signals"
         const val EXTRA_SYMBOL = "extra_signal_symbol"
 
+        fun isCleanSetup(row: ScannerRowState, targetStage: String? = null): Boolean = when (targetStage) {
+            "EARLY BULL" -> row.cleanBullChecklist.isClean
+            "EARLY BEAR" -> row.cleanBearChecklist.isClean
+            else -> row.cleanBullChecklist.isClean || row.cleanBearChecklist.isClean
+        }
+
         fun shouldTriggerTransitionAlert(
             transition: StageTransitionEvent?,
             row: ScannerRowState,
-            alertsEnabled: Boolean
+            alertsEnabled: Boolean,
+            cleanSignalsOnly: Boolean = true
         ): Boolean {
             if (!alertsEnabled || transition == null) return false
             if (row.valtState.isDeadMarket) return false
-            return transition.toStage == "EARLY BULL" || transition.toStage == "EARLY BEAR"
+            if (transition.toStage != "EARLY BULL" && transition.toStage != "EARLY BEAR") return false
+            if (!cleanSignalsOnly) return true
+            return isCleanSetup(row, transition.toStage)
         }
 
         fun formatNotificationBody(
             transition: StageTransitionEvent,
             row: ScannerRowState
-        ): String = "${row.symbol} (${row.timeframe}): ${transition.toStage} • " +
-            "Trade ${transition.tradeabilityScore} (${transition.tradeabilityTier}) • " +
-            "VolScale ${"%.2f".format(Locale.US, row.valtState.volScaleFactor)}x"
+        ): String {
+            val cleanPrefix = if (isCleanSetup(row)) "CLEAN " else ""
+            return "${row.symbol} (${row.timeframe}): ${cleanPrefix}${transition.toStage} • " +
+                "Trade ${transition.tradeabilityScore} (${transition.tradeabilityTier}) • " +
+                "VolScale ${"%.2f".format(Locale.US, row.valtState.volScaleFactor)}x"
+        }
     }
 }

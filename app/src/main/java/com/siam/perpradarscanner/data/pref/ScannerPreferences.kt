@@ -107,6 +107,14 @@ class ScannerPreferences(context: Context) {
         }
     }
 
+    fun getCleanSignalsOnly(): Boolean = prefs.getBoolean(KEY_CLEAN_SIGNALS_ONLY, true)
+
+    fun setCleanSignalsOnly(enabled: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_CLEAN_SIGNALS_ONLY, enabled)
+        }
+    }
+
     fun isBgScanEnabled(): Boolean = prefs.getBoolean(KEY_BG_SCAN_ENABLED, false)
 
     fun setBgScanEnabled(enabled: Boolean) {
@@ -124,6 +132,7 @@ class ScannerPreferences(context: Context) {
         private const val KEY_TARGET_VOL_PREFIX = "valt_target_vol_"
         private const val KEY_VALT_MOVE_MODE = "valt_move_mode"
         private const val KEY_ALERTS_ENABLED = "alerts_enabled"
+        private const val KEY_CLEAN_SIGNALS_ONLY = "clean_signals_only"
         private const val KEY_BG_SCAN_ENABLED = "bg_scan_enabled"
     }
 }

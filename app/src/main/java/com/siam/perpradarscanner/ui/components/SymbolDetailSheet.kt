@@ -5,17 +5,21 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -26,16 +30,26 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.ButtonGroup
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.ToggleButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.material3.ToggleButtonSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,10 +57,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.width
-import androidx.compose.material3.OutlinedButton
 import com.siam.perpradarscanner.data.alert.DiagnosticReportFormatter
 import com.siam.perpradarscanner.data.engine.ScannerEvaluator
 import com.siam.perpradarscanner.data.engine.ValtEngine
@@ -779,21 +789,72 @@ private fun ValtVolatilityDetailSection(
 
                     Spacer(modifier = Modifier.width(6.dp))
 
-                    ValtMoveMode.entries.forEach { mode ->
-                        val active = v.moveMode == mode
-                        Surface(
-                            color = if (active) AccentBlue.copy(alpha = 0.2f) else DebugPanelBg,
-                            shape = RoundedCornerShape(6.dp),
-                            border = BorderStroke(1.dp, if (active) AccentBlue else ElevatedBorder),
-                            modifier = Modifier.clickable { onSelectValtMoveMode(mode) }
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
+                        val leadingShapes = ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        val middleShapes = ButtonGroupDefaults.connectedMiddleButtonShapes()
+                        val trailingShapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
+                        ButtonGroup(
+                            overflowIndicator = { menuState ->
+                                ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                            },
+                            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = mode.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (active) AccentBlue else GrayText,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
+                            val modeEntries = ValtMoveMode.entries
+                            modeEntries.forEachIndexed { index, mode ->
+                                val active = v.moveMode == mode
+                                val shapes = when (index) {
+                                    0 -> leadingShapes
+                                    modeEntries.lastIndex -> trailingShapes
+                                    else -> middleShapes
+                                }
+                                customItem(
+                                    buttonGroupContent = {
+                                        val interactionSource = remember { MutableInteractionSource() }
+                                        ToggleButton(
+                                            checked = active,
+                                            onCheckedChange = { onSelectValtMoveMode(mode) },
+                                            modifier = Modifier.animateWidth(interactionSource),
+                                            buttonSize = ToggleButtonSize.ExtraSmall,
+                                            shapes = shapes,
+                                            colors = ToggleButtonDefaults.colors(
+                                                containerColor = DebugPanelBg,
+                                                contentColor = GrayText,
+                                                checkedContainerColor = AccentBlue.copy(alpha = 0.24f),
+                                                checkedContentColor = AccentBlue
+                                            ),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (active) AccentBlue else ElevatedBorder
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            interactionSource = interactionSource
+                                        ) {
+                                            Text(
+                                                text = mode.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    },
+                                    menuContent = { menuState ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = mode.label,
+                                                    color = if (active) AccentBlue else LightText,
+                                                    style = MaterialTheme.typography.bodyMedium
+                                                )
+                                            },
+                                            onClick = {
+                                                menuState.dismiss()
+                                                onSelectValtMoveMode(mode)
+                                            }
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }

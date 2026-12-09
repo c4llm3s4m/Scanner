@@ -80,6 +80,7 @@ data class ScannerUiState(
     val targetVolPct: Double = ValtEngine.DEFAULT_TARGET_VOL_PCT,
     val valtMoveMode: ValtMoveMode = ValtMoveMode.FULL_CANDLE,
     val alertsEnabled: Boolean = true,
+    val cleanSignalsOnly: Boolean = true,
     val bgScanEnabled: Boolean = false
 )
 
@@ -100,6 +101,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val latestWsTicks = ConcurrentHashMap<String, MarkPriceWsTick>()
     private val latestLastPrices = ConcurrentHashMap<String, Double>()
     private val hysteresisTracker = StageHysteresisTracker()
+    private val alertTracker = SignalAlertNotifier.TransitionAlertTracker()
 
     private var scanJob: Job? = null
     private var detailExtraJob: Job? = null
@@ -118,6 +120,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 targetVolPct = prefs.getTargetVolPct(initialTf),
                 valtMoveMode = prefs.getValtMoveMode(),
                 alertsEnabled = prefs.isAlertsEnabled(),
+                cleanSignalsOnly = prefs.getCleanSignalsOnly(),
                 bgScanEnabled = prefs.isBgScanEnabled()
             )
         }
@@ -413,6 +416,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val next = !_uiState.value.alertsEnabled
         prefs.setAlertsEnabled(next)
         _uiState.update { it.copy(alertsEnabled = next) }
+    }
+
+    fun toggleCleanSignalsOnly() {
+        val next = !_uiState.value.cleanSignalsOnly
+        prefs.setCleanSignalsOnly(next)
+        _uiState.update { it.copy(cleanSignalsOnly = next) }
     }
 
     fun toggleBgScanEnabled() {
@@ -893,11 +902,24 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             nowMs = nowMs
         )
 
+        val previousRow = rowCache[symbol]
         rowCache[symbol] = row
+        val uiSnapshot = _uiState.value
+        val alertEvent = if (previousRow == null && transition == null) {
+            alertTracker.markBaselineIfAlreadyClean(row)
+            null
+        } else {
+            alertTracker.evaluateAlertEvent(
+                transition = transition,
+                row = row,
+                alertsEnabled = uiSnapshot.alertsEnabled,
+                cleanSignalsOnly = uiSnapshot.cleanSignalsOnly
+            )
+        }
+        if (alertEvent != null) {
+            alertNotifier.notifyTransition(alertEvent, row)
+        }
         if (transition != null) {
-            if (SignalAlertNotifier.shouldTriggerTransitionAlert(transition, row, _uiState.value.alertsEnabled)) {
-                alertNotifier.notifyTransition(transition, row)
-            }
             _uiState.update { state ->
                 val updatedLog = (listOf(transition) + state.transitionLog).take(MAX_TRANSITION_LOG)
                 state.copy(transitionLog = updatedLog)
