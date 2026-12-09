@@ -1,5 +1,9 @@
 package com.siam.perpradarscanner.ui.components
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -18,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.StarBorder
@@ -34,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
@@ -41,6 +47,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.OutlinedButton
+import com.siam.perpradarscanner.data.alert.DiagnosticReportFormatter
 import com.siam.perpradarscanner.data.engine.ScannerEvaluator
 import com.siam.perpradarscanner.data.engine.ValtEngine
 import com.siam.perpradarscanner.data.model.BearSubStage
@@ -61,6 +68,7 @@ import com.siam.perpradarscanner.ui.theme.GreenPositive
 import com.siam.perpradarscanner.ui.theme.LightText
 import com.siam.perpradarscanner.ui.theme.TabularStyle
 import java.util.Locale
+import kotlin.math.abs
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -75,6 +83,7 @@ fun SymbolDetailSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val context = LocalContext.current
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -96,6 +105,7 @@ fun SymbolDetailSheet(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -130,12 +140,50 @@ fun SymbolDetailSheet(
                     }
                 }
 
-                IconButton(onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = GrayText
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val report = DiagnosticReportFormatter.format(row, detailExtra)
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(
+                                ClipData.newPlainText("${row.symbol} Diagnostic Report", report)
+                            )
+                            Toast.makeText(
+                                context,
+                                "Copied ${row.symbol} diagnostic report",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.65f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "Copy Report",
+                            tint = AccentBlue,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Copy Report",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentBlue,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close",
+                            tint = GrayText
+                        )
+                    }
                 }
             }
 
@@ -712,7 +760,7 @@ private fun ValtVolatilityDetailSection(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     ValtEngine.quickPresetsForTimeframe(row.timeframe).forEach { presetVal ->
-                        val active = kotlin.math.abs(v.targetVolPct - presetVal) < 0.01
+                        val active = abs(v.targetVolPct - presetVal) < 0.01
                         Surface(
                             color = if (active) AccentBlue.copy(alpha = 0.2f) else DebugPanelBg,
                             shape = RoundedCornerShape(6.dp),
@@ -720,7 +768,7 @@ private fun ValtVolatilityDetailSection(
                             modifier = Modifier.clickable { onUpdateTargetVolPct(row.timeframe, presetVal) }
                         ) {
                             Text(
-                                text = "${"%.1f".format(Locale.US, presetVal)}%",
+                                text = formatPresetPct(presetVal),
                                 style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                                 color = if (active) AccentBlue else GrayText,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
@@ -793,5 +841,15 @@ private fun ValtMetricBlock(
             color = color,
             fontWeight = FontWeight.Bold
         )
+    }
+}
+
+internal fun formatPresetPct(presetVal: Double): String {
+    val rem = abs((presetVal * 10.0) % 1.0)
+    val needsTwoDecimals = rem > 1e-4 && rem < 1.0 - 1e-4
+    return if (needsTwoDecimals) {
+        "%.2f%%".format(Locale.US, presetVal)
+    } else {
+        "%.1f%%".format(Locale.US, presetVal)
     }
 }

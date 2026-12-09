@@ -23,7 +23,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SyncDisabled
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,12 +85,16 @@ fun TopControlBar(
     rateLimitCountdownSec: Int,
     wsState: WsConnectionState,
     pinnedCount: Int,
+    alertsEnabled: Boolean,
+    bgScanEnabled: Boolean,
     lastError: String?,
     onSelectTimeframe: (String) -> Unit,
     onOpenUniverseSheet: () -> Unit,
     onOpenSortSheet: () -> Unit,
     onSelectCadence: (ScanCadence) -> Unit,
     onOpenPinDialog: () -> Unit,
+    onToggleAlerts: () -> Unit,
+    onToggleBgScan: () -> Unit,
     onScanNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -264,6 +272,70 @@ fun TopControlBar(
                         text = if (pinnedCount > 0) "Pin Symbol ($pinnedCount)" else "Pin Symbol",
                         style = MaterialTheme.typography.labelMedium
                     )
+                }
+
+                // Alerts toggle chip
+                Surface(
+                    color = if (alertsEnabled) EmeraldBull.copy(alpha = 0.14f) else CardBackground,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (alertsEnabled) EmeraldBull.copy(alpha = 0.55f) else ElevatedBorder
+                    ),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clickable(onClick = onToggleAlerts)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (alertsEnabled) Icons.Default.NotificationsActive else Icons.Default.NotificationsOff,
+                            contentDescription = if (alertsEnabled) "Alerts On" else "Alerts Off",
+                            tint = if (alertsEnabled) EmeraldBull else GrayText,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (alertsEnabled) "Alerts: ON" else "Alerts: OFF",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (alertsEnabled) EmeraldBull else GrayText,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                // Bg Scan toggle chip
+                Surface(
+                    color = if (bgScanEnabled) AccentBlue.copy(alpha = 0.16f) else CardBackground,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (bgScanEnabled) AccentBlue.copy(alpha = 0.65f) else ElevatedBorder
+                    ),
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clickable(onClick = onToggleBgScan)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (bgScanEnabled) Icons.Default.Sync else Icons.Default.SyncDisabled,
+                            contentDescription = if (bgScanEnabled) "Background Scan On" else "Background Scan Off",
+                            tint = if (bgScanEnabled) AccentBlue else GrayText,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (bgScanEnabled) "Bg Scan: ON" else "Bg Scan: OFF",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (bgScanEnabled) AccentBlue else GrayText,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
 

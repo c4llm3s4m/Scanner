@@ -176,4 +176,14 @@ class ValtEngineTest {
         assertTrue(state.isDeadMarket)
         assertFalse(state.isHighIntensity)
     }
+
+    @Test
+    fun quickPresetsFor1m_includes140AndFormatsTwoDecimalsWithoutTruncation() {
+        val presets1m = ValtEngine.quickPresetsForTimeframe("1m")
+        assertEquals(listOf(0.75, 1.0, 1.4, 1.5), presets1m)
+        assertEquals(
+            listOf("0.75%", "1.0%", "1.4%", "1.5%"),
+            presets1m.map { com.siam.perpradarscanner.ui.components.formatPresetPct(it) }
+        )
+    }
 }

@@ -88,14 +88,30 @@ class ScannerPreferences(context: Context) {
     }
 
     fun getValtMoveMode(): ValtMoveMode {
-        val raw = prefs.getString(KEY_VALT_MOVE_MODE, ValtMoveMode.BODY_ONLY.name)
+        val raw = prefs.getString(KEY_VALT_MOVE_MODE, ValtMoveMode.FULL_CANDLE.name)
         return runCatching { ValtMoveMode.valueOf(raw ?: "") }
-            .getOrDefault(ValtMoveMode.BODY_ONLY)
+            .getOrDefault(ValtMoveMode.FULL_CANDLE)
     }
 
     fun setValtMoveMode(mode: ValtMoveMode) {
         prefs.edit {
             putString(KEY_VALT_MOVE_MODE, mode.name)
+        }
+    }
+
+    fun isAlertsEnabled(): Boolean = prefs.getBoolean(KEY_ALERTS_ENABLED, true)
+
+    fun setAlertsEnabled(enabled: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_ALERTS_ENABLED, enabled)
+        }
+    }
+
+    fun isBgScanEnabled(): Boolean = prefs.getBoolean(KEY_BG_SCAN_ENABLED, false)
+
+    fun setBgScanEnabled(enabled: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_BG_SCAN_ENABLED, enabled)
         }
     }
 
@@ -107,5 +123,7 @@ class ScannerPreferences(context: Context) {
         private const val KEY_CADENCE = "scan_cadence"
         private const val KEY_TARGET_VOL_PREFIX = "valt_target_vol_"
         private const val KEY_VALT_MOVE_MODE = "valt_move_mode"
+        private const val KEY_ALERTS_ENABLED = "alerts_enabled"
+        private const val KEY_BG_SCAN_ENABLED = "bg_scan_enabled"
     }
 }

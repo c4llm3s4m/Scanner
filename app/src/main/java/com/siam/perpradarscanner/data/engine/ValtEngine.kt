@@ -33,7 +33,7 @@ object ValtEngine {
 
     fun quickPresetsForTimeframe(timeframe: String): List<Double> =
         when (timeframe.trim().lowercase(Locale.US)) {
-            "1m" -> listOf(0.75, 1.0, 1.5, 2.0)
+            "1m" -> listOf(0.75, 1.0, 1.4, 1.5)
             "5m" -> listOf(1.0, 1.5, 2.5, 4.0)
             "15m" -> listOf(3.0, 4.0, 5.5, 7.5)
             "30m" -> listOf(4.5, 6.0, 8.0, 10.5)

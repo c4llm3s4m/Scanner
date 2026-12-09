@@ -27,10 +27,12 @@ import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.UniversePreset
 import com.siam.perpradarscanner.data.model.ValtMoveMode
 import com.siam.perpradarscanner.data.model.WsConnectionState
+import com.siam.perpradarscanner.data.alert.SignalAlertNotifier
 import com.siam.perpradarscanner.data.network.BinanceFuturesClient
 import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
 import com.siam.perpradarscanner.data.network.MarkPriceWsTick
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
+import com.siam.perpradarscanner.service.ScannerForegroundService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -74,7 +76,9 @@ data class ScannerUiState(
     val isSortSheetOpen: Boolean = false,
     val isTransitionLogExpanded: Boolean = false,
     val targetVolPct: Double = ValtEngine.DEFAULT_TARGET_VOL_PCT,
-    val valtMoveMode: ValtMoveMode = ValtMoveMode.BODY_ONLY
+    val valtMoveMode: ValtMoveMode = ValtMoveMode.FULL_CANDLE,
+    val alertsEnabled: Boolean = true,
+    val bgScanEnabled: Boolean = false
 )
 
 class ScannerViewModel(application: Application) : AndroidViewModel(application) {
@@ -85,6 +89,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private val prefs = ScannerPreferences(application)
+    private val alertNotifier = SignalAlertNotifier(application)
     private val client = BinanceFuturesClient()
     private val rateLimiter = client.rateLimiter
     private val wsClient = BinanceMarkPriceWsClient(scope = viewModelScope)
@@ -108,18 +113,43 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 cadence = prefs.getCadence(),
                 pinnedSymbols = prefs.getPinnedSymbols(),
                 targetVolPct = prefs.getTargetVolPct(initialTf),
-                valtMoveMode = prefs.getValtMoveMode()
+                valtMoveMode = prefs.getValtMoveMode(),
+                alertsEnabled = prefs.isAlertsEnabled(),
+                bgScanEnabled = prefs.isBgScanEnabled()
             )
         }
     )
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
     init {
+        alertNotifier.ensureChannel()
         observeRateLimiter()
         observeWebSocketPrices()
+        observeForegroundServiceState()
         wsClient.start()
         startCadenceTimerLoop()
+        if (_uiState.value.bgScanEnabled) {
+            val started = ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = _uiState.value.timeframe,
+                cadenceLabel = _uiState.value.cadence.label
+            )
+            if (!started) {
+                prefs.setBgScanEnabled(false)
+                _uiState.update { it.copy(bgScanEnabled = false) }
+            }
+        }
         triggerScanNow()
+    }
+
+    private fun observeForegroundServiceState() {
+        viewModelScope.launch {
+            ScannerForegroundService.isRunning.collect { running ->
+                if (!running && !prefs.isBgScanEnabled() && _uiState.value.bgScanEnabled) {
+                    _uiState.update { it.copy(bgScanEnabled = false) }
+                }
+            }
+        }
     }
 
     private fun observeWebSocketPrices() {
@@ -250,6 +280,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 earlyBearSpotlights = emptyList()
             )
         }
+        if (_uiState.value.bgScanEnabled) {
+            ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = canonicalTf,
+                cadenceLabel = _uiState.value.cadence.label
+            )
+        }
         launchScanCycle()
     }
 
@@ -285,6 +322,37 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 cadence = cadence,
                 nextScanCountdownSec = if (cadence == ScanCadence.MANUAL) 0 else cadence.seconds
             )
+        }
+        if (_uiState.value.bgScanEnabled) {
+            ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = _uiState.value.timeframe,
+                cadenceLabel = cadence.label
+            )
+        }
+    }
+
+    fun toggleAlertsEnabled() {
+        val next = !_uiState.value.alertsEnabled
+        prefs.setAlertsEnabled(next)
+        _uiState.update { it.copy(alertsEnabled = next) }
+    }
+
+    fun toggleBgScanEnabled() {
+        val next = !_uiState.value.bgScanEnabled
+        if (next) {
+            val state = _uiState.value
+            val started = ScannerForegroundService.startOrUpdate(
+                context = getApplication(),
+                timeframe = state.timeframe,
+                cadenceLabel = state.cadence.label
+            )
+            prefs.setBgScanEnabled(started)
+            _uiState.update { it.copy(bgScanEnabled = started) }
+        } else {
+            prefs.setBgScanEnabled(false)
+            ScannerForegroundService.stop(getApplication())
+            _uiState.update { it.copy(bgScanEnabled = false) }
         }
     }
 
@@ -747,6 +815,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
         rowCache[symbol] = row
         if (transition != null) {
+            if (SignalAlertNotifier.shouldTriggerTransitionAlert(transition, row, _uiState.value.alertsEnabled)) {
+                alertNotifier.notifyTransition(transition, row)
+            }
             _uiState.update { state ->
                 val updatedLog = (listOf(transition) + state.transitionLog).take(MAX_TRANSITION_LOG)
                 state.copy(transitionLog = updatedLog)

@@ -1,5 +1,10 @@
 package com.siam.perpradarscanner.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -21,11 +26,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.siam.perpradarscanner.ui.components.FilterChipsRow
 import com.siam.perpradarscanner.ui.components.PinSymbolDialog
 import com.siam.perpradarscanner.ui.components.ScannerTableHeader
@@ -51,6 +59,29 @@ fun ScannerScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val tableHorizontalScroll = rememberScrollState()
+    val context = LocalContext.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (state.alertsEnabled || state.bgScanEnabled) {
+            ensureNotificationPermissionIfNeeded()
+        }
+    }
 
     val selectedDetailRow = state.selectedSymbolForDetail?.let { sym ->
         state.allRows.firstOrNull { it.symbol == sym }
@@ -84,12 +115,22 @@ fun ScannerScreen(
                     rateLimitCountdownSec = state.rateLimitCountdownSec,
                     wsState = state.wsState,
                     pinnedCount = state.pinnedSymbols.size,
+                    alertsEnabled = state.alertsEnabled,
+                    bgScanEnabled = state.bgScanEnabled,
                     lastError = state.lastError,
                     onSelectTimeframe = viewModel::selectTimeframe,
                     onOpenUniverseSheet = { viewModel.setUniverseSheetOpen(true) },
                     onOpenSortSheet = { viewModel.setSortSheetOpen(true) },
                     onSelectCadence = viewModel::selectCadence,
                     onOpenPinDialog = { viewModel.setPinDialogOpen(true) },
+                    onToggleAlerts = {
+                        if (!state.alertsEnabled) ensureNotificationPermissionIfNeeded()
+                        viewModel.toggleAlertsEnabled()
+                    },
+                    onToggleBgScan = {
+                        if (!state.bgScanEnabled) ensureNotificationPermissionIfNeeded()
+                        viewModel.toggleBgScanEnabled()
+                    },
                     onScanNow = viewModel::triggerScanNow
                 )
             }
