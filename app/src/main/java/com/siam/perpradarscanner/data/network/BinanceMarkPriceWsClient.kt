@@ -15,6 +15,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.decodeFromJsonElement
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -32,6 +35,21 @@ private data class MarkPriceWsEventDto(
     val T: Long = 0L,
     val E: Long = 0L,
     val st: Int? = null
+)
+
+@Serializable
+private data class MiniTickerWsEventDto(
+    val e: String = "",
+    val s: String = "",
+    val c: String = "0",
+    val q: String = "0",
+    val E: Long = 0L
+)
+
+@Serializable
+private data class CombinedStreamEnvelope(
+    val stream: String = "",
+    val data: JsonElement? = null
 )
 
 data class MarkPriceWsTick(
@@ -54,13 +72,26 @@ data class MarkPriceWsTick(
     )
 }
 
+data class MiniTickerWsTick(
+    val symbol: String,
+    val lastPrice: Double,
+    val quoteVolume24h: Double,
+    val eventTimeMs: Long
+)
+
+sealed interface MarketWsBatch {
+    data class MarkPrices(val ticks: List<MarkPriceWsTick>) : MarketWsBatch
+    data class MiniTickers(val ticks: List<MiniTickerWsTick>) : MarketWsBatch
+}
+
 class BinanceMarkPriceWsClient(
     private val scope: CoroutineScope,
     private val wsUrl: String = DEFAULT_WS_URL,
     okHttpClient: OkHttpClient? = null
 ) {
     companion object {
-        const val DEFAULT_WS_URL = "wss://fstream.binance.com/market/ws/!markPrice@arr@1s"
+        const val DEFAULT_WS_URL =
+            "wss://fstream.binance.com/market/stream?streams=!markPrice@arr@1s/!miniTicker@arr"
         private const val NORMAL_CLOSURE_CODE = 1000
         private const val BASE_RECONNECT_MS = 2_000L
         private const val MAX_RECONNECT_MS = 30_000L
@@ -71,14 +102,8 @@ class BinanceMarkPriceWsClient(
             coerceInputValues = true
         }
 
-        fun parseMarkPriceArray(payload: String): List<MarkPriceWsTick> {
-            val trimmed = payload.trim()
-            if (!trimmed.startsWith("[")) return emptyList()
-            val dtos = runCatching {
-                json.decodeFromString<List<MarkPriceWsEventDto>>(trimmed)
-            }.getOrNull() ?: return emptyList()
-
-            return dtos.mapNotNull { dto ->
+        private fun mapMarkPriceDtos(dtos: List<MarkPriceWsEventDto>): List<MarkPriceWsTick> =
+            dtos.mapNotNull { dto ->
                 if (dto.st != null && dto.st != 1) return@mapNotNull null
                 val sym = dto.s
                 val mark = dto.p.toDoubleOrNull() ?: 0.0
@@ -95,6 +120,95 @@ class BinanceMarkPriceWsClient(
                     rawFundingRate = dto.r
                 )
             }
+
+        private fun mapMiniTickerDtos(dtos: List<MiniTickerWsEventDto>): List<MiniTickerWsTick> =
+            dtos.mapNotNull { dto ->
+                val sym = dto.s
+                val last = dto.c.toDoubleOrNull() ?: 0.0
+                if (sym.isEmpty() || last <= 0.0) return@mapNotNull null
+                MiniTickerWsTick(
+                    symbol = sym,
+                    lastPrice = last,
+                    quoteVolume24h = dto.q.toDoubleOrNull() ?: 0.0,
+                    eventTimeMs = dto.E
+                )
+            }
+
+        fun parseMarkPriceArray(payload: String): List<MarkPriceWsTick> {
+            val trimmed = payload.trim()
+            if (trimmed.startsWith("[")) {
+                val dtos = runCatching {
+                    json.decodeFromString<List<MarkPriceWsEventDto>>(trimmed)
+                }.getOrNull() ?: return emptyList()
+                return mapMarkPriceDtos(dtos)
+            }
+            if (trimmed.startsWith("{")) {
+                val envelope = runCatching {
+                    json.decodeFromString<CombinedStreamEnvelope>(trimmed)
+                }.getOrNull() ?: return emptyList()
+                if (!envelope.stream.contains("markPrice", ignoreCase = true)) return emptyList()
+                val arr = envelope.data as? JsonArray ?: return emptyList()
+                val dtos = runCatching {
+                    json.decodeFromJsonElement<List<MarkPriceWsEventDto>>(arr)
+                }.getOrNull() ?: return emptyList()
+                return mapMarkPriceDtos(dtos)
+            }
+            return emptyList()
+        }
+
+        fun parseMiniTickerArray(payload: String): List<MiniTickerWsTick> {
+            val trimmed = payload.trim()
+            if (trimmed.startsWith("[")) {
+                val dtos = runCatching {
+                    json.decodeFromString<List<MiniTickerWsEventDto>>(trimmed)
+                }.getOrNull() ?: return emptyList()
+                return mapMiniTickerDtos(dtos)
+            }
+            if (trimmed.startsWith("{")) {
+                val envelope = runCatching {
+                    json.decodeFromString<CombinedStreamEnvelope>(trimmed)
+                }.getOrNull() ?: return emptyList()
+                if (!envelope.stream.contains("miniTicker", ignoreCase = true)) return emptyList()
+                val arr = envelope.data as? JsonArray ?: return emptyList()
+                val dtos = runCatching {
+                    json.decodeFromJsonElement<List<MiniTickerWsEventDto>>(arr)
+                }.getOrNull() ?: return emptyList()
+                return mapMiniTickerDtos(dtos)
+            }
+            return emptyList()
+        }
+
+        fun parseMarketBatch(payload: String): MarketWsBatch? {
+            val trimmed = payload.trim()
+            if (trimmed.isEmpty()) return null
+            if (trimmed.startsWith("{")) {
+                val envelope = runCatching {
+                    json.decodeFromString<CombinedStreamEnvelope>(trimmed)
+                }.getOrNull() ?: return null
+                val arr = envelope.data as? JsonArray ?: return null
+                return when {
+                    envelope.stream.contains("markPrice", ignoreCase = true) -> {
+                        val dtos = runCatching {
+                            json.decodeFromJsonElement<List<MarkPriceWsEventDto>>(arr)
+                        }.getOrNull() ?: return null
+                        val ticks = mapMarkPriceDtos(dtos)
+                        if (ticks.isNotEmpty()) MarketWsBatch.MarkPrices(ticks) else null
+                    }
+                    envelope.stream.contains("miniTicker", ignoreCase = true) -> {
+                        val dtos = runCatching {
+                            json.decodeFromJsonElement<List<MiniTickerWsEventDto>>(arr)
+                        }.getOrNull() ?: return null
+                        val ticks = mapMiniTickerDtos(dtos)
+                        if (ticks.isNotEmpty()) MarketWsBatch.MiniTickers(ticks) else null
+                    }
+                    else -> null
+                }
+            }
+            if (trimmed.startsWith("[")) {
+                val ticks = parseMarkPriceArray(trimmed)
+                if (ticks.isNotEmpty()) return MarketWsBatch.MarkPrices(ticks)
+            }
+            return null
         }
 
         fun computeReconnectDelayMs(attempt: Int): Long {
@@ -114,10 +228,17 @@ class BinanceMarkPriceWsClient(
 
     private val _markPriceFlow = MutableSharedFlow<List<MarkPriceWsTick>>(
         replay = 0,
-        extraBufferCapacity = 4,
+        extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
     val markPriceFlow: SharedFlow<List<MarkPriceWsTick>> = _markPriceFlow.asSharedFlow()
+
+    private val _marketBatchFlow = MutableSharedFlow<MarketWsBatch>(
+        replay = 0,
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val marketBatchFlow: SharedFlow<MarketWsBatch> = _marketBatchFlow.asSharedFlow()
 
     private val lock = Any()
     private var activeSocket: WebSocket? = null
@@ -173,9 +294,10 @@ class BinanceMarkPriceWsClient(
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (!isStarted) return
-                    val ticks = parseMarkPriceArray(text)
-                    if (ticks.isNotEmpty()) {
-                        _markPriceFlow.tryEmit(ticks)
+                    val batch = parseMarketBatch(text) ?: return
+                    _marketBatchFlow.tryEmit(batch)
+                    if (batch is MarketWsBatch.MarkPrices) {
+                        _markPriceFlow.tryEmit(batch.ticks)
                     }
                 }
 

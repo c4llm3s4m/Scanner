@@ -25,8 +25,8 @@ object TelemetryFormat {
             value >= 1000.0 -> 2
             value >= 10.0 -> 3
             value >= 1.0 -> 4
-            value >= 0.01 -> 5
-            else -> 6
+            value >= 0.01 -> 6
+            else -> 7
         }
         return "$" + "%.${decimals}f".format(Locale.US, value)
     }

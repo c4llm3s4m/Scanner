@@ -30,7 +30,9 @@ import com.siam.perpradarscanner.data.model.WsConnectionState
 import com.siam.perpradarscanner.data.alert.SignalAlertNotifier
 import com.siam.perpradarscanner.data.network.BinanceFuturesClient
 import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
+import com.siam.perpradarscanner.data.network.MarketWsBatch
 import com.siam.perpradarscanner.data.network.MarkPriceWsTick
+import com.siam.perpradarscanner.data.network.MiniTickerWsTick
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
 import com.siam.perpradarscanner.service.ScannerForegroundService
 import kotlinx.coroutines.CancellationException
@@ -96,6 +98,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val sessions = ConcurrentHashMap<String, SymbolSession>()
     private val rowCache = ConcurrentHashMap<String, ScannerRowState>()
     private val latestWsTicks = ConcurrentHashMap<String, MarkPriceWsTick>()
+    private val latestLastPrices = ConcurrentHashMap<String, Double>()
     private val hysteresisTracker = StageHysteresisTracker()
 
     private var scanJob: Job? = null
@@ -159,33 +162,107 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         viewModelScope.launch {
-            wsClient.markPriceFlow.collect { ticks ->
-                applyLiveMarkPriceTicks(ticks)
+            wsClient.marketBatchFlow.collect { batch ->
+                when (batch) {
+                    is MarketWsBatch.MarkPrices -> applyLiveMarkPriceTicks(batch.ticks)
+                    is MarketWsBatch.MiniTickers -> applyLiveMiniTickerTicks(batch.ticks)
+                }
             }
         }
     }
 
     private fun applyLiveMarkPriceTicks(ticks: List<MarkPriceWsTick>) {
-        var anyRowUpdated = false
+        val updatedSymbols = HashSet<String>()
         for (tick in ticks) {
+            if (!rowCache.containsKey(tick.symbol) && !sessions.containsKey(tick.symbol)) {
+                continue
+            }
             latestWsTicks[tick.symbol] = tick
+            val effectivePrice = latestLastPrices[tick.symbol]?.takeIf { it > 0.0 } ?: tick.markPrice
             sessions[tick.symbol]?.let { session ->
-                session.livePrice = tick.markPrice
+                session.livePrice = effectivePrice
                 session.premiumIndex = tick.toPremiumIndexResponse()
             }
-            val existingRow = rowCache[tick.symbol]
-            if (existingRow != null && existingRow.livePrice != tick.markPrice) {
-                rowCache[tick.symbol] = existingRow.copy(livePrice = tick.markPrice)
-                anyRowUpdated = true
+            if (updateCachedRowPrice(tick.symbol, effectivePrice)) {
+                updatedSymbols.add(tick.symbol)
             }
         }
-        if (anyRowUpdated) {
-            _uiState.update { state ->
-                val updatedRows = state.allRows.map { row ->
-                    rowCache[row.symbol] ?: row
-                }
-                recomputeDerivedLists(state.copy(allRows = updatedRows))
+        if (updatedSymbols.isNotEmpty()) {
+            emitInPlacePriceUpdates(updatedSymbols)
+        }
+    }
+
+    private fun applyLiveMiniTickerTicks(ticks: List<MiniTickerWsTick>) {
+        val updatedSymbols = HashSet<String>()
+        for (tick in ticks) {
+            if (!rowCache.containsKey(tick.symbol) && !sessions.containsKey(tick.symbol)) {
+                continue
             }
+            latestLastPrices[tick.symbol] = tick.lastPrice
+            sessions[tick.symbol]?.let { session ->
+                session.livePrice = tick.lastPrice
+                if (tick.quoteVolume24h > 0.0) {
+                    session.quoteVolume24h = tick.quoteVolume24h
+                }
+            }
+            if (updateCachedRowPrice(tick.symbol, tick.lastPrice, tick.quoteVolume24h)) {
+                updatedSymbols.add(tick.symbol)
+            }
+        }
+        if (updatedSymbols.isNotEmpty()) {
+            emitInPlacePriceUpdates(updatedSymbols)
+        }
+    }
+
+    private fun updateCachedRowPrice(
+        symbol: String,
+        newPrice: Double,
+        newQuoteVolume24h: Double = 0.0
+    ): Boolean {
+        val existingRow = rowCache[symbol] ?: return false
+        val priceChanged = newPrice > 0.0 && existingRow.livePrice != newPrice
+        if (!priceChanged) return false
+
+        val updatedCard7 = if (existingRow.activeCandleOpen > 0.0) {
+            val newDeltaPct = ((newPrice - existingRow.activeCandleOpen) / existingRow.activeCandleOpen) * 100.0
+            existingRow.card7.copy(priceDeltaPct = newDeltaPct)
+        } else {
+            existingRow.card7
+        }
+        val updatedVol = if (newQuoteVolume24h > 0.0) newQuoteVolume24h else existingRow.quoteVolume24h
+        rowCache[symbol] = existingRow.copy(
+            livePrice = newPrice,
+            quoteVolume24h = updatedVol,
+            card7 = updatedCard7
+        )
+        return true
+    }
+
+    private fun emitInPlacePriceUpdates(updatedSymbols: Set<String>) {
+        _uiState.update { state ->
+            val updatedAll = state.allRows.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            val mappedFiltered = state.filteredRows.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            val updatedFiltered = if (state.sortColumn == SortColumn.PRICE) {
+                sortRows(mappedFiltered, SortColumn.PRICE, state.sortAscending)
+            } else {
+                mappedFiltered
+            }
+            val updatedBullSpotlights = state.earlyBullSpotlights.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            val updatedBearSpotlights = state.earlyBearSpotlights.map { row ->
+                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+            }
+            state.copy(
+                allRows = updatedAll,
+                filteredRows = updatedFiltered,
+                earlyBullSpotlights = updatedBullSpotlights,
+                earlyBearSpotlights = updatedBearSpotlights
+            )
         }
     }
 
@@ -745,9 +822,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val bundle = runCatching { client.fetchSymbolTelemetry(symbol, timeframe) }.getOrNull() ?: return
         val nowMs = System.currentTimeMillis()
         val wsTick = latestWsTicks[symbol]
-        val livePrice = wsTick?.markPrice?.takeIf { it > 0.0 }
-            ?: bundle.premiumIndex?.markPriceDouble?.takeIf { it > 0.0 }
+        val liveLastPrice = latestLastPrices[symbol]
+        val livePrice = liveLastPrice?.takeIf { it > 0.0 }
+            ?: wsTick?.markPrice?.takeIf { it > 0.0 }
             ?: ticker?.lastPriceDouble?.takeIf { it > 0.0 }
+            ?: bundle.premiumIndex?.markPriceDouble?.takeIf { it > 0.0 }
             ?: bundle.klines.lastOrNull()?.close
             ?: 0.0
         val effectivePremium = wsTick?.toPremiumIndexResponse() ?: bundle.premiumIndex
@@ -801,6 +880,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             symbol = symbol,
             timeframe = timeframe,
             livePrice = livePrice,
+            activeCandleOpen = session.activeCandleOpen,
             priceChange24hPct = session.priceChange24hPct,
             quoteVolume24h = session.quoteVolume24h,
             isPinned = isPinned,

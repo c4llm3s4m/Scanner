@@ -99,6 +99,7 @@ data class ScannerRowState(
     val symbol: String,
     val timeframe: String,
     val livePrice: Double,
+    val activeCandleOpen: Double = 0.0,
     val priceChange24hPct: Double,
     val quoteVolume24h: Double,
     val isPinned: Boolean,

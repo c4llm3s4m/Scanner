@@ -30,6 +30,9 @@ class SymbolSession(val symbol: String) {
     var livePrice: Double = 0.0
 
     @Volatile
+    var activeCandleOpen: Double = 0.0
+
+    @Volatile
     var quoteVolume24h: Double = 0.0
 
     @Volatile
@@ -72,6 +75,7 @@ class SymbolSession(val symbol: String) {
     fun clearForTimeframeSwitch(newTimeframe: String) {
         if (activeTimeframe == newTimeframe) return
         activeTimeframe = newTimeframe
+        activeCandleOpen = 0.0
         openInterestHist = emptyList()
         globalLongShort = emptyList()
         topTraderPosition = emptyList()
@@ -108,6 +112,7 @@ class SymbolSession(val symbol: String) {
         this.globalLongShort = globalLongShort.takeLast(50)
         this.topTraderPosition = topTraderPosition.takeLast(50)
         this.klines = klines.takeLast(50)
+        this.activeCandleOpen = this.klines.lastOrNull()?.open ?: 0.0
         this.lastSeenMs = nowMs
     }
 

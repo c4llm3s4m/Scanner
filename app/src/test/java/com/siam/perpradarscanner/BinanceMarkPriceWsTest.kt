@@ -1,7 +1,11 @@
 package com.siam.perpradarscanner
 
 import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
+import com.siam.perpradarscanner.data.network.MarketWsBatch
+import com.siam.perpradarscanner.ui.components.TelemetryFormat
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -57,7 +61,7 @@ class BinanceMarkPriceWsTest {
         """.trimIndent()
 
         assertEquals(
-            "wss://fstream.binance.com/market/ws/!markPrice@arr@1s",
+            "wss://fstream.binance.com/market/stream?streams=!markPrice@arr@1s/!miniTicker@arr",
             BinanceMarkPriceWsClient.DEFAULT_WS_URL
         )
 
@@ -83,10 +87,102 @@ class BinanceMarkPriceWsTest {
     }
 
     @Test
+    fun parseMarketBatch_parsesCombinedStreamMarkPriceWrapper() {
+        val wrapperPayload = """
+            {
+              "stream": "!markPrice@arr@1s",
+              "data": [
+                {
+                  "e": "markPriceUpdate",
+                  "E": 1733320001000,
+                  "s": "SOLUSDT",
+                  "p": "234.56",
+                  "i": "234.50",
+                  "r": "0.00010000",
+                  "T": 1733328000000,
+                  "st": 1
+                },
+                {
+                  "e": "markPriceUpdate",
+                  "E": 1733320001000,
+                  "s": "SETTLING",
+                  "p": "10.00",
+                  "st": 2
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val batch = BinanceMarkPriceWsClient.parseMarketBatch(wrapperPayload)
+        assertNotNull(batch)
+        assertTrue(batch is MarketWsBatch.MarkPrices)
+        val markTicks = (batch as MarketWsBatch.MarkPrices).ticks
+        assertEquals(1, markTicks.size)
+        assertEquals("SOLUSDT", markTicks[0].symbol)
+        assertEquals(234.56, markTicks[0].markPrice, 0.0001)
+        assertEquals(234.50, markTicks[0].indexPrice, 0.0001)
+        assertEquals(0.0001, markTicks[0].fundingRate, 0.000001)
+        assertEquals(1733320001000L, markTicks[0].eventTimeMs)
+
+        // Also works through parseMarkPriceArray for combined wrapper payloads
+        assertEquals(1, BinanceMarkPriceWsClient.parseMarkPriceArray(wrapperPayload).size)
+    }
+
+    @Test
+    fun parseMarketBatch_parsesCombinedStreamMiniTickerWrapper() {
+        val miniTickerPayload = """
+            {
+              "stream": "!miniTicker@arr",
+              "data": [
+                {
+                  "e": "24hrMiniTicker",
+                  "E": 1733320002000,
+                  "s": "SKYAIUSDT",
+                  "c": "0.054321",
+                  "o": "0.050000",
+                  "h": "0.056000",
+                  "l": "0.049000",
+                  "v": "15000000",
+                  "q": "812345.67"
+                },
+                {
+                  "e": "24hrMiniTicker",
+                  "E": 1733320002000,
+                  "s": "BADUSDT",
+                  "c": "0"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val batch = BinanceMarkPriceWsClient.parseMarketBatch(miniTickerPayload)
+        assertNotNull(batch)
+        assertTrue(batch is MarketWsBatch.MiniTickers)
+        val miniTicks = (batch as MarketWsBatch.MiniTickers).ticks
+        assertEquals(1, miniTicks.size)
+        assertEquals("SKYAIUSDT", miniTicks[0].symbol)
+        assertEquals(0.054321, miniTicks[0].lastPrice, 0.0000001)
+        assertEquals(812345.67, miniTicks[0].quoteVolume24h, 0.01)
+        assertEquals(1733320002000L, miniTicks[0].eventTimeMs)
+        assertEquals(1, BinanceMarkPriceWsClient.parseMiniTickerArray(miniTickerPayload).size)
+    }
+
+    @Test
     fun parseMarkPriceArray_handlesNonArrayOrMalformedJsonSafely() {
         assertTrue(BinanceMarkPriceWsClient.parseMarkPriceArray("{}").isEmpty())
         assertTrue(BinanceMarkPriceWsClient.parseMarkPriceArray("not json").isEmpty())
         assertTrue(BinanceMarkPriceWsClient.parseMarkPriceArray("").isEmpty())
+        assertNull(BinanceMarkPriceWsClient.parseMarketBatch("{}"))
+        assertNull(BinanceMarkPriceWsClient.parseMarketBatch("not json"))
+    }
+
+    @Test
+    fun priceFormatter_usesSixDecimalsBetweenCentAndDollar_andSevenBelowCent() {
+        assertEquals("$98542.15", TelemetryFormat.price(98542.15))
+        assertEquals("$123.456", TelemetryFormat.price(123.456))
+        assertEquals("$1.2345", TelemetryFormat.price(1.2345))
+        assertEquals("$0.054321", TelemetryFormat.price(0.054321))
+        assertEquals("$0.0012345", TelemetryFormat.price(0.0012345))
     }
 
     @Test
