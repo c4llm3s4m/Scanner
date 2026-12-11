@@ -1,0 +1,17 @@
+# Local environment & signing secrets
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+
+# API keys & credentials
+.env
+.env.*
+secrets.properties
+*api_key*
+*apikey*
+*credentials*
+google-services.json

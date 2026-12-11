@@ -2,6 +2,7 @@ package com.siam.perpradarscanner.ui.components
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -94,6 +96,9 @@ fun TopControlBar(
     alertsEnabled: Boolean,
     cleanSignalsOnly: Boolean,
     bgScanEnabled: Boolean,
+    activeRuleCount: Int,
+    totalRuleCount: Int,
+    harvestedCount: Int,
     lastError: String?,
     onSelectTimeframe: (String) -> Unit,
     onOpenUniverseSheet: () -> Unit,
@@ -103,6 +108,7 @@ fun TopControlBar(
     onToggleAlerts: () -> Unit,
     onToggleCleanSignalsOnly: () -> Unit,
     onToggleBgScan: () -> Unit,
+    onOpenRuleHarvesterSheet: () -> Unit,
     onScanNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -387,6 +393,53 @@ fun TopControlBar(
                             color = if (bgScanEnabled) AccentBlue else GrayText,
                             fontWeight = FontWeight.SemiBold
                         )
+                    }
+                }
+
+                // Rules & Harvester sheet trigger button
+                OutlinedButton(
+                    onClick = onOpenRuleHarvesterSheet,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (harvestedCount > 0) EmeraldBull.copy(alpha = 0.55f) else ElevatedBorder
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = if (harvestedCount > 0) EmeraldBull.copy(alpha = 0.12f) else CardBackground,
+                        contentColor = LightText
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    if (harvestedCount > 0) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .background(EmeraldBull, CircleShape)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = "Rules $activeRuleCount/$totalRuleCount",
+                        style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                        color = LightText,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    if (harvestedCount > 0) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            color = EmeraldBull.copy(alpha = 0.2f),
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                text = "$harvestedCount",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                color = EmeraldBull,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
                     }
                 }
             }

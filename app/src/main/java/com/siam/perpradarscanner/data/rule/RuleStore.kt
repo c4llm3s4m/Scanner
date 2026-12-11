@@ -1,0 +1,196 @@
+package com.siam.perpradarscanner.data.rule
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+class RuleStore(private val storageFile: File) {
+
+    constructor(context: Context) : this(File(context.filesDir, FILE_NAME))
+
+    private val lock = Any()
+    private val _rules = MutableStateFlow(loadInitialRules())
+    val rules: StateFlow<List<TelemetryRule>> = _rules.asStateFlow()
+
+    private fun loadInitialRules(): List<TelemetryRule> = synchronized(lock) {
+        if (storageFile.exists()) {
+            val loaded = runCatching {
+                val raw = storageFile.readText(Charsets.UTF_8)
+                if (raw.isBlank()) null else RuleJson.decodeRules(raw)
+            }.getOrNull()
+            if (loaded != null) {
+                return@synchronized loaded
+            }
+        }
+        val defaults = defaultPresets()
+        writeAtomically(defaults)
+        defaults
+    }
+
+    fun toggleRule(ruleId: String) {
+        synchronized(lock) {
+            val updated = _rules.value.map { rule ->
+                if (rule.id == ruleId) rule.copy(enabled = !rule.enabled) else rule
+            }
+            _rules.value = updated
+            writeAtomically(updated)
+        }
+    }
+
+    fun upsertRule(rule: TelemetryRule) {
+        synchronized(lock) {
+            val current = _rules.value
+            val index = current.indexOfFirst { it.id == rule.id }
+            val updated = if (index >= 0) {
+                current.toMutableList().apply { this[index] = rule }
+            } else {
+                current + rule
+            }
+            _rules.value = updated
+            writeAtomically(updated)
+        }
+    }
+
+    fun deleteRule(ruleId: String) {
+        synchronized(lock) {
+            val updated = _rules.value.filterNot { it.id == ruleId }
+            _rules.value = updated
+            writeAtomically(updated)
+        }
+    }
+
+    fun resetDefaults() {
+        synchronized(lock) {
+            val defaults = defaultPresets()
+            _rules.value = defaults
+            writeAtomically(defaults)
+        }
+    }
+
+    private fun writeAtomically(rules: List<TelemetryRule>) {
+        runCatching {
+            val parent = storageFile.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
+            val tmpFile = File(parent, "${storageFile.name}.tmp")
+            tmpFile.writeText(RuleJson.encodeRules(rules), Charsets.UTF_8)
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    storageFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: Throwable) {
+                Files.move(
+                    tmpFile.toPath(),
+                    storageFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        }
+    }
+
+    companion object {
+        const val FILE_NAME = "telemetry_rules.json"
+
+        fun defaultPresets(): List<TelemetryRule> = listOf(
+            TelemetryRule(
+                id = "preset_exhaustion_fade",
+                name = "Overextended Exhaustion Recorder",
+                enabled = true,
+                timeframeFilter = null,
+                cooldownScans = 3,
+                conditions = ConditionGroup(
+                    all = listOf(
+                        NumericCondition(
+                            field = NumericField.CHANGE_24H_PCT,
+                            op = NumericOp.GTE,
+                            value = 18.0
+                        ),
+                        NumericCondition(
+                            field = NumericField.CROWD,
+                            op = NumericOp.GTE,
+                            value = 45.0
+                        )
+                    ),
+                    any = listOf(
+                        EnumCondition(
+                            field = EnumField.OI_REGIME,
+                            op = EnumOp.BECAME,
+                            value = "LONG EXIT",
+                            lookbackScans = 1
+                        ),
+                        EnumCondition(
+                            field = EnumField.OI_REGIME,
+                            op = EnumOp.BECAME,
+                            value = "NEW SHORTS",
+                            lookbackScans = 1
+                        )
+                    )
+                ),
+                actions = listOf(
+                    RecordEventAction(tag = "EXHAUSTION_FADE", includeHistoryScans = 10),
+                    TagEventAction(tag = "EXHAUSTION_FADE", trackOutcomeMinutes = 30)
+                )
+            ),
+            TelemetryRule(
+                id = "preset_aplus_harvester",
+                name = "A+ Setup Outcome Harvester",
+                enabled = true,
+                timeframeFilter = null,
+                cooldownScans = 3,
+                conditions = ConditionGroup(
+                    any = listOf(
+                        BooleanCondition(
+                            field = BooleanField.IS_A_PLUS_LONG,
+                            op = BooleanOp.IS,
+                            value = true
+                        ),
+                        BooleanCondition(
+                            field = BooleanField.IS_A_PLUS_SHORT,
+                            op = BooleanOp.IS,
+                            value = true
+                        )
+                    )
+                ),
+                actions = listOf(
+                    RecordEventAction(tag = "A_PLUS_SETUP", includeHistoryScans = 10),
+                    TagEventAction(tag = "A_PLUS_SETUP", trackOutcomeMinutes = 30)
+                )
+            ),
+            TelemetryRule(
+                id = "preset_oi_squeeze_flip",
+                name = "OI Squeeze Flip Alert",
+                enabled = false,
+                timeframeFilter = null,
+                cooldownScans = 3,
+                conditions = ConditionGroup(
+                    all = listOf(
+                        EnumCondition(
+                            field = EnumField.OI_REGIME,
+                            op = EnumOp.CHANGED_FROM_TO,
+                            fromValue = "NEW SHORTS",
+                            value = "SHORT EXIT",
+                            lookbackScans = 1
+                        ),
+                        NumericCondition(
+                            field = NumericField.EFFORT_RATIO,
+                            op = NumericOp.GTE,
+                            value = 1.3
+                        )
+                    )
+                ),
+                actions = listOf(
+                    AlertAction(title = "OI Squeeze Flip", priority = "HIGH"),
+                    TagEventAction(tag = "OI_SQUEEZE_FLIP", trackOutcomeMinutes = 15)
+                )
+            )
+        )
+    }
+}

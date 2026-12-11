@@ -34,8 +34,20 @@ import com.siam.perpradarscanner.data.network.MarketWsBatch
 import com.siam.perpradarscanner.data.network.MarkPriceWsTick
 import com.siam.perpradarscanner.data.network.MiniTickerWsTick
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
+import com.siam.perpradarscanner.data.rule.AlertAction
+import com.siam.perpradarscanner.data.rule.PaperBotAction
+import com.siam.perpradarscanner.data.rule.RecordEventAction
+import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
+import com.siam.perpradarscanner.data.rule.RuleEvaluator
+import com.siam.perpradarscanner.data.rule.RuleEventRecorder
+import com.siam.perpradarscanner.data.rule.RuleStore
+import com.siam.perpradarscanner.data.rule.TagEventAction
+import com.siam.perpradarscanner.data.rule.TelemetryHistoryBuffer
+import com.siam.perpradarscanner.data.rule.TelemetryRule
+import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
 import com.siam.perpradarscanner.service.ScannerForegroundService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -44,6 +56,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 data class ScannerUiState(
@@ -76,6 +89,7 @@ data class ScannerUiState(
     val isPinDialogOpen: Boolean = false,
     val isUniverseSheetOpen: Boolean = false,
     val isSortSheetOpen: Boolean = false,
+    val isRuleHarvesterSheetOpen: Boolean = false,
     val isTransitionLogExpanded: Boolean = false,
     val targetVolPct: Double = ValtEngine.DEFAULT_TARGET_VOL_PCT,
     val valtMoveMode: ValtMoveMode = ValtMoveMode.FULL_CANDLE,
@@ -137,9 +151,17 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val latestLastPrices = ConcurrentHashMap<String, Double>()
     private val hysteresisTracker = StageHysteresisTracker()
     private val alertTracker = SignalAlertNotifier.TransitionAlertTracker()
+    private val telemetryHistoryBuffer = TelemetryHistoryBuffer()
+    private val ruleEvaluator = RuleEvaluator()
+    private val ruleStore = RuleStore(application)
+    private val ruleEventRecorder = RuleEventRecorder(application)
 
     private var scanJob: Job? = null
     private var detailExtraJob: Job? = null
+
+    val rules: StateFlow<List<TelemetryRule>> = ruleStore.rules
+    val recordedEvents: StateFlow<List<RecordedRuleEvent>> = ruleEventRecorder.recordedEvents
+    val trackedOutcomes: StateFlow<List<TrackedOutcomeEvent>> = ruleEventRecorder.trackedOutcomes
 
     private val _uiState = MutableStateFlow(
         run {
@@ -211,6 +233,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     private fun applyLiveMarkPriceTicks(ticks: List<MarkPriceWsTick>) {
         val updatedSymbols = HashSet<String>()
+        val dueOutcomePrices = ArrayList<Pair<String, Double>>()
+        val nowMs = System.currentTimeMillis()
         for (tick in ticks) {
             if (!rowCache.containsKey(tick.symbol) && !sessions.containsKey(tick.symbol)) {
                 continue
@@ -221,8 +245,18 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 session.livePrice = effectivePrice
                 session.premiumIndex = tick.toPremiumIndexResponse()
             }
+            if (effectivePrice > 0.0 && ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)) {
+                dueOutcomePrices.add(tick.symbol to effectivePrice)
+            }
             if (updateCachedRowPrice(tick.symbol, effectivePrice)) {
                 updatedSymbols.add(tick.symbol)
+            }
+        }
+        if (dueOutcomePrices.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                for ((sym, price) in dueOutcomePrices) {
+                    ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
+                }
             }
         }
         if (updatedSymbols.isNotEmpty()) {
@@ -232,6 +266,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     private fun applyLiveMiniTickerTicks(ticks: List<MiniTickerWsTick>) {
         val updatedSymbols = HashSet<String>()
+        val dueOutcomePrices = ArrayList<Pair<String, Double>>()
+        val nowMs = System.currentTimeMillis()
         for (tick in ticks) {
             if (!rowCache.containsKey(tick.symbol) && !sessions.containsKey(tick.symbol)) {
                 continue
@@ -243,8 +279,18 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     session.quoteVolume24h = tick.quoteVolume24h
                 }
             }
+            if (tick.lastPrice > 0.0 && ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)) {
+                dueOutcomePrices.add(tick.symbol to tick.lastPrice)
+            }
             if (updateCachedRowPrice(tick.symbol, tick.lastPrice, tick.quoteVolume24h)) {
                 updatedSymbols.add(tick.symbol)
+            }
+        }
+        if (dueOutcomePrices.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                for ((sym, price) in dueOutcomePrices) {
+                    ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
+                }
             }
         }
         if (updatedSymbols.isNotEmpty()) {
@@ -841,8 +887,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 rowCache.keys.filter { it !in finalQueueSet }.forEach { rowCache.remove(it) }
 
                 val completedAt = System.currentTimeMillis()
+                val finalRows = scanQueue.mapNotNull { rowCache[it] }
                 _uiState.update { state ->
-                    val finalRows = scanQueue.mapNotNull { rowCache[it] }
                     val cadenceSec = state.cadence.seconds
                     recomputeDerivedLists(
                         state.copy(
@@ -852,6 +898,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             allRows = finalRows
                         )
                     )
+                }
+                withContext(Dispatchers.IO) {
+                    evaluateTelemetryRulesForBatch(finalRows)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1064,6 +1113,73 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         "DISTRIBUTION" -> 2
         "BULL EXHAUSTION" -> 1
         else -> 0
+    }
+
+    fun toggleRule(ruleId: String) {
+        ruleStore.toggleRule(ruleId)
+    }
+
+    fun openRuleHarvesterSheet() {
+        _uiState.update { it.copy(isRuleHarvesterSheetOpen = true) }
+    }
+
+    fun closeRuleHarvesterSheet() {
+        _uiState.update { it.copy(isRuleHarvesterSheetOpen = false) }
+    }
+
+    fun resetDefaultRules() {
+        ruleStore.resetDefaults()
+    }
+
+    fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
+
+    private fun evaluateTelemetryRulesForBatch(rows: List<ScannerRowState>) {
+        if (rows.isEmpty()) return
+        val enabledRules = ruleStore.rules.value.filter { it.enabled }
+        val alertsEnabled = _uiState.value.alertsEnabled
+
+        for (row in rows) {
+            telemetryHistoryBuffer.record(row)
+            if (enabledRules.isEmpty()) continue
+
+            val history = telemetryHistoryBuffer.history(row.symbol, row.timeframe)
+            for (rule in enabledRules) {
+                val result = ruleEvaluator.evaluate(rule, history)
+                if (!result.matched || result.suppressedByCooldown) continue
+
+                val summaryText = result.matchedConditionsSummary.joinToString(" • ")
+                for (action in result.actionsToTrigger) {
+                    when (action) {
+                        is AlertAction -> {
+                            if (alertsEnabled) {
+                                alertNotifier.notifyRuleAlert(
+                                    ruleTitle = action.title,
+                                    priority = action.priority,
+                                    row = row,
+                                    summary = summaryText
+                                )
+                            }
+                        }
+                        is RecordEventAction -> {
+                            ruleEventRecorder.recordSnapshotEvent(
+                                rule = rule,
+                                action = action,
+                                historySnapshots = history,
+                                matchedConditionsSummary = result.matchedConditionsSummary
+                            )
+                        }
+                        is TagEventAction -> {
+                            ruleEventRecorder.registerOutcomeTag(
+                                rule = rule,
+                                action = action,
+                                currentRow = row
+                            )
+                        }
+                        is PaperBotAction -> Unit
+                    }
+                }
+            }
+        }
     }
 
     override fun onCleared() {

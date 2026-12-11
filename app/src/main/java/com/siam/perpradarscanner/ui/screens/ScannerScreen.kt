@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.siam.perpradarscanner.ui.components.FilterChipsRow
 import com.siam.perpradarscanner.ui.components.PinSymbolDialog
+import com.siam.perpradarscanner.ui.components.RuleHarvesterSheet
 import com.siam.perpradarscanner.ui.components.ScannerTableHeader
 import com.siam.perpradarscanner.ui.components.ScannerTableRow
 import com.siam.perpradarscanner.ui.components.SortSelectorSheet
@@ -58,6 +59,9 @@ fun ScannerScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsState()
+    val rules by viewModel.rules.collectAsState()
+    val recordedEvents by viewModel.recordedEvents.collectAsState()
+    val trackedOutcomes by viewModel.trackedOutcomes.collectAsState()
     val tableHorizontalScroll = rememberScrollState()
     val context = LocalContext.current
 
@@ -118,6 +122,9 @@ fun ScannerScreen(
                     alertsEnabled = state.alertsEnabled,
                     cleanSignalsOnly = state.cleanSignalsOnly,
                     bgScanEnabled = state.bgScanEnabled,
+                    activeRuleCount = rules.count { it.enabled },
+                    totalRuleCount = rules.size,
+                    harvestedCount = recordedEvents.size + trackedOutcomes.size,
                     lastError = state.lastError,
                     onSelectTimeframe = viewModel::selectTimeframe,
                     onOpenUniverseSheet = { viewModel.setUniverseSheetOpen(true) },
@@ -133,6 +140,7 @@ fun ScannerScreen(
                         if (!state.bgScanEnabled) ensureNotificationPermissionIfNeeded()
                         viewModel.toggleBgScanEnabled()
                     },
+                    onOpenRuleHarvesterSheet = viewModel::openRuleHarvesterSheet,
                     onScanNow = viewModel::triggerScanNow
                 )
             }
@@ -264,6 +272,18 @@ fun ScannerScreen(
             onResetTargetVolPct = viewModel::resetTargetVolPct,
             onSelectValtMoveMode = viewModel::selectValtMoveMode,
             onDismiss = viewModel::closeSymbolDetail
+        )
+    }
+
+    if (state.isRuleHarvesterSheetOpen) {
+        RuleHarvesterSheet(
+            rules = rules,
+            recordedEvents = recordedEvents,
+            trackedOutcomes = trackedOutcomes,
+            onToggleRule = viewModel::toggleRule,
+            onResetDefaults = viewModel::resetDefaultRules,
+            onExportCsv = viewModel::exportRuleOutcomesCsv,
+            onDismiss = viewModel::closeRuleHarvesterSheet
         )
     }
 }

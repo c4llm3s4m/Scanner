@@ -93,6 +93,65 @@ class SignalAlertNotifier(private val context: Context) {
         playSubtleChimeAndHaptic()
     }
 
+    fun notifyRuleAlert(
+        ruleTitle: String,
+        priority: String,
+        row: ScannerRowState,
+        summary: String
+    ) {
+        ensureChannel()
+
+        val canPostNotification = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+
+        if (canPostNotification) {
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_SYMBOL, row.symbol)
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                (ruleTitle + row.symbol).hashCode(),
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val body = if (summary.isNotBlank()) {
+                "${row.symbol} (${row.timeframe}): $summary"
+            } else {
+                "${row.symbol} (${row.timeframe}) • ${row.confirmedStage}"
+            }
+            val notifPriority = if (priority.equals("HIGH", ignoreCase = true)) {
+                NotificationCompat.PRIORITY_HIGH
+            } else {
+                NotificationCompat.PRIORITY_DEFAULT
+            }
+
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("Rule Alert • $ruleTitle")
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setPriority(notifPriority)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .build()
+
+            runCatching {
+                NotificationManagerCompat.from(context)
+                    .notify((ruleTitle + row.symbol + row.timeframe).hashCode(), notification)
+            }
+        }
+
+        if (priority.equals("HIGH", ignoreCase = true)) {
+            playSubtleChimeAndHaptic()
+        }
+    }
+
     private fun playSubtleChimeAndHaptic() {
         runCatching {
             val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
