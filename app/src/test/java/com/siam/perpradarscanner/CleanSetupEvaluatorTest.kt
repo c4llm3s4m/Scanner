@@ -1,6 +1,7 @@
 package com.siam.perpradarscanner
 
 import com.siam.perpradarscanner.data.engine.ScannerEvaluator
+import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.model.Card6OiFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
@@ -109,7 +110,14 @@ class CleanSetupEvaluatorTest {
         )
         val card8 = bearConsensus()
         val flags = ScannerEvaluator.computeWarningFlags(freshBearOi, bearFlow, card8)
-        val clean = ScannerEvaluator.evaluateCleanEarlyBear("EARLY / ESTABLISHED BEAR", freshBearOi, bearFlow, card8, flags)
+        val clean = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+            card6 = freshBearOi,
+            card7 = bearFlow,
+            card8 = card8,
+            warningFlags = flags
+        )
         assertTrue(clean.isClean)
 
         // Long exit must be rejected on Gate 2
@@ -117,7 +125,14 @@ class CleanSetupEvaluatorTest {
             activeRegime = "LONG EXIT",
             oiRegime20 = "NEW SHORT EXPANSION"
         )
-        val rejectedExit = ScannerEvaluator.evaluateCleanEarlyBear("EARLY / ESTABLISHED BEAR", longExitOi, bearFlow, card8, flags)
+        val rejectedExit = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+            card6 = longExitOi,
+            card7 = bearFlow,
+            card8 = card8,
+            warningFlags = flags
+        )
         assertTrue(rejectedExit.gate1Passed)
         assertFalse(rejectedExit.gate2Passed)
         assertFalse(rejectedExit.isClean)
@@ -127,7 +142,14 @@ class CleanSetupEvaluatorTest {
             activeRegime = "NEW SHORTS",
             oiRegime20 = "LONG LIQUIDATION CASCADE"
         )
-        val rejectedCascade = ScannerEvaluator.evaluateCleanEarlyBear("EARLY / ESTABLISHED BEAR", liqCascadeOi, bearFlow, card8, flags)
+        val rejectedCascade = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+            card6 = liqCascadeOi,
+            card7 = bearFlow,
+            card8 = card8,
+            warningFlags = flags
+        )
         assertFalse(rejectedCascade.gate2Passed)
         assertFalse(rejectedCascade.isClean)
     }
@@ -221,6 +243,7 @@ class CleanSetupEvaluatorTest {
 
         val deadBear = ScannerEvaluator.evaluateCleanEarlyBear(
             confirmedStage = "EARLY / ESTABLISHED BEAR",
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR,
             card6 = bearOi,
             card7 = bearFlow,
             card8 = bear8,
@@ -266,6 +289,7 @@ class CleanSetupEvaluatorTest {
         assertTrue(ScannerEvaluator.isValtVolatilityGatePassed(active15m, "15m"))
         val clean15mBear = ScannerEvaluator.evaluateCleanEarlyBear(
             confirmedStage = "EARLY / ESTABLISHED BEAR",
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR,
             card6 = bearOi,
             card7 = bearFlow,
             card8 = bear8,
@@ -286,5 +310,804 @@ class CleanSetupEvaluatorTest {
             isHighIntensity = false
         )
         assertTrue(ScannerEvaluator.isValtVolatilityGatePassed(active5m, "5m"))
+    }
+
+    @Test
+    fun aPlusLongSignal_passesWhenAll14ConditionsHold_andFailsOnSingleBoundaryBreach() {
+        val baseOi = Card6OiFlowRegimeState(
+            activeRegime = "NEW LONGS",
+            oiRegime20 = "NEW LONG EXPANSION",
+            oiDelta20Pct = 1.0
+        )
+        val baseFlow = Card7OrderFlowRegimeState(
+            activeRegime = "THIN-ASK DRIFT",
+            deltaPct = 12.0
+        )
+        val baseCard8 = bullConsensus(
+            struct = 80,
+            tact = 70,
+            inv = 70,
+            crowd = 35,
+            trade = 70,
+            stage = "EARLY BULL",
+            standoff = false
+        )
+        val baseValt = ValtVolatilityState(
+            targetVolPct = 0.75,
+            highIntensityPct = 1.5,
+            rawIntensityYardstick = 0.75,
+            volScaleFactor = 1.0,
+            latestRawMovePct = 2.0,
+            isDeadMarket = false,
+            isHighIntensity = true
+        )
+        val baseFlags = ScannerEvaluator.computeWarningFlags(baseOi, baseFlow, baseCard8, valtState = baseValt)
+
+        // Exact boundary values for all 14 conditions pass
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+
+        // Allowed flow alternatives: EXPANSIVE BUYING and SHORT TRAP
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow.copy(activeRegime = "EXPANSIVE BUYING"),
+                card8 = baseCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow.copy(activeRegime = "SHORT TRAP"),
+                card8 = baseCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+
+        // Single-condition boundary breaches must fail
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "ESTABLISHED BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(structuralDirectionScore = 79),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(tacticalDirectionScore = 69),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(inventoryScore = 69),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(tradeabilityScore = 69),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(crowdingRiskScore = 36),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi.copy(activeRegime = "SHORT EXIT"),
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi.copy(oiDelta20Pct = 0.9),
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow.copy(activeRegime = "BID ABSORPTION"),
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt.copy(isDeadMarket = true, volScaleFactor = 0.99)
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt.copy(rawIntensityYardstick = 0.74)
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(isLeveragedStandoff = true),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = listOf(WarningFlag.LONG_TRAP),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = listOf(WarningFlag.SQUEEZE_RISK),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt.copy(latestRawMovePct = 2.1)
+            )
+        )
+
+        // Path B (Persistent Long Expansion + Peak Alignment) when activeRegime != NEW LONGS
+        val pathBOi = baseOi.copy(activeRegime = "NEUTRAL", oiDelta20Pct = 2.0)
+        val pathBCard8 = baseCard8.copy(inventoryScore = 90, tradeabilityScore = 90)
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        // Path B boundary failures
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi.copy(oiDelta20Pct = 1.99),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8.copy(inventoryScore = 89),
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8.copy(tradeabilityScore = 89),
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        // Path B still respects risk & extension guards (e.g. LONG_TRAP, SQUEEZE_RISK, latestRawMovePct > 2.0)
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = listOf(WarningFlag.LONG_TRAP),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt.copy(latestRawMovePct = 2.01)
+            )
+        )
+        // Path B rejects wrong-direction OI
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi.copy(oiRegime20 = "NEW SHORT EXPANSION"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi.copy(activeRegime = "SHORT EXIT"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi.copy(activeRegime = "LONG EXIT"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = pathBOi.copy(activeRegime = "NEW SHORTS"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+    }
+
+    @Test
+    fun aPlusShortSignal_passesWhenAll14ConditionsHold_andFailsOnSingleBoundaryBreach() {
+        val baseOi = Card6OiFlowRegimeState(
+            activeRegime = "NEW SHORTS",
+            oiRegime20 = "NEW SHORT EXPANSION",
+            oiDelta20Pct = 1.0
+        )
+        val baseFlow = Card7OrderFlowRegimeState(
+            activeRegime = "THIN-BID DROP",
+            deltaPct = -12.0
+        )
+        val baseCard8 = bearConsensus(
+            struct = 20,
+            tact = 30,
+            inv = 30,
+            crowd = 35,
+            trade = 70,
+            stage = "EARLY / ESTABLISHED BEAR",
+            standoff = false
+        )
+        val baseValt = ValtVolatilityState(
+            targetVolPct = 0.75,
+            highIntensityPct = 1.5,
+            rawIntensityYardstick = 0.75,
+            volScaleFactor = 1.0,
+            latestRawMovePct = 2.0,
+            isDeadMarket = false,
+            isHighIntensity = true
+        )
+        val baseFlags = ScannerEvaluator.computeWarningFlags(baseOi, baseFlow, baseCard8, valtState = baseValt)
+
+        // Exact boundary values for all 14 conditions pass
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+
+        // Allowed flow alternatives: EXPANSIVE SELLING and LONG TRAP
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow.copy(activeRegime = "EXPANSIVE SELLING"),
+                card8 = baseCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow.copy(activeRegime = "LONG TRAP"),
+                card8 = baseCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+
+        // Single-condition boundary breaches must fail
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.ESTABLISHED_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(structuralDirectionScore = 21),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(tacticalDirectionScore = 31),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(inventoryScore = 31),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(tradeabilityScore = 69),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(crowdingRiskScore = 36),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi.copy(activeRegime = "LONG EXIT"),
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi.copy(oiDelta20Pct = 0.9),
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow.copy(activeRegime = "ASK ABSORPTION"),
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt.copy(isDeadMarket = true, volScaleFactor = 0.99)
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt.copy(rawIntensityYardstick = 0.74)
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(isLeveragedStandoff = true),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = listOf(WarningFlag.SQUEEZE_RISK),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8.copy(consensusState = "SHORT TRAP"),
+                warningFlags = baseFlags,
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = baseOi,
+                card7 = baseFlow,
+                card8 = baseCard8,
+                warningFlags = baseFlags,
+                valtState = baseValt.copy(latestRawMovePct = 2.1)
+            )
+        )
+
+        // Path B (Persistent Short Expansion + Peak Bearish Alignment) when activeRegime != NEW SHORTS
+        val pathBOi = baseOi.copy(activeRegime = "NEUTRAL", oiDelta20Pct = 2.0)
+        val pathBCard8 = baseCard8.copy(inventoryScore = 10, tradeabilityScore = 90)
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        // Path B boundary failures
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi.copy(oiDelta20Pct = 1.99),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8.copy(inventoryScore = 11),
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8.copy(tradeabilityScore = 89),
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        // Path B still respects risk & extension guards
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = listOf(WarningFlag.SQUEEZE_RISK),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi,
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt.copy(latestRawMovePct = 2.01)
+            )
+        )
+        // Path B rejects wrong-direction OI
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi.copy(oiRegime20 = "NEW LONG EXPANSION"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi.copy(activeRegime = "LONG EXIT"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi.copy(activeRegime = "NEW LONGS"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+        assertFalse(
+            ScannerEvaluator.evaluateAPlusShortSignal(
+                confirmedStage = "EARLY / ESTABLISHED BEAR",
+                confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+                card6 = pathBOi.copy(activeRegime = "SHORT EXIT"),
+                card7 = baseFlow,
+                card8 = pathBCard8,
+                warningFlags = emptyList(),
+                valtState = baseValt
+            )
+        )
+    }
+
+    @Test
+    fun earlyBullShortTrap_doesNotTriggerSqueezeRisk_andPassesCleanAndAPlusLong() {
+        val oi = Card6OiFlowRegimeState(
+            activeRegime = "NEW LONGS",
+            oiRegime20 = "NEW LONG EXPANSION",
+            oiDelta20Pct = 1.5
+        )
+        val shortTrapFlow = Card7OrderFlowRegimeState(
+            activeRegime = "SHORT TRAP",
+            deltaPct = 14.0,
+            debugState = WyckoffDebugState(effortRatio = 1.40)
+        )
+        val card8 = bullConsensus(
+            struct = 84,
+            tact = 76,
+            inv = 74,
+            crowd = 28,
+            trade = 78,
+            stage = "EARLY BULL",
+            standoff = false,
+            consensus = "SHORT TRAP"
+        )
+        val valt = ValtVolatilityState(
+            targetVolPct = 0.75,
+            highIntensityPct = 1.5,
+            rawIntensityYardstick = 1.10,
+            volScaleFactor = 1.0,
+            latestRawMovePct = 1.2,
+            isDeadMarket = false,
+            isHighIntensity = false
+        )
+
+        val earlyBullFlags = ScannerEvaluator.computeWarningFlags(
+            card6 = oi,
+            card7 = shortTrapFlow,
+            card8 = card8,
+            stageOverride = "EARLY BULL",
+            valtState = valt
+        )
+        assertFalse(WarningFlag.SQUEEZE_RISK in earlyBullFlags)
+
+        val cleanBull = ScannerEvaluator.evaluateCleanEarlyBull(
+            confirmedStage = "EARLY BULL",
+            card6 = oi,
+            card7 = shortTrapFlow,
+            card8 = card8,
+            warningFlags = earlyBullFlags,
+            valtState = valt
+        )
+        assertTrue(cleanBull.gate2Passed)
+        assertTrue(cleanBull.isClean)
+
+        assertTrue(
+            ScannerEvaluator.evaluateAPlusLongSignal(
+                confirmedStage = "EARLY BULL",
+                card6 = oi,
+                card7 = shortTrapFlow,
+                card8 = card8,
+                warningFlags = earlyBullFlags,
+                valtState = valt
+            )
+        )
+
+        // Late-stage or bear SHORT TRAP consensus still triggers SQUEEZE_RISK
+        val lateBullFlags = ScannerEvaluator.computeWarningFlags(
+            card6 = oi,
+            card7 = shortTrapFlow,
+            card8 = card8,
+            stageOverride = "LATE-STAGE BULL",
+            valtState = valt
+        )
+        assertTrue(WarningFlag.SQUEEZE_RISK in lateBullFlags)
+    }
+
+    @Test
+    fun cleanEarlyBear_enforcesHysteresisBearSubStage_andAcceptsLongTrapFlow() {
+        val bearOi = Card6OiFlowRegimeState(
+            activeRegime = "NEW SHORTS",
+            oiRegime20 = "NEW SHORT EXPANSION",
+            oiDelta20Pct = 1.2
+        )
+        val longTrapFlow = Card7OrderFlowRegimeState(
+            activeRegime = "LONG TRAP",
+            deltaPct = -12.0,
+            debugState = WyckoffDebugState(effortRatio = 1.35)
+        )
+        val card8 = bearConsensus(crowd = 25) // raw crowdingRiskScore < 40
+        val flags = ScannerEvaluator.computeWarningFlags(
+            card6 = bearOi,
+            card7 = longTrapFlow,
+            card8 = card8,
+            stageOverride = "EARLY / ESTABLISHED BEAR"
+        )
+
+        // Rejects Gate 1 if hysteresis still holds ESTABLISHED_BEAR even though raw crowding < 40
+        val rejectedHyst = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            card6 = bearOi,
+            card7 = longTrapFlow,
+            card8 = card8,
+            warningFlags = flags,
+            confirmedBearSubStage = BearSubStage.ESTABLISHED_BEAR
+        )
+        assertFalse(rejectedHyst.gate1Passed)
+        assertTrue(rejectedHyst.gate2Passed)
+        assertFalse(rejectedHyst.isClean)
+
+        // Passes Gate 1 and Gate 2 (including LONG TRAP flow) once EARLY_BEAR is confirmed
+        val passedHyst = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = "EARLY / ESTABLISHED BEAR",
+            card6 = bearOi,
+            card7 = longTrapFlow,
+            card8 = card8,
+            warningFlags = flags,
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR
+        )
+        assertTrue(passedHyst.gate1Passed)
+        assertTrue(passedHyst.gate2Passed)
+        assertTrue(passedHyst.isClean)
     }
 }

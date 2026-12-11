@@ -7,6 +7,7 @@ import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
 import com.siam.perpradarscanner.data.model.CleanGateChecklist
 import com.siam.perpradarscanner.data.model.GateCheckItem
+import com.siam.perpradarscanner.data.model.KlineCandle
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.StageHysteresisState
 import com.siam.perpradarscanner.data.model.StageTransitionEvent
@@ -156,7 +157,8 @@ object ScannerEvaluator {
 
         val isSqueezeRisk = stageOverride == "LATE-STAGE BEAR / SQUEEZE RISK" ||
             stageOverride == "LATE-STAGE BULL" ||
-            card8.consensusState in listOf("SHORT SQUEEZE", "SHORT TRAP", "CAPITULATION REVERSAL") ||
+            card8.consensusState in listOf("SHORT SQUEEZE", "CAPITULATION REVERSAL") ||
+            (card8.consensusState == "SHORT TRAP" && stageOverride != "EARLY BULL") ||
             card8.intentState == "SHORT SQUEEZE" ||
             (card6.exitClassification.isApplicable &&
                 card6.exitClassification.classification == "SHORT SQUEEZE")
@@ -192,7 +194,12 @@ object ScannerEvaluator {
 
         val oiFreshBull = card6.activeRegime == "NEW LONGS" || card6.oiRegime20 == "NEW LONG EXPANSION"
         val notSqueezeExit = card6.activeRegime != "SHORT EXIT" && card6.oiRegime20 != "SHORT COVERING RALLY"
-        val flowBull = card7.activeRegime in listOf("EXPANSIVE BUYING", "THIN-ASK DRIFT", "BID ABSORPTION")
+        val flowBull = card7.activeRegime in listOf(
+            "EXPANSIVE BUYING",
+            "THIN-ASK DRIFT",
+            "BID ABSORPTION",
+            "SHORT TRAP"
+        )
         val tradeable = card8.tradeabilityScore >= 61
         val gate2 = oiFreshBull && notSqueezeExit && flowBull && tradeable
         val gate2Detail = "OI: ${card6.activeRegime} / ${card6.oiRegime20} (${formatSignedPct(card6.oiDeltaPercent)}), " +
@@ -228,6 +235,7 @@ object ScannerEvaluator {
 
     fun evaluateCleanEarlyBear(
         confirmedStage: String,
+        confirmedBearSubStage: BearSubStage,
         card6: Card6OiFlowRegimeState,
         card7: Card7OrderFlowRegimeState,
         card8: Card8FlowConsensusState,
@@ -235,13 +243,18 @@ object ScannerEvaluator {
         valtState: ValtVolatilityState = ValtVolatilityState.activeDefault(),
         timeframe: String = "5m"
     ): CleanGateChecklist {
-        val gate1 = confirmedStage == "EARLY / ESTABLISHED BEAR" && card8.crowdingRiskScore < 40
-        val gate1Detail = "Stage=$confirmedStage | Struct ${card8.structuralDirectionScore} (<45), " +
+        val gate1 = confirmedStage == "EARLY / ESTABLISHED BEAR" && confirmedBearSubStage == BearSubStage.EARLY_BEAR
+        val gate1Detail = "Stage=$confirmedStage (${confirmedBearSubStage.label}) | Struct ${card8.structuralDirectionScore} (<45), " +
             "Tact ${card8.tacticalDirectionScore} (<=45), Crowd ${card8.crowdingRiskScore} (<40)"
 
         val oiFreshBear = card6.activeRegime == "NEW SHORTS" || card6.oiRegime20 == "NEW SHORT EXPANSION"
         val notLiqFlush = card6.activeRegime != "LONG EXIT" && card6.oiRegime20 != "LONG LIQUIDATION CASCADE"
-        val flowBear = card7.activeRegime in listOf("EXPANSIVE SELLING", "THIN-BID DROP", "ASK ABSORPTION")
+        val flowBear = card7.activeRegime in listOf(
+            "EXPANSIVE SELLING",
+            "THIN-BID DROP",
+            "ASK ABSORPTION",
+            "LONG TRAP"
+        )
         val tradeable = card8.tradeabilityScore >= 61
         val gate2 = oiFreshBear && notLiqFlush && flowBear && tradeable
         val gate2Detail = "OI: ${card6.activeRegime} / ${card6.oiRegime20} (${formatSignedPct(card6.oiDeltaPercent)}), " +
@@ -297,6 +310,90 @@ object ScannerEvaluator {
             (s > 55 && t >= 55 && c in 40..44)
     }
 
+    fun evaluateAPlusLongSignal(
+        confirmedStage: String,
+        card6: Card6OiFlowRegimeState,
+        card7: Card7OrderFlowRegimeState,
+        card8: Card8FlowConsensusState,
+        warningFlags: List<WarningFlag>,
+        valtState: ValtVolatilityState = ValtVolatilityState.activeDefault()
+    ): Boolean {
+        val passesOiParticipation =
+            (card6.activeRegime == "NEW LONGS" && card6.oiDelta20Pct >= 1.0) ||
+                (card6.oiRegime20 == "NEW LONG EXPANSION" &&
+                    card6.activeRegime in A_PLUS_LONG_PATH_B_REGIMES &&
+                    card6.oiDelta20Pct >= 2.0 &&
+                    card8.inventoryScore >= 90 &&
+                    card8.tradeabilityScore >= 90)
+
+        return confirmedStage == "EARLY BULL" &&
+            card8.structuralDirectionScore >= 80 &&
+            card8.tacticalDirectionScore >= 70 &&
+            card8.inventoryScore >= 70 &&
+            card8.tradeabilityScore >= 70 &&
+            card8.crowdingRiskScore <= 35 &&
+            passesOiParticipation &&
+            card7.activeRegime in A_PLUS_LONG_FLOW_REGIMES &&
+            !valtState.isDeadMarket &&
+            valtState.volScaleFactor >= 1.0 &&
+            valtState.rawIntensityYardstick >= 0.75 &&
+            !card8.isLeveragedStandoff &&
+            WarningFlag.LONG_TRAP !in warningFlags &&
+            WarningFlag.SQUEEZE_RISK !in warningFlags &&
+            valtState.latestRawMovePct <= 2.0
+    }
+
+    fun evaluateAPlusShortSignal(
+        confirmedStage: String,
+        confirmedBearSubStage: BearSubStage,
+        card6: Card6OiFlowRegimeState,
+        card7: Card7OrderFlowRegimeState,
+        card8: Card8FlowConsensusState,
+        warningFlags: List<WarningFlag>,
+        valtState: ValtVolatilityState = ValtVolatilityState.activeDefault()
+    ): Boolean {
+        val passesOiParticipation =
+            (card6.activeRegime == "NEW SHORTS" && card6.oiDelta20Pct >= 1.0) ||
+                (card6.oiRegime20 == "NEW SHORT EXPANSION" &&
+                    card6.activeRegime in A_PLUS_SHORT_PATH_B_REGIMES &&
+                    card6.oiDelta20Pct >= 2.0 &&
+                    card8.inventoryScore <= 10 &&
+                    card8.tradeabilityScore >= 90)
+
+        return confirmedStage == "EARLY / ESTABLISHED BEAR" &&
+            confirmedBearSubStage == BearSubStage.EARLY_BEAR &&
+            card8.structuralDirectionScore <= 20 &&
+            card8.tacticalDirectionScore <= 30 &&
+            card8.inventoryScore <= 30 &&
+            card8.tradeabilityScore >= 70 &&
+            card8.crowdingRiskScore <= 35 &&
+            passesOiParticipation &&
+            card7.activeRegime in A_PLUS_SHORT_FLOW_REGIMES &&
+            !valtState.isDeadMarket &&
+            valtState.volScaleFactor >= 1.0 &&
+            valtState.rawIntensityYardstick >= 0.75 &&
+            !card8.isLeveragedStandoff &&
+            WarningFlag.SQUEEZE_RISK !in warningFlags &&
+            card8.consensusState != "SHORT TRAP" &&
+            valtState.latestRawMovePct <= 2.0
+    }
+
+    private val A_PLUS_LONG_PATH_B_REGIMES = setOf("NEW LONGS", "NEUTRAL")
+
+    private val A_PLUS_SHORT_PATH_B_REGIMES = setOf("NEW SHORTS", "NEUTRAL")
+
+    private val A_PLUS_LONG_FLOW_REGIMES = setOf(
+        "THIN-ASK DRIFT",
+        "EXPANSIVE BUYING",
+        "SHORT TRAP"
+    )
+
+    private val A_PLUS_SHORT_FLOW_REGIMES = setOf(
+        "THIN-BID DROP",
+        "EXPANSIVE SELLING",
+        "LONG TRAP"
+    )
+
     fun buildRowState(
         symbol: String,
         timeframe: String,
@@ -310,6 +407,7 @@ object ScannerEvaluator {
         card7: Card7OrderFlowRegimeState,
         card8: Card8FlowConsensusState,
         valtState: ValtVolatilityState = ValtVolatilityState.activeDefault(),
+        recentKlines: List<KlineCandle> = emptyList(),
         hysteresisTracker: StageHysteresisTracker,
         nowMs: Long = System.currentTimeMillis()
     ): Pair<ScannerRowState, StageTransitionEvent?> {
@@ -347,12 +445,30 @@ object ScannerEvaluator {
             card8 = card8,
             warningFlags = warningFlags,
             valtState = valtState,
-            timeframe = timeframe
+            timeframe = timeframe,
+            confirmedBearSubStage = hyst.confirmedBearSubStage
         )
         val nearEarlyBull = isNearEarlyBull(
             confirmedStage = hyst.confirmedStage,
             card8 = card8,
             warningFlags = warningFlags
+        )
+        val isAPlusLong = evaluateAPlusLongSignal(
+            confirmedStage = hyst.confirmedStage,
+            card6 = card6,
+            card7 = card7,
+            card8 = card8,
+            warningFlags = warningFlags,
+            valtState = valtState
+        )
+        val isAPlusShort = evaluateAPlusShortSignal(
+            confirmedStage = hyst.confirmedStage,
+            confirmedBearSubStage = hyst.confirmedBearSubStage,
+            card6 = card6,
+            card7 = card7,
+            card8 = card8,
+            warningFlags = warningFlags,
+            valtState = valtState
         )
 
         val row = ScannerRowState(
@@ -377,7 +493,10 @@ object ScannerEvaluator {
             isChoppy = card8.tradeabilityScore in 41..60,
             cleanBullChecklist = cleanBull,
             cleanBearChecklist = cleanBear,
+            isAPlusLongSignal = isAPlusLong,
+            isAPlusShortSignal = isAPlusShort,
             isNearEarlyBull = nearEarlyBull,
+            recentKlines = recentKlines,
             updatedAtMs = nowMs
         )
         return row to transition

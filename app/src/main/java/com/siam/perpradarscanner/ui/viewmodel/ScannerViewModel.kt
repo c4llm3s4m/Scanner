@@ -89,6 +89,41 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     companion object {
         private const val SESSION_STALE_MS = 15 * 60_000L
         private const val MAX_TRANSITION_LOG = 100
+        private const val MAX_CHART_KLINES = 50
+
+        internal fun applyPriceTickToRow(
+            existingRow: ScannerRowState,
+            newPrice: Double,
+            newQuoteVolume24h: Double = 0.0
+        ): ScannerRowState? {
+            val priceChanged = newPrice > 0.0 && existingRow.livePrice != newPrice
+            if (!priceChanged) return null
+
+            val updatedCard7 = if (existingRow.activeCandleOpen > 0.0) {
+                val newDeltaPct = ((newPrice - existingRow.activeCandleOpen) / existingRow.activeCandleOpen) * 100.0
+                existingRow.card7.copy(priceDeltaPct = newDeltaPct)
+            } else {
+                existingRow.card7
+            }
+            val updatedVol = if (newQuoteVolume24h > 0.0) newQuoteVolume24h else existingRow.quoteVolume24h
+            val updatedKlines = if (existingRow.recentKlines.isNotEmpty()) {
+                val last = existingRow.recentKlines.last()
+                val updatedLast = last.copy(
+                    close = newPrice,
+                    high = maxOf(last.high, newPrice),
+                    low = minOf(last.low, newPrice)
+                )
+                existingRow.recentKlines.dropLast(1) + updatedLast
+            } else {
+                existingRow.recentKlines
+            }
+            return existingRow.copy(
+                livePrice = newPrice,
+                quoteVolume24h = updatedVol,
+                card7 = updatedCard7,
+                recentKlines = updatedKlines
+            )
+        }
     }
 
     private val prefs = ScannerPreferences(application)
@@ -223,21 +258,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         newQuoteVolume24h: Double = 0.0
     ): Boolean {
         val existingRow = rowCache[symbol] ?: return false
-        val priceChanged = newPrice > 0.0 && existingRow.livePrice != newPrice
-        if (!priceChanged) return false
-
-        val updatedCard7 = if (existingRow.activeCandleOpen > 0.0) {
-            val newDeltaPct = ((newPrice - existingRow.activeCandleOpen) / existingRow.activeCandleOpen) * 100.0
-            existingRow.card7.copy(priceDeltaPct = newDeltaPct)
-        } else {
-            existingRow.card7
-        }
-        val updatedVol = if (newQuoteVolume24h > 0.0) newQuoteVolume24h else existingRow.quoteVolume24h
-        rowCache[symbol] = existingRow.copy(
-            livePrice = newPrice,
-            quoteVolume24h = updatedVol,
-            card7 = updatedCard7
-        )
+        val updatedRow = applyPriceTickToRow(
+            existingRow = existingRow,
+            newPrice = newPrice,
+            newQuoteVolume24h = newQuoteVolume24h
+        ) ?: return false
+        rowCache[symbol] = updatedRow
         return true
     }
 
@@ -560,13 +586,33 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     card8 = existing.card8,
                     warningFlags = newFlags,
                     valtState = newValt,
-                    timeframe = existing.timeframe
+                    timeframe = existing.timeframe,
+                    confirmedBearSubStage = existing.confirmedBearSubStage
+                )
+                val newIsAPlusLong = ScannerEvaluator.evaluateAPlusLongSignal(
+                    confirmedStage = existing.confirmedStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt
+                )
+                val newIsAPlusShort = ScannerEvaluator.evaluateAPlusShortSignal(
+                    confirmedStage = existing.confirmedStage,
+                    confirmedBearSubStage = existing.confirmedBearSubStage,
+                    card6 = existing.card6,
+                    card7 = existing.card7,
+                    card8 = existing.card8,
+                    warningFlags = newFlags,
+                    valtState = newValt
                 )
                 val updated = existing.copy(
                     valtState = newValt,
                     warningFlags = newFlags,
                     cleanBullChecklist = newCleanBull,
-                    cleanBearChecklist = newCleanBear
+                    cleanBearChecklist = newCleanBear,
+                    isAPlusLongSignal = newIsAPlusLong,
+                    isAPlusShortSignal = newIsAPlusShort
                 )
                 rowCache[existing.symbol] = updated
                 updated
@@ -898,6 +944,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             card7 = ofState,
             card8 = card8,
             valtState = valtState,
+            recentKlines = session.klines.takeLast(MAX_CHART_KLINES),
             hysteresisTracker = hysteresisTracker,
             nowMs = nowMs
         )
@@ -973,11 +1020,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         ScannerFilter.VOL_ACTIVE -> ScannerEvaluator.isValtVolatilityGatePassed(row.valtState, row.timeframe)
         ScannerFilter.EARLY_BULL_ONLY -> row.confirmedStage == "EARLY BULL"
         ScannerFilter.CLEAN_EARLY_BULL -> !row.valtState.isDeadMarket && row.cleanBullChecklist.isClean
+        ScannerFilter.A_PLUS_LONG -> row.isAPlusLongSignal
         ScannerFilter.NEAR_EARLY_BULL -> row.isNearEarlyBull
         ScannerFilter.EARLY_BEAR_ONLY ->
             row.confirmedStage == "EARLY / ESTABLISHED BEAR" &&
                 row.card8.crowdingRiskScore < 40
         ScannerFilter.CLEAN_EARLY_BEAR -> !row.valtState.isDeadMarket && row.cleanBearChecklist.isClean
+        ScannerFilter.A_PLUS_SHORT -> row.isAPlusShortSignal
         ScannerFilter.HIGH_TRADEABILITY -> row.card8.tradeabilityScore >= 61
     }
 

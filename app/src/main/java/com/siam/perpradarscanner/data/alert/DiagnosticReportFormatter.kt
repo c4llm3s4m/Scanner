@@ -59,6 +59,10 @@ object DiagnosticReportFormatter {
             val topAccStr = detailExtra.topAccountRatio?.let { "%.3f".format(Locale.US, it) } ?: "N/A"
             appendLine("Supplemental Ratios: Taker B/S=$takerStr | Top Acc L/S=$topAccStr")
         }
+        appendLine(
+            "A+ LONG: ${if (row.isAPlusLongSignal) "PASS" else "FAIL"} | " +
+                "A+ SHORT: ${if (row.isAPlusShortSignal) "PASS" else "FAIL"}"
+        )
         appendChecklist("CLEAN EARLY BULL", row.cleanBullChecklist)
         appendChecklist("CLEAN EARLY BEAR", row.cleanBearChecklist)
     }.trimEnd()

@@ -456,6 +456,12 @@ fun ScannerTableRow(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                if (row.isAPlusLongSignal) {
+                    FlagChip("A+ LONG", GreenPositive)
+                }
+                if (row.isAPlusShortSignal) {
+                    FlagChip("A+ SHORT", CoralNegative)
+                }
                 if (row.cleanBullChecklist.isClean) {
                     FlagChip("CLEAN BULL", GreenPositive)
                 }

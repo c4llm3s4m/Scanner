@@ -81,8 +81,10 @@ private fun filterAccentColor(filter: ScannerFilter): Color = when (filter) {
     ScannerFilter.VOL_ACTIVE -> GreenPositive
     ScannerFilter.EARLY_BULL_ONLY -> EmeraldBull
     ScannerFilter.CLEAN_EARLY_BULL -> GreenPositive
+    ScannerFilter.A_PLUS_LONG -> GreenPositive
     ScannerFilter.NEAR_EARLY_BULL -> GoldNeutral
     ScannerFilter.EARLY_BEAR_ONLY -> CoralNegative
     ScannerFilter.CLEAN_EARLY_BEAR -> CoralNegative
+    ScannerFilter.A_PLUS_SHORT -> CoralNegative
     ScannerFilter.HIGH_TRADEABILITY -> AccentBlue
 }

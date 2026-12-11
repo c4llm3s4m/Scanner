@@ -265,6 +265,14 @@ fun SymbolDetailSheet(
                 }
             }
 
+            if (row.recentKlines.isNotEmpty()) {
+                MinimalCandleChart(
+                    klines = row.recentKlines,
+                    livePrice = row.livePrice,
+                    timeframe = row.timeframe
+                )
+            }
+
             // 3-Gate Checklists (Clean Early Bull & Clean Early Bear)
             Text(
                 text = "CLEAN SETUP 3-GATE CHECKLISTS",

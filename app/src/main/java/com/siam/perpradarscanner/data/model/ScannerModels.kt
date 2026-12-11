@@ -26,9 +26,11 @@ enum class ScannerFilter(val label: String) {
     VOL_ACTIVE("VOL ACTIVE (≥1.0x)"),
     EARLY_BULL_ONLY("EARLY BULL ONLY"),
     CLEAN_EARLY_BULL("CLEAN EARLY BULL"),
+    A_PLUS_LONG("A+ LONG"),
     NEAR_EARLY_BULL("NEAR EARLY BULL"),
     EARLY_BEAR_ONLY("EARLY BEAR ONLY"),
     CLEAN_EARLY_BEAR("CLEAN EARLY BEAR"),
+    A_PLUS_SHORT("A+ SHORT"),
     HIGH_TRADEABILITY("HIGH TRADEABILITY")
 }
 
@@ -117,7 +119,10 @@ data class ScannerRowState(
     val isChoppy: Boolean,
     val cleanBullChecklist: CleanGateChecklist,
     val cleanBearChecklist: CleanGateChecklist,
+    val isAPlusLongSignal: Boolean = false,
+    val isAPlusShortSignal: Boolean = false,
     val isNearEarlyBull: Boolean,
+    val recentKlines: List<KlineCandle> = emptyList(),
     val updatedAtMs: Long
 )
 

@@ -226,9 +226,11 @@ private fun SpotlightItemCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
                         onClick = onTogglePin,
@@ -247,6 +249,12 @@ private fun SpotlightItemCard(
                         color = LightText,
                         fontWeight = FontWeight.Bold
                     )
+                    if (isBull && row.isAPlusLongSignal) {
+                        MiniBadge(text = "A+ LONG", color = GreenPositive)
+                    }
+                    if (!isBull && row.isAPlusShortSignal) {
+                        MiniBadge(text = "A+ SHORT", color = CoralNegative)
+                    }
                     if (checklist.isClean) {
                         MiniBadge(text = "CLEAN", color = accentColor)
                     } else {

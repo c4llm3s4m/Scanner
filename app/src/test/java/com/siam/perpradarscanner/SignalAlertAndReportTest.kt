@@ -8,10 +8,12 @@ import com.siam.perpradarscanner.data.model.Card3SmpeState
 import com.siam.perpradarscanner.data.model.Card6OiFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
+import com.siam.perpradarscanner.data.model.KlineCandle
 import com.siam.perpradarscanner.data.model.StageTransitionEvent
 import com.siam.perpradarscanner.data.model.ValtMoveMode
 import com.siam.perpradarscanner.data.model.ValtVolatilityState
 import com.siam.perpradarscanner.data.model.WyckoffDebugState
+import com.siam.perpradarscanner.ui.viewmodel.ScannerViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -249,5 +251,72 @@ class SignalAlertAndReportTest {
         assertTrue(report.contains("Active Range 1.50%–4.00% | Gate3=PASS"))
         assertTrue(report.contains("CLEAN EARLY BULL: ALL 3 GATES PASSED"))
         assertTrue(report.contains("CLEAN EARLY BEAR: INCOMPLETE"))
+    }
+
+    @Test
+    fun applyPriceTickToRow_updatesFormingCandleCloseHighLowWithoutMutatingHistoricalCandles() {
+        val bar0 = KlineCandle(
+            openTime = 1_000L,
+            open = 150.0,
+            high = 151.5,
+            low = 149.2,
+            close = 151.0,
+            volume = 1_000.0,
+            closeTime = 2_000L,
+            quoteVolume = 151_000.0,
+            trades = 50L,
+            takerBuyBaseVolume = 600.0,
+            takerBuyQuoteVolume = 90_600.0
+        )
+        val bar1 = KlineCandle(
+            openTime = 2_000L,
+            open = 151.0,
+            high = 152.0,
+            low = 150.5,
+            close = 151.8,
+            volume = 1_200.0,
+            closeTime = 3_000L,
+            quoteVolume = 182_000.0,
+            trades = 60L,
+            takerBuyBaseVolume = 700.0,
+            takerBuyQuoteVolume = 106_000.0
+        )
+        val initialRow = sampleRow().copy(
+            livePrice = 151.8,
+            activeCandleOpen = 151.0,
+            recentKlines = listOf(bar0, bar1)
+        )
+
+        val higherTickRow = ScannerViewModel.applyPriceTickToRow(
+            existingRow = initialRow,
+            newPrice = 154.0,
+            newQuoteVolume24h = 260_000_000.0
+        )
+        assertNotNull(higherTickRow)
+        assertEquals(154.0, higherTickRow!!.livePrice, 0.0001)
+        assertEquals(260_000_000.0, higherTickRow.quoteVolume24h, 0.01)
+        assertEquals(2, higherTickRow.recentKlines.size)
+        // Historical bar0 remains unchanged
+        assertEquals(bar0, higherTickRow.recentKlines[0])
+        // Forming bar1 updates close & high while preserving low and open
+        val updatedBar1High = higherTickRow.recentKlines[1]
+        assertEquals(151.0, updatedBar1High.open, 0.0001)
+        assertEquals(154.0, updatedBar1High.close, 0.0001)
+        assertEquals(154.0, updatedBar1High.high, 0.0001)
+        assertEquals(150.5, updatedBar1High.low, 0.0001)
+
+        val lowerTickRow = ScannerViewModel.applyPriceTickToRow(
+            existingRow = higherTickRow,
+            newPrice = 148.5
+        )
+        assertNotNull(lowerTickRow)
+        assertEquals(bar0, lowerTickRow!!.recentKlines[0])
+        val updatedBar1Low = lowerTickRow.recentKlines[1]
+        assertEquals(148.5, updatedBar1Low.close, 0.0001)
+        assertEquals(154.0, updatedBar1Low.high, 0.0001)
+        assertEquals(148.5, updatedBar1Low.low, 0.0001)
+
+        // Same price tick produces no redundant row copy
+        assertNull(ScannerViewModel.applyPriceTickToRow(lowerTickRow, 148.5))
     }
 }
