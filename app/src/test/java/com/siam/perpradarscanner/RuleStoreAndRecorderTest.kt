@@ -184,10 +184,11 @@ class RuleStoreAndRecorderTest {
         assertTrue(file.exists())
 
         val seeded = store.rules.value
-        assertEquals(3, seeded.size)
+        assertEquals(4, seeded.size)
         assertTrue(seeded.first { it.id == "preset_exhaustion_fade" }.enabled)
         assertTrue(seeded.first { it.id == "preset_aplus_harvester" }.enabled)
         assertFalse(seeded.first { it.id == "preset_oi_squeeze_flip" }.enabled)
+        assertTrue(seeded.first { it.id == "preset_distribution_fade_sniper" }.enabled)
 
         // Toggle & upsert persist to disk
         store.toggleRule("preset_oi_squeeze_flip")
@@ -202,20 +203,20 @@ class RuleStoreAndRecorderTest {
         store.upsertRule(customRule)
 
         val reloaded = RuleStore(file)
-        assertEquals(4, reloaded.rules.value.size)
+        assertEquals(5, reloaded.rules.value.size)
         assertTrue(reloaded.rules.value.first { it.id == "preset_oi_squeeze_flip" }.enabled)
         assertEquals("Custom Test", reloaded.rules.value.first { it.id == "custom_1" }.name)
 
         // Delete & resetDefaults
         reloaded.deleteRule("custom_1")
-        assertEquals(3, reloaded.rules.value.size)
+        assertEquals(4, reloaded.rules.value.size)
         reloaded.resetDefaults()
         assertFalse(reloaded.rules.value.first { it.id == "preset_oi_squeeze_flip" }.enabled)
 
         // Corrupt file falls back cleanly to defaults
         file.writeText("{not valid json", Charsets.UTF_8)
         val recovered = RuleStore(file)
-        assertEquals(3, recovered.rules.value.size)
+        assertEquals(4, recovered.rules.value.size)
     }
 
     @Test

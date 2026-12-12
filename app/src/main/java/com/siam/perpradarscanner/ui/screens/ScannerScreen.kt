@@ -62,6 +62,12 @@ fun ScannerScreen(
     val rules by viewModel.rules.collectAsState()
     val recordedEvents by viewModel.recordedEvents.collectAsState()
     val trackedOutcomes by viewModel.trackedOutcomes.collectAsState()
+    val openPaperPositions by viewModel.openPaperPositions.collectAsState()
+    val closedPaperPositions by viewModel.closedPaperPositions.collectAsState()
+    val paperEquityUsd by viewModel.paperEquityUsd.collectAsState()
+    val compilerStatus by viewModel.compilerStatus.collectAsState()
+    val compiledDraftRule by viewModel.compiledDraftRule.collectAsState()
+    val compilerError by viewModel.compilerError.collectAsState()
     val tableHorizontalScroll = rememberScrollState()
     val context = LocalContext.current
 
@@ -280,9 +286,21 @@ fun ScannerScreen(
             rules = rules,
             recordedEvents = recordedEvents,
             trackedOutcomes = trackedOutcomes,
+            openPositions = openPaperPositions,
+            closedPositions = closedPaperPositions,
+            virtualEquityUsd = paperEquityUsd,
+            compilerStatus = compilerStatus,
+            compiledDraftRule = compiledDraftRule,
+            compilerError = compilerError,
             onToggleRule = viewModel::toggleRule,
             onResetDefaults = viewModel::resetDefaultRules,
             onExportCsv = viewModel::exportRuleOutcomesCsv,
+            onClosePosition = viewModel::closePaperPosition,
+            onResetPaperAccount = viewModel::resetPaperAccount,
+            onCompilePrompt = viewModel::compileRuleFromPrompt,
+            onConfirmCompiledRule = viewModel::confirmSaveCompiledRule,
+            onDiscardCompiledRule = viewModel::discardCompiledRule,
+            onImportLiteRtModel = viewModel::importLiteRtModel,
             onDismiss = viewModel::closeRuleHarvesterSheet
         )
     }

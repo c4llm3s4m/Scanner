@@ -190,6 +190,58 @@ class RuleStore(private val storageFile: File) {
                     AlertAction(title = "OI Squeeze Flip", priority = "HIGH"),
                     TagEventAction(tag = "OI_SQUEEZE_FLIP", trackOutcomeMinutes = 15)
                 )
+            ),
+            TelemetryRule(
+                id = "preset_distribution_fade_sniper",
+                name = "Distribution Fade Sniper",
+                enabled = true,
+                timeframeFilter = null,
+                cooldownScans = 4,
+                conditions = ConditionGroup(
+                    all = listOf(
+                        EnumCondition(
+                            field = EnumField.CONFIRMED_STAGE,
+                            op = EnumOp.EQ,
+                            value = "DISTRIBUTION"
+                        ),
+                        BooleanCondition(
+                            field = BooleanField.IS_DEAD_MARKET,
+                            op = BooleanOp.IS,
+                            value = false
+                        ),
+                        NumericCondition(
+                            field = NumericField.TRADE,
+                            op = NumericOp.GTE,
+                            value = 25.0
+                        ),
+                        NumericCondition(
+                            field = NumericField.CHANGE_24H_PCT,
+                            op = NumericOp.GTE,
+                            value = 18.0
+                        ),
+                        NumericCondition(
+                            field = NumericField.CROWD,
+                            op = NumericOp.GTE,
+                            value = 45.0
+                        ),
+                        EnumCondition(
+                            field = EnumField.OI_REGIME,
+                            op = EnumOp.BECAME,
+                            value = "LONG EXIT",
+                            lookbackScans = 1
+                        )
+                    )
+                ),
+                actions = listOf(
+                    PaperBotAction(
+                        side = "SHORT",
+                        maxLeverage = 3,
+                        stopLossPct = 2.0,
+                        takeProfitPct = 3.0,
+                        positionRiskPct = 1.0
+                    ),
+                    TagEventAction(tag = "DIST_FADE_SNIPER", trackOutcomeMinutes = 30)
+                )
             )
         )
     }

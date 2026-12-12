@@ -1,6 +1,7 @@
 package com.siam.perpradarscanner.ui.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.siam.perpradarscanner.data.engine.FlowConsensusEngine
@@ -35,9 +36,14 @@ import com.siam.perpradarscanner.data.network.MarkPriceWsTick
 import com.siam.perpradarscanner.data.network.MiniTickerWsTick
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
 import com.siam.perpradarscanner.data.rule.AlertAction
+import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
 import com.siam.perpradarscanner.data.rule.PaperBotAction
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
+import com.siam.perpradarscanner.data.rule.PaperBotPosition
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
+import com.siam.perpradarscanner.data.rule.RuleCompileResult
+import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleStore
@@ -155,6 +161,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val ruleEvaluator = RuleEvaluator()
     private val ruleStore = RuleStore(application)
     private val ruleEventRecorder = RuleEventRecorder(application)
+    private val paperBotEngine = PaperBotEngine(application)
+    private val ruleCompiler = LiteRtRuleCompiler(application)
 
     private var scanJob: Job? = null
     private var detailExtraJob: Job? = null
@@ -162,6 +170,16 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     val rules: StateFlow<List<TelemetryRule>> = ruleStore.rules
     val recordedEvents: StateFlow<List<RecordedRuleEvent>> = ruleEventRecorder.recordedEvents
     val trackedOutcomes: StateFlow<List<TrackedOutcomeEvent>> = ruleEventRecorder.trackedOutcomes
+    val openPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.openPositions
+    val closedPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.closedPositions
+    val paperEquityUsd: StateFlow<Double> = paperBotEngine.virtualEquityUsd
+    val compilerStatus: StateFlow<RuleCompilerStatus> = ruleCompiler.status
+
+    private val _compiledDraftRule = MutableStateFlow<RuleCompileResult.Success?>(null)
+    val compiledDraftRule: StateFlow<RuleCompileResult.Success?> = _compiledDraftRule.asStateFlow()
+
+    private val _compilerError = MutableStateFlow<String?>(null)
+    val compilerError: StateFlow<String?> = _compilerError.asStateFlow()
 
     private val _uiState = MutableStateFlow(
         run {
@@ -234,9 +252,16 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private fun applyLiveMarkPriceTicks(ticks: List<MarkPriceWsTick>) {
         val updatedSymbols = HashSet<String>()
         val dueOutcomePrices = ArrayList<Pair<String, Double>>()
+        val openBotPrices = ArrayList<Pair<String, Double>>()
         val nowMs = System.currentTimeMillis()
         for (tick in ticks) {
-            if (!rowCache.containsKey(tick.symbol) && !sessions.containsKey(tick.symbol)) {
+            val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
+            val hasDueOutcome = ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)
+            if (!rowCache.containsKey(tick.symbol) &&
+                !sessions.containsKey(tick.symbol) &&
+                !hasOpenBot &&
+                !hasDueOutcome
+            ) {
                 continue
             }
             latestWsTicks[tick.symbol] = tick
@@ -245,17 +270,23 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 session.livePrice = effectivePrice
                 session.premiumIndex = tick.toPremiumIndexResponse()
             }
-            if (effectivePrice > 0.0 && ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)) {
+            if (effectivePrice > 0.0 && hasDueOutcome) {
                 dueOutcomePrices.add(tick.symbol to effectivePrice)
+            }
+            if (effectivePrice > 0.0 && hasOpenBot) {
+                openBotPrices.add(tick.symbol to effectivePrice)
             }
             if (updateCachedRowPrice(tick.symbol, effectivePrice)) {
                 updatedSymbols.add(tick.symbol)
             }
         }
-        if (dueOutcomePrices.isNotEmpty()) {
+        if (dueOutcomePrices.isNotEmpty() || openBotPrices.isNotEmpty()) {
             viewModelScope.launch(Dispatchers.IO) {
                 for ((sym, price) in dueOutcomePrices) {
                     ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
+                }
+                for ((sym, price) in openBotPrices) {
+                    paperBotEngine.onLivePriceTick(sym, price, nowMs)
                 }
             }
         }
@@ -267,9 +298,16 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private fun applyLiveMiniTickerTicks(ticks: List<MiniTickerWsTick>) {
         val updatedSymbols = HashSet<String>()
         val dueOutcomePrices = ArrayList<Pair<String, Double>>()
+        val openBotPrices = ArrayList<Pair<String, Double>>()
         val nowMs = System.currentTimeMillis()
         for (tick in ticks) {
-            if (!rowCache.containsKey(tick.symbol) && !sessions.containsKey(tick.symbol)) {
+            val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
+            val hasDueOutcome = ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)
+            if (!rowCache.containsKey(tick.symbol) &&
+                !sessions.containsKey(tick.symbol) &&
+                !hasOpenBot &&
+                !hasDueOutcome
+            ) {
                 continue
             }
             latestLastPrices[tick.symbol] = tick.lastPrice
@@ -279,17 +317,23 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     session.quoteVolume24h = tick.quoteVolume24h
                 }
             }
-            if (tick.lastPrice > 0.0 && ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)) {
+            if (tick.lastPrice > 0.0 && hasDueOutcome) {
                 dueOutcomePrices.add(tick.symbol to tick.lastPrice)
+            }
+            if (tick.lastPrice > 0.0 && hasOpenBot) {
+                openBotPrices.add(tick.symbol to tick.lastPrice)
             }
             if (updateCachedRowPrice(tick.symbol, tick.lastPrice, tick.quoteVolume24h)) {
                 updatedSymbols.add(tick.symbol)
             }
         }
-        if (dueOutcomePrices.isNotEmpty()) {
+        if (dueOutcomePrices.isNotEmpty() || openBotPrices.isNotEmpty()) {
             viewModelScope.launch(Dispatchers.IO) {
                 for ((sym, price) in dueOutcomePrices) {
                     ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
+                }
+                for ((sym, price) in openBotPrices) {
+                    paperBotEngine.onLivePriceTick(sym, price, nowMs)
                 }
             }
         }
@@ -1133,6 +1177,55 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
 
+    fun closePaperPosition(positionId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            paperBotEngine.closePositionManually(positionId)
+        }
+    }
+
+    fun resetPaperAccount() {
+        viewModelScope.launch(Dispatchers.IO) {
+            paperBotEngine.resetPaperAccount()
+        }
+    }
+
+    fun compileRuleFromPrompt(prompt: String) {
+        viewModelScope.launch {
+            _compilerError.value = null
+            when (val result = ruleCompiler.compilePrompt(prompt)) {
+                is RuleCompileResult.Success -> {
+                    _compiledDraftRule.value = result
+                    _compilerError.value = null
+                }
+                is RuleCompileResult.Failure -> {
+                    _compiledDraftRule.value = null
+                    _compilerError.value = result.reason
+                }
+            }
+        }
+    }
+
+    fun confirmSaveCompiledRule() {
+        val draft = _compiledDraftRule.value ?: return
+        ruleStore.upsertRule(draft.rule)
+        _compiledDraftRule.value = null
+        _compilerError.value = null
+    }
+
+    fun discardCompiledRule() {
+        _compiledDraftRule.value = null
+        _compilerError.value = null
+    }
+
+    fun importLiteRtModel(uri: Uri) {
+        viewModelScope.launch {
+            _compilerError.value = null
+            ruleCompiler.importModelFromUri(uri).onFailure { err ->
+                _compilerError.value = err.message ?: "Failed to import .litertlm model."
+            }
+        }
+    }
+
     private fun evaluateTelemetryRulesForBatch(rows: List<ScannerRowState>) {
         if (rows.isEmpty()) return
         val enabledRules = ruleStore.rules.value.filter { it.enabled }
@@ -1175,7 +1268,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                 currentRow = row
                             )
                         }
-                        is PaperBotAction -> Unit
+                        is PaperBotAction -> {
+                            paperBotEngine.openPosition(
+                                rule = rule,
+                                action = action,
+                                currentRow = row
+                            )
+                        }
                     }
                 }
             }
@@ -1187,5 +1286,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         wsClient.stop()
         scanJob?.cancel()
         detailExtraJob?.cancel()
+        ruleCompiler.release()
     }
 }

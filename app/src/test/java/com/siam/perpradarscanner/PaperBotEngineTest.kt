@@ -1,0 +1,327 @@
+package com.siam.perpradarscanner
+
+import com.siam.perpradarscanner.data.model.BearSubStage
+import com.siam.perpradarscanner.data.model.Card3SmpeState
+import com.siam.perpradarscanner.data.model.Card6OiFlowRegimeState
+import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
+import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
+import com.siam.perpradarscanner.data.model.CleanGateChecklist
+import com.siam.perpradarscanner.data.model.ScannerRowState
+import com.siam.perpradarscanner.data.model.ValtVolatilityState
+import com.siam.perpradarscanner.data.model.WyckoffDebugState
+import com.siam.perpradarscanner.data.rule.PaperBotAction
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
+import com.siam.perpradarscanner.data.rule.RuleEvaluator
+import com.siam.perpradarscanner.data.rule.RuleJson
+import com.siam.perpradarscanner.data.rule.RuleStore
+import com.siam.perpradarscanner.data.rule.TagEventAction
+import com.siam.perpradarscanner.data.rule.TelemetryRule
+import com.siam.perpradarscanner.data.rule.ConditionGroup
+import com.siam.perpradarscanner.data.rule.BooleanCondition
+import com.siam.perpradarscanner.data.rule.BooleanField
+import com.siam.perpradarscanner.data.rule.BooleanOp
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class PaperBotEngineTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun sampleRow(
+        symbol: String = "ETHUSDT",
+        timeframe: String = "5m",
+        livePrice: Double = 100.0,
+        stage: String = "DISTRIBUTION",
+        oiRegime: String = "LONG EXIT",
+        tradeability: Int = 65,
+        crowd: Int = 55,
+        change24hPct: Double = 22.0,
+        isDeadMarket: Boolean = false,
+        updatedAtMs: Long = 1_000_000L
+    ): ScannerRowState = ScannerRowState(
+        symbol = symbol,
+        timeframe = timeframe,
+        livePrice = livePrice,
+        activeCandleOpen = livePrice * 0.99,
+        priceChange24hPct = change24hPct,
+        quoteVolume24h = 250_000_000.0,
+        isPinned = false,
+        card3 = Card3SmpeState(capitalRatio = 1.2),
+        card6 = Card6OiFlowRegimeState(
+            activeRegime = oiRegime,
+            oiDeltaPercent = -0.8,
+            oiDelta20Pct = -1.5,
+            oiRegime20 = "LONG EXIT"
+        ),
+        card7 = Card7OrderFlowRegimeState(
+            activeRegime = "EXPANSIVE SELLING",
+            deltaPct = -8.0,
+            debugState = WyckoffDebugState(effortRatio = 1.3)
+        ),
+        card8 = Card8FlowConsensusState(
+            structuralDirectionScore = 42,
+            tacticalDirectionScore = 38,
+            inventoryScore = 44,
+            crowdingRiskScore = crowd,
+            tradeabilityScore = tradeability,
+            tradeabilityTier = "GOOD",
+            campaignStage = stage
+        ),
+        valtState = ValtVolatilityState(
+            volScaleFactor = if (isDeadMarket) 0.5 else 1.0,
+            rawIntensityYardstick = 1.4,
+            latestRawMovePct = 0.9,
+            isDeadMarket = isDeadMarket
+        ),
+        confirmedStage = stage,
+        confirmedBearSubStage = BearSubStage.NONE,
+        pendingStage = null,
+        pendingBearSubStage = null,
+        pendingCount = 0,
+        warningFlags = emptyList(),
+        isChoppy = false,
+        cleanBullChecklist = CleanGateChecklist(isClean = false),
+        cleanBearChecklist = CleanGateChecklist(isClean = false),
+        isAPlusLongSignal = false,
+        isAPlusShortSignal = false,
+        isNearEarlyBull = false,
+        updatedAtMs = updatedAtMs
+    )
+
+    @Test
+    fun openPosition_enforcesIsolatedSizingCap_andHardLeverageClamping() {
+        val file = File(tempFolder.root, "paper_bot_positions.json")
+        val engine = PaperBotEngine(file)
+        assertEquals(PaperBotEngine.INITIAL_EQUITY_USD, engine.virtualEquityUsd.value, 1e-9)
+
+        // Malicious JSON attempting 25x leverage, 0.1% SL, 10% risk, cross margin
+        val maliciousRuleJson = """
+            [
+              {
+                "id": "rule_clamped",
+                "name": "Clamped Bot Rule",
+                "enabled": true,
+                "conditions": {
+                  "all": [{"type": "boolean", "field": "IS_DEAD_MARKET", "op": "IS", "value": false}]
+                },
+                "actions": [
+                  {
+                    "type": "paper_bot",
+                    "side": "long",
+                    "maxLeverage": 25,
+                    "stopLossPct": 0.1,
+                    "takeProfitPct": 4.0,
+                    "positionRiskPct": 10.0,
+                    "isolatedMarginOnly": false
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val rule = RuleJson.decodeRules(maliciousRuleJson).first()
+        val action = rule.actions.first() as PaperBotAction
+
+        val pos = engine.openPosition(rule, action, sampleRow(symbol = "BTCUSDT", livePrice = 100.0))
+        assertNotNull(pos)
+        requireNotNull(pos)
+
+        assertEquals("LONG", pos.side)
+        assertEquals(PaperBotAction.MAX_LEVERAGE, pos.leverage) // 5x hard cap
+        assertTrue(pos.isolatedMarginOnly)
+        assertEquals(PaperBotAction.MIN_SL_PCT, pos.stopLossPct, 1e-9) // 0.5% min SL
+        // riskUsd = 1000 * 1% = $10; riskUsd / 0.5% = $2000 -> capped at 25% of $1000 = $250
+        assertEquals(250.0, pos.marginUsd, 1e-9)
+        assertEquals(1250.0, pos.notionalUsd, 1e-9)
+        assertEquals(99.5, pos.stopLossPrice, 1e-9)
+        assertEquals(104.0, pos.takeProfitPrice, 1e-9)
+        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-9)
+
+        // Duplicate (ruleId, symbol, timeframe) must be blocked
+        val duplicate = engine.openPosition(rule, action, sampleRow(symbol = "BTCUSDT", livePrice = 100.0))
+        assertNull(duplicate)
+
+        // Uncapped smaller margin case: 0.5% risk with 5.0% SL -> $750 * 0.5% / 5% = $75 (< 25% of $750 = $187.5)
+        val smallerAction = PaperBotAction(
+            side = "SHORT",
+            maxLeverage = 2,
+            stopLossPct = 5.0,
+            takeProfitPct = 10.0,
+            positionRiskPct = 0.5
+        )
+        val pos2 = engine.openPosition(rule, smallerAction, sampleRow(symbol = "SOLUSDT", livePrice = 200.0))
+        assertNotNull(pos2)
+        requireNotNull(pos2)
+        assertEquals(75.0, pos2.marginUsd, 1e-9)
+        assertEquals(150.0, pos2.notionalUsd, 1e-9)
+        assertEquals(210.0, pos2.stopLossPrice, 1e-9)
+        assertEquals(180.0, pos2.takeProfitPrice, 1e-9)
+        assertEquals(675.0, engine.virtualEquityUsd.value, 1e-9)
+    }
+
+    @Test
+    fun longPosition_triggersTakeProfitAndStopLoss_andCreditsEquity() {
+        val file = File(tempFolder.root, "paper_bot_positions.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "long_rule",
+            name = "Long Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 4,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 5.0,
+                    positionRiskPct = 1.0
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val opened = engine.openPosition(rule, action, sampleRow(symbol = "ADAUSDT", livePrice = 100.0))
+        assertNotNull(opened)
+        requireNotNull(opened)
+        // margin = 250, equity = 750
+        assertEquals(250.0, opened.marginUsd, 1e-9)
+        assertEquals(98.0, opened.stopLossPrice, 1e-9)
+        assertEquals(105.0, opened.takeProfitPrice, 1e-9)
+
+        // Intermediate tick (+2.5% move -> +10% ROE at 4x -> +$25 unrealized PnL)
+        assertEquals(0, engine.onLivePriceTick("ADAUSDT", 102.5, nowMs = 2_000_000L))
+        val liveOpen = engine.openPositions.value.first()
+        assertEquals(10.0, liveOpen.unrealizedPnlPct, 1e-6)
+        assertEquals(25.0, liveOpen.unrealizedPnlUsd, 1e-6)
+
+        // Gapped TP fill at 106.0 (+6% * 4x = +24% ROE = +$60 PnL)
+        assertEquals(1, engine.onLivePriceTick("ADAUSDT", 106.0, nowMs = 3_000_000L))
+        assertTrue(engine.openPositions.value.isEmpty())
+        assertEquals(1, engine.closedPositions.value.size)
+        val closedTp = engine.closedPositions.value.first()
+        assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, closedTp.exitReason)
+        assertEquals(106.0, closedTp.exitPrice ?: 0.0, 1e-9)
+        assertEquals(24.0, closedTp.realizedPnlPct ?: 0.0, 1e-6)
+        assertEquals(60.0, closedTp.realizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(1060.0, engine.virtualEquityUsd.value, 1e-6)
+
+        // Open second LONG and hit gapped SL beyond liquidation (-30% drop at 4x -> clamped to -100% isolated floor)
+        val opened2 = engine.openPosition(rule, action, sampleRow(symbol = "AVAXUSDT", livePrice = 100.0))
+        assertNotNull(opened2)
+        // margin = 1060 * 0.25 = 265, remaining free equity = 795
+        assertEquals(795.0, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(1, engine.onLivePriceTick("AVAXUSDT", 70.0, nowMs = 4_000_000L))
+        val closedSl = engine.closedPositions.value.first()
+        assertEquals(PaperBotEngine.REASON_STOP_LOSS, closedSl.exitReason)
+        assertEquals(-100.0, closedSl.realizedPnlPct ?: 0.0, 1e-6)
+        assertEquals(-265.0, closedSl.realizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(795.0, engine.virtualEquityUsd.value, 1e-6)
+    }
+
+    @Test
+    fun shortPosition_triggersTakeProfitAndStopLoss_manualClose_andPersistsRoundTrip() {
+        val file = File(tempFolder.root, "paper_bot_positions.json")
+        val engine = PaperBotEngine(file)
+        val sniperRule = RuleStore.defaultPresets().first { it.id == "preset_distribution_fade_sniper" }
+        val sniperAction = sniperRule.actions.filterIsInstance<PaperBotAction>().first()
+
+        // Open SHORT at 100.0 (3x, SL 2% = 102.0, TP 3% = 97.0, margin = 250)
+        val p1 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "DOGEUSDT", livePrice = 100.0))
+        assertNotNull(p1)
+        requireNotNull(p1)
+        assertEquals("SHORT", p1.side)
+        assertEquals(102.0, p1.stopLossPrice, 1e-9)
+        assertEquals(97.0, p1.takeProfitPrice, 1e-9)
+
+        // Hit TP at 97.0 (+3% * 3x = +9% ROE = +$22.50)
+        assertEquals(1, engine.onLivePriceTick("DOGEUSDT", 97.0, nowMs = 5_000_000L))
+        assertEquals(1022.5, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, engine.closedPositions.value.first().exitReason)
+
+        // Open second SHORT and hit SL at 102.0 (-2% * 3x = -6% ROE)
+        val p2 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "XRPUSDT", livePrice = 100.0))
+        assertNotNull(p2)
+        requireNotNull(p2)
+        val p2Margin = p2.marginUsd // 1022.5 * 0.25 = 255.625
+        assertEquals(1, engine.onLivePriceTick("XRPUSDT", 102.0, nowMs = 6_000_000L))
+        assertEquals(PaperBotEngine.REASON_STOP_LOSS, engine.closedPositions.value.first().exitReason)
+        val expectedAfterSl = 1022.5 - p2Margin * 0.06
+        assertEquals(expectedAfterSl, engine.virtualEquityUsd.value, 1e-6)
+
+        // Open third SHORT, tick to 99.0 (+3% ROE), then manual close & reload from disk
+        val p3 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "LINKUSDT", livePrice = 100.0))
+        assertNotNull(p3)
+        requireNotNull(p3)
+        assertEquals(0, engine.onLivePriceTick("LINKUSDT", 99.0, nowMs = 6_500_000L))
+        val manualClosed = engine.closePositionManually(p3.id, nowMs = 6_600_000L)
+        assertNotNull(manualClosed)
+        assertEquals(PaperBotEngine.REASON_MANUAL_CLOSE, manualClosed?.exitReason)
+        assertEquals(3.0, manualClosed?.realizedPnlPct ?: 0.0, 1e-6)
+
+        val reloaded = PaperBotEngine(file)
+        assertEquals(engine.virtualEquityUsd.value, reloaded.virtualEquityUsd.value, 1e-6)
+        assertEquals(0, reloaded.openPositions.value.size)
+        assertEquals(3, reloaded.closedPositions.value.size)
+
+        // Reset account restores $1,000 baseline
+        reloaded.resetPaperAccount()
+        assertEquals(PaperBotEngine.INITIAL_EQUITY_USD, reloaded.virtualEquityUsd.value, 1e-9)
+        assertTrue(reloaded.openPositions.value.isEmpty())
+        assertTrue(reloaded.closedPositions.value.isEmpty())
+    }
+
+    @Test
+    fun distributionFadeSniperPreset_isSeededEnabled_andTriggersOnDistributionLongExit() {
+        val presets = RuleStore.defaultPresets()
+        assertEquals(4, presets.size)
+
+        val sniper = presets.first { it.id == "preset_distribution_fade_sniper" }
+        assertTrue(sniper.enabled)
+        assertEquals(4, sniper.cooldownScans)
+        assertEquals(6, sniper.conditions.all.size)
+        val botAction = sniper.actions.filterIsInstance<PaperBotAction>().single()
+        val tagAction = sniper.actions.filterIsInstance<TagEventAction>().single()
+        assertEquals("SHORT", botAction.side)
+        assertEquals(3, botAction.maxLeverage)
+        assertEquals(2.0, botAction.stopLossPct, 1e-9)
+        assertEquals(3.0, botAction.takeProfitPct, 1e-9)
+        assertEquals(1.0, botAction.positionRiskPct, 1e-9)
+        assertEquals("DIST_FADE_SNIPER", tagAction.tag)
+        assertEquals(30, tagAction.trackOutcomeMinutes)
+
+        val evaluator = RuleEvaluator()
+        val prev = sampleRow(
+            symbol = "PEPEUSDT",
+            stage = "DISTRIBUTION",
+            oiRegime = "NEW LONGS",
+            tradeability = 40,
+            crowd = 52,
+            change24hPct = 24.0,
+            updatedAtMs = 1_000_000L
+        )
+        val curr = sampleRow(
+            symbol = "PEPEUSDT",
+            stage = "DISTRIBUTION",
+            oiRegime = "LONG EXIT",
+            tradeability = 40,
+            crowd = 52,
+            change24hPct = 24.0,
+            updatedAtMs = 1_045_000L
+        )
+
+        val noMatchFirstScan = evaluator.evaluate(sniper, listOf(prev))
+        assertFalse(noMatchFirstScan.matched)
+
+        val matchedOnTransition = evaluator.evaluate(sniper, listOf(prev, curr))
+        assertTrue(matchedOnTransition.matched)
+        assertFalse(matchedOnTransition.suppressedByCooldown)
+        assertEquals(2, matchedOnTransition.actionsToTrigger.size)
+    }
+}

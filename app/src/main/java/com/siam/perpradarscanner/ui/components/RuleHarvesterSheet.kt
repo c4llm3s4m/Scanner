@@ -1,7 +1,10 @@
 package com.siam.perpradarscanner.ui.components
 
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -43,6 +48,8 @@ import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -59,6 +66,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +74,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -73,15 +82,20 @@ import androidx.compose.ui.unit.dp
 import com.siam.perpradarscanner.data.rule.AlertAction
 import com.siam.perpradarscanner.data.rule.BooleanCondition
 import com.siam.perpradarscanner.data.rule.BooleanOp
+import com.siam.perpradarscanner.data.rule.CompilerBackendMode
 import com.siam.perpradarscanner.data.rule.EnumCondition
 import com.siam.perpradarscanner.data.rule.EnumOp
 import com.siam.perpradarscanner.data.rule.NumericCondition
 import com.siam.perpradarscanner.data.rule.NumericOp
 import com.siam.perpradarscanner.data.rule.PaperBotAction
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
+import com.siam.perpradarscanner.data.rule.PaperBotPosition
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RecordedScanPoint
 import com.siam.perpradarscanner.data.rule.RuleAction
+import com.siam.perpradarscanner.data.rule.RuleCompileResult
+import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
 import com.siam.perpradarscanner.data.rule.RuleCondition
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
@@ -107,7 +121,8 @@ import kotlin.math.abs
 private enum class RuleHarvesterTab(val label: String) {
     RULES("Rules"),
     EVENTS("Events"),
-    OUTCOMES("Outcomes")
+    OUTCOMES("Outcomes"),
+    BOTS("Bots")
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -116,9 +131,21 @@ fun RuleHarvesterSheet(
     rules: List<TelemetryRule>,
     recordedEvents: List<RecordedRuleEvent>,
     trackedOutcomes: List<TrackedOutcomeEvent>,
+    openPositions: List<PaperBotPosition>,
+    closedPositions: List<PaperBotPosition>,
+    virtualEquityUsd: Double,
+    compilerStatus: RuleCompilerStatus,
+    compiledDraftRule: RuleCompileResult.Success?,
+    compilerError: String?,
     onToggleRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
     onExportCsv: () -> String,
+    onClosePosition: (String) -> Unit,
+    onResetPaperAccount: () -> Unit,
+    onCompilePrompt: (String) -> Unit,
+    onConfirmCompiledRule: () -> Unit,
+    onDiscardCompiledRule: () -> Unit,
+    onImportLiteRtModel: (Uri) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberBottomSheetState(
@@ -141,6 +168,7 @@ fun RuleHarvesterSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -175,6 +203,10 @@ fun RuleHarvesterSheet(
                         SheetSummaryPill(
                             text = "OUTCOMES ${trackedOutcomes.size}",
                             accent = CyanAbsorption
+                        )
+                        SheetSummaryPill(
+                            text = "BOTS ${openPositions.size} OPEN",
+                            accent = if (openPositions.isNotEmpty()) EmeraldBull else GrayText
                         )
                     }
                 }
@@ -264,8 +296,15 @@ fun RuleHarvesterSheet(
             when (selectedTab) {
                 RuleHarvesterTab.RULES -> RulesTabContent(
                     rules = rules,
+                    compilerStatus = compilerStatus,
+                    compiledDraftRule = compiledDraftRule,
+                    compilerError = compilerError,
                     onToggleRule = onToggleRule,
                     onResetDefaults = onResetDefaults,
+                    onCompilePrompt = onCompilePrompt,
+                    onConfirmCompiledRule = onConfirmCompiledRule,
+                    onDiscardCompiledRule = onDiscardCompiledRule,
+                    onImportLiteRtModel = onImportLiteRtModel,
                     modifier = Modifier.weight(1f, fill = false)
                 )
 
@@ -284,6 +323,15 @@ fun RuleHarvesterSheet(
                     onExportCsv = onExportCsv,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+
+                RuleHarvesterTab.BOTS -> BotsTabContent(
+                    openPositions = openPositions,
+                    closedPositions = closedPositions,
+                    virtualEquityUsd = virtualEquityUsd,
+                    onClosePosition = onClosePosition,
+                    onResetPaperAccount = onResetPaperAccount,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
             }
 
             Spacer(modifier = Modifier.height(4.dp))
@@ -291,56 +339,419 @@ fun RuleHarvesterSheet(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RulesTabContent(
     rules: List<TelemetryRule>,
+    compilerStatus: RuleCompilerStatus,
+    compiledDraftRule: RuleCompileResult.Success?,
+    compilerError: String?,
     onToggleRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
+    onCompilePrompt: (String) -> Unit,
+    onConfirmCompiledRule: () -> Unit,
+    onDiscardCompiledRule: () -> Unit,
+    onImportLiteRtModel: (Uri) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Active Telemetry Rules",
-                style = MaterialTheme.typography.titleMedium,
-                color = LightText,
-                fontWeight = FontWeight.Bold
-            )
+    var promptText by rememberSaveable { mutableStateOf("") }
+    val modelPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onImportLiteRtModel(uri)
+        }
+    }
 
-            TextButton(
-                onClick = onResetDefaults,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = "Reset Defaults",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = AccentBlue,
-                    fontWeight = FontWeight.SemiBold
+    LazyColumn(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(bottom = 8.dp)
+    ) {
+        item(key = "nl_rule_compiler") {
+            RuleCompilerCard(
+                promptText = promptText,
+                onPromptChange = { promptText = it },
+                compilerStatus = compilerStatus,
+                compilerError = compilerError,
+                onImportModelClick = { modelPickerLauncher.launch(arrayOf("*/*")) },
+                onCompileClick = { onCompilePrompt(promptText) }
+            )
+        }
+
+        if (compiledDraftRule != null) {
+            item(key = "compiled_draft_confirmation") {
+                CompiledDraftConfirmationCard(
+                    draft = compiledDraftRule,
+                    onSave = {
+                        onConfirmCompiledRule()
+                        promptText = ""
+                    },
+                    onDiscard = onDiscardCompiledRule
                 )
             }
         }
 
-        if (rules.isEmpty()) {
-            EmptyTabNotice(
-                message = "No telemetry rules configured. Tap Reset Defaults to restore built-in rules."
-            )
-        } else {
-            LazyColumn(
+        item(key = "active_rules_header") {
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                contentPadding = PaddingValues(bottom = 8.dp)
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                items(rules, key = { it.id }) { rule ->
-                    RuleCard(
-                        rule = rule,
-                        onToggle = { onToggleRule(rule.id) }
+                Text(
+                    text = "Active Telemetry Rules",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = LightText,
+                    fontWeight = FontWeight.Bold
+                )
+
+                TextButton(
+                    onClick = onResetDefaults,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "Reset Defaults",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AccentBlue,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        if (rules.isEmpty()) {
+            item(key = "empty_rules") {
+                EmptyTabNotice(
+                    message = "No telemetry rules configured. Tap Reset Defaults to restore built-in rules."
+                )
+            }
+        } else {
+            items(rules, key = { it.id }) { rule ->
+                RuleCard(
+                    rule = rule,
+                    onToggle = { onToggleRule(rule.id) }
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RuleCompilerCard(
+    promptText: String,
+    onPromptChange: (String) -> Unit,
+    compilerStatus: RuleCompilerStatus,
+    compilerError: String?,
+    onImportModelClick: () -> Unit,
+    onCompileClick: () -> Unit
+) {
+    Surface(
+        color = CardBackground,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, ElevatedBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "NATURAL-LANGUAGE RULE COMPILER",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = LightText,
+                        fontWeight = FontWeight.Bold
+                    )
+                    val statusLabel = if (compilerStatus.isModelInstalled) {
+                        "LiteRT-LM: ${compilerStatus.modelFileName ?: "model.litertlm"}"
+                    } else {
+                        "Fallback Ready • Import .litertlm"
+                    }
+                    val statusColor = if (compilerStatus.isModelInstalled) EmeraldBull else GoldNeutral
+                    SheetSummaryPill(text = statusLabel, accent = statusColor)
+                }
+
+                OutlinedButton(
+                    onClick = onImportModelClick,
+                    enabled = !compilerStatus.isCompiling,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = DebugPanelBg,
+                        contentColor = AccentBlue
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text(
+                        text = "Import .litertlm",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = promptText,
+                onValueChange = onPromptChange,
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                maxLines = 4,
+                placeholder = {
+                    Text(
+                        text = "e.g. Short 3x when DISTRIBUTION, trade >= 30, crowd >= 50, OI became LONG EXIT, SL 2%, TP 3%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MutedText
+                    )
+                },
+                textStyle = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = AccentBlue,
+                    unfocusedBorderColor = ElevatedBorder,
+                    focusedTextColor = LightText,
+                    unfocusedTextColor = LightText,
+                    cursorColor = AccentBlue,
+                    focusedContainerColor = DebugPanelBg,
+                    unfocusedContainerColor = DebugPanelBg
+                ),
+                shape = RoundedCornerShape(8.dp)
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Compiles to draft preview before saving",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GrayText,
+                    modifier = Modifier.weight(1f)
+                )
+
+                OutlinedButton(
+                    onClick = onCompileClick,
+                    enabled = !compilerStatus.isCompiling && promptText.isNotBlank(),
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (!compilerStatus.isCompiling && promptText.isNotBlank()) AccentBlue else ElevatedBorder
+                    ),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = AccentBlue.copy(alpha = 0.16f),
+                        contentColor = LightText,
+                        disabledContainerColor = DebugPanelBg,
+                        disabledContentColor = GrayText
+                    ),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    if (compilerStatus.isCompiling) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = AccentBlue
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = if (compilerStatus.isCompiling) "Compiling..." else "Compile",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            val visibleError = compilerError ?: compilerStatus.lastError
+            if (!visibleError.isNullOrBlank()) {
+                Text(
+                    text = visibleError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CoralNegative
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CompiledDraftConfirmationCard(
+    draft: RuleCompileResult.Success,
+    onSave: () -> Unit,
+    onDiscard: () -> Unit
+) {
+    var showRawJson by rememberSaveable(draft.rule.id) { mutableStateOf(false) }
+    val rule = draft.rule
+    val backendAccent = if (draft.backend == CompilerBackendMode.LITERT_LM) EmeraldBull else GoldNeutral
+
+    Surface(
+        color = DebugPanelBg,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.5.dp, AccentBlue.copy(alpha = 0.75f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "CONFIRM COMPILED RULE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AccentBlue,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = rule.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = LightText,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                SheetSummaryPill(
+                    text = draft.backend.label,
+                    accent = backendAccent
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                val tfLabel = rule.timeframeFilter?.takeIf { it.isNotBlank() } ?: "ALL TF"
+                SheetSummaryPill(text = tfLabel, accent = if (rule.timeframeFilter != null) AccentBlue else GrayText)
+                SheetSummaryPill(text = "COOLDOWN ${rule.cooldownScans} SCANS", accent = GrayText)
+            }
+
+            if (rule.conditions.all.isNotEmpty() || rule.conditions.any.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    rule.conditions.all.forEach { cond ->
+                        ConditionBadge(
+                            prefix = "ALL:",
+                            label = formatRuleCondition(cond),
+                            accent = CyanAbsorption
+                        )
+                    }
+                    rule.conditions.any.forEach { cond ->
+                        ConditionBadge(
+                            prefix = "ANY:",
+                            label = formatRuleCondition(cond),
+                            accent = GoldNeutral
+                        )
+                    }
+                }
+            }
+
+            if (rule.actions.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    rule.actions.forEach { action ->
+                        val (label, accent) = when (action) {
+                            is PaperBotAction ->
+                                "PAPER BOT ${action.side} ${action.maxLeverage}x • SL ${formatCompactConditionNumber(action.stopLossPct)}% TP ${formatCompactConditionNumber(action.takeProfitPct)}%" to AccentBlue
+                            else -> formatActionBadge(action)
+                        }
+                        SheetSummaryPill(text = label, accent = accent)
+                    }
+                }
+            }
+
+            TextButton(
+                onClick = { showRawJson = !showRawJson },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (showRawJson) "Hide Raw JSON" else "Preview Raw JSON",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = GrayText
+                )
+            }
+
+            AnimatedVisibility(visible = showRawJson) {
+                Surface(
+                    color = CardBackground,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, ElevatedBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = draft.rawJson,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace).merge(TabularStyle),
+                        color = LightText.copy(alpha = 0.9f),
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onDiscard,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, CoralNegative.copy(alpha = 0.7f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = CardBackground,
+                        contentColor = CoralNegative
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                ) {
+                    Text(
+                        text = "Discard",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onSave,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, GreenPositive.copy(alpha = 0.8f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = GreenPositive.copy(alpha = 0.16f),
+                        contentColor = GreenPositive
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(34.dp)
+                ) {
+                    Text(
+                        text = "Save & Enable",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
                     )
                 }
             }
@@ -1154,4 +1565,393 @@ private fun formatActionBadge(action: RuleAction): Pair<String, Color> = when (a
 private fun formatEventTimestamp(timestampMs: Long): String {
     val fmt = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
     return fmt.format(Date(timestampMs))
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BotsTabContent(
+    openPositions: List<PaperBotPosition>,
+    closedPositions: List<PaperBotPosition>,
+    virtualEquityUsd: Double,
+    onClosePosition: (String) -> Unit,
+    onResetPaperAccount: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val openMarginAndUnrealized = remember(openPositions) {
+        openPositions.sumOf { (it.marginUsd + it.unrealizedPnlUsd).coerceAtLeast(0.0) }
+    }
+    val totalEquityUsd = virtualEquityUsd + openMarginAndUnrealized
+    val winCount = remember(closedPositions) {
+        closedPositions.count { (it.realizedPnlUsd ?: 0.0) > 0.0 }
+    }
+    val winRatePct = if (closedPositions.isNotEmpty()) {
+        (winCount.toDouble() / closedPositions.size.toDouble()) * 100.0
+    } else {
+        null
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Account Summary Strip
+        Surface(
+            color = CardBackground,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, ElevatedBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutcomeStatItem(
+                        label = "VIRTUAL EQUITY",
+                        value = formatUsd(totalEquityUsd),
+                        valueColor = when {
+                            totalEquityUsd > PaperBotEngine.INITIAL_EQUITY_USD -> GreenPositive
+                            totalEquityUsd < PaperBotEngine.INITIAL_EQUITY_USD -> CoralNegative
+                            else -> LightText
+                        }
+                    )
+                    OutcomeStatItem(
+                        label = "FREE",
+                        value = formatUsd(virtualEquityUsd),
+                        valueColor = GrayText
+                    )
+                    OutcomeStatItem(
+                        label = "OPEN",
+                        value = "${openPositions.size}",
+                        valueColor = if (openPositions.isNotEmpty()) EmeraldBull else LightText
+                    )
+                    OutcomeStatItem(
+                        label = "CLOSED",
+                        value = "${closedPositions.size}",
+                        valueColor = AccentBlue
+                    )
+                    OutcomeStatItem(
+                        label = "WIN RATE",
+                        value = winRatePct?.let { "%.1f%%".format(Locale.US, it) } ?: "--",
+                        valueColor = when {
+                            winRatePct == null -> GrayText
+                            winRatePct >= 50.0 -> GreenPositive
+                            else -> CoralNegative
+                        }
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onResetPaperAccount,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, CoralNegative.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = DebugPanelBg,
+                        contentColor = CoralNegative
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Text(
+                        text = "Reset Account",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        if (openPositions.isEmpty() && closedPositions.isEmpty()) {
+            EmptyTabNotice(
+                message = "No paper bot positions yet. Enabled rules with PAPER BOT actions (max 5x isolated) will simulate trades here."
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = 8.dp)
+            ) {
+                if (openPositions.isNotEmpty()) {
+                    item(key = "open_bots_header") {
+                        Text(
+                            text = "Open Positions (${openPositions.size})",
+                            style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                            color = LightText,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    items(openPositions, key = { it.id }) { pos ->
+                        OpenPaperBotCard(
+                            position = pos,
+                            onClose = { onClosePosition(pos.id) }
+                        )
+                    }
+                }
+
+                if (closedPositions.isNotEmpty()) {
+                    item(key = "closed_bots_header") {
+                        Text(
+                            text = "Closed Trade History (${closedPositions.size})",
+                            style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                            color = LightText,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(top = if (openPositions.isNotEmpty()) 4.dp else 0.dp)
+                        )
+                    }
+                    items(closedPositions, key = { it.id }) { pos ->
+                        ClosedPaperBotCard(position = pos)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OpenPaperBotCard(
+    position: PaperBotPosition,
+    onClose: () -> Unit
+) {
+    val isLong = position.side == PaperBotEngine.SIDE_LONG
+    val sideColor = if (isLong) GreenPositive else CoralNegative
+    val pnlColor = if (position.unrealizedPnlUsd >= 0.0) GreenPositive else CoralNegative
+
+    Surface(
+        color = CardBackground,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, pnlColor.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = position.symbol,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = LightText,
+                        fontWeight = FontWeight.Bold
+                    )
+                    SheetSummaryPill(text = position.timeframe, accent = AccentBlue)
+                    SheetSummaryPill(text = position.side, accent = sideColor)
+                    SheetSummaryPill(text = "ISOLATED • ${position.leverage}x", accent = CyanAbsorption)
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                OutlinedButton(
+                    onClick = onClose,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, GoldNeutral.copy(alpha = 0.65f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = DebugPanelBg,
+                        contentColor = GoldNeutral
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text(
+                        text = "Close",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
+            Text(
+                text = "${position.ruleName} • Opened ${formatEventTimestamp(position.openedAtMs)}",
+                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                color = GrayText
+            )
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Entry ${TelemetryFormat.price(position.entryPrice)} → ${TelemetryFormat.price(position.currentPrice)}",
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                    color = LightText,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "${TelemetryFormat.signedPct(position.unrealizedPnlPct, 2)} (${formatSignedUsd(position.unrealizedPnlUsd)})",
+                    style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+                    color = pnlColor,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                BotMetricChip("Margin", formatUsd(position.marginUsd), LightText)
+                BotMetricChip("Notional", formatUsd(position.notionalUsd), GrayText)
+                BotMetricChip(
+                    "SL",
+                    "${TelemetryFormat.price(position.stopLossPrice)} (-${formatCompactConditionNumber(position.stopLossPct)}%)",
+                    CoralNegative
+                )
+                BotMetricChip(
+                    "TP",
+                    "${TelemetryFormat.price(position.takeProfitPrice)} (+${formatCompactConditionNumber(position.takeProfitPct)}%)",
+                    GreenPositive
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ClosedPaperBotCard(position: PaperBotPosition) {
+    val isLong = position.side == PaperBotEngine.SIDE_LONG
+    val sideColor = if (isLong) GreenPositive else CoralNegative
+    val realizedUsd = position.realizedPnlUsd ?: 0.0
+    val realizedPct = position.realizedPnlPct ?: 0.0
+    val pnlColor = if (realizedUsd >= 0.0) GreenPositive else CoralNegative
+    val reasonColor = when (position.exitReason) {
+        PaperBotEngine.REASON_TAKE_PROFIT -> GreenPositive
+        PaperBotEngine.REASON_STOP_LOSS -> CoralNegative
+        else -> GoldNeutral
+    }
+
+    Surface(
+        color = CardBackground,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, ElevatedBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = position.symbol,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = LightText,
+                        fontWeight = FontWeight.Bold
+                    )
+                    SheetSummaryPill(text = position.timeframe, accent = AccentBlue)
+                    SheetSummaryPill(text = position.side, accent = sideColor)
+                    SheetSummaryPill(text = "ISOLATED • ${position.leverage}x", accent = GrayText)
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                SheetSummaryPill(
+                    text = position.exitReason ?: PaperBotEngine.REASON_MANUAL_CLOSE,
+                    accent = reasonColor
+                )
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
+            ) {
+                val exitPrice = position.exitPrice ?: position.currentPrice
+                Text(
+                    text = "Entry ${TelemetryFormat.price(position.entryPrice)} → Exit ${TelemetryFormat.price(exitPrice)}",
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                    color = LightText
+                )
+                Text(
+                    text = "${TelemetryFormat.signedPct(realizedPct, 2)} (${formatSignedUsd(realizedUsd)})",
+                    style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
+                    color = pnlColor,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            val closedTs = position.closedAtMs ?: position.openedAtMs
+            Text(
+                text = "${position.ruleName} • Closed ${formatEventTimestamp(closedTs)} • Margin ${formatUsd(position.marginUsd)}",
+                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                color = GrayText
+            )
+        }
+    }
+}
+
+@Composable
+private fun BotMetricChip(
+    label: String,
+    value: String,
+    valueColor: Color
+) {
+    Surface(
+        color = DebugPanelBg,
+        shape = RoundedCornerShape(6.dp),
+        border = BorderStroke(1.dp, ElevatedBorder)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = GrayText
+            )
+            Text(
+                text = value,
+                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                color = valueColor,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+private fun formatUsd(value: Double): String =
+    "$%,.2f".format(Locale.US, value)
+
+private fun formatSignedUsd(value: Double): String {
+    val sign = when {
+        value > 0.0 -> "+"
+        value < 0.0 -> "-"
+        else -> ""
+    }
+    return "$sign$%,.2f".format(Locale.US, abs(value))
 }
