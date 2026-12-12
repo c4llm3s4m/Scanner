@@ -56,7 +56,6 @@ class RuleStore(private val storageFile: File) {
     }
 
     fun deleteRule(ruleId: String) {
-        if (isBuiltInRuleId(ruleId)) return
         synchronized(lock) {
             val updated = _rules.value.filterNot { it.id == ruleId }
             _rules.value = updated
@@ -100,8 +99,8 @@ class RuleStore(private val storageFile: File) {
     companion object {
         const val FILE_NAME = "telemetry_rules.json"
 
-        fun isBuiltInRuleId(ruleId: String): Boolean =
-            ruleId.startsWith("builtin_") || ruleId.startsWith("preset_")
+        @Suppress("UNUSED_PARAMETER")
+        fun isBuiltInRuleId(ruleId: String): Boolean = false
 
         fun defaultPresets(): List<TelemetryRule> = listOf(
             TelemetryRule(
@@ -144,18 +143,33 @@ class RuleStore(private val storageFile: File) {
                 )
             ),
             TelemetryRule(
-                id = "preset_aplus_harvester",
-                name = "A+ Setup Outcome Harvester",
+                id = "preset_aplus_long_harvester",
+                name = "A+ Long Outcome Harvester",
                 enabled = true,
                 timeframeFilter = null,
                 cooldownScans = 3,
                 conditions = ConditionGroup(
-                    any = listOf(
+                    all = listOf(
                         BooleanCondition(
                             field = BooleanField.IS_A_PLUS_LONG,
                             op = BooleanOp.IS,
                             value = true
-                        ),
+                        )
+                    )
+                ),
+                actions = listOf(
+                    RecordEventAction(tag = "A_PLUS_LONG", includeHistoryScans = 10),
+                    TagEventAction(tag = "A_PLUS_LONG", trackOutcomeMinutes = 30)
+                )
+            ),
+            TelemetryRule(
+                id = "preset_aplus_short_harvester",
+                name = "A+ Short Outcome Harvester",
+                enabled = true,
+                timeframeFilter = null,
+                cooldownScans = 3,
+                conditions = ConditionGroup(
+                    all = listOf(
                         BooleanCondition(
                             field = BooleanField.IS_A_PLUS_SHORT,
                             op = BooleanOp.IS,
@@ -164,8 +178,80 @@ class RuleStore(private val storageFile: File) {
                     )
                 ),
                 actions = listOf(
-                    RecordEventAction(tag = "A_PLUS_SETUP", includeHistoryScans = 10),
-                    TagEventAction(tag = "A_PLUS_SETUP", trackOutcomeMinutes = 30)
+                    RecordEventAction(tag = "A_PLUS_SHORT", includeHistoryScans = 10),
+                    TagEventAction(tag = "A_PLUS_SHORT", trackOutcomeMinutes = 30)
+                )
+            ),
+            TelemetryRule(
+                id = "preset_bull_trend_harvester",
+                name = "Clean Bull Trend Harvester",
+                enabled = true,
+                timeframeFilter = null,
+                cooldownScans = 3,
+                conditions = ConditionGroup(
+                    all = listOf(
+                        BooleanCondition(
+                            field = BooleanField.IS_DEAD_MARKET,
+                            op = BooleanOp.IS,
+                            value = false
+                        ),
+                        BooleanCondition(
+                            field = BooleanField.IS_CLEAN_BULL,
+                            op = BooleanOp.IS,
+                            value = true
+                        ),
+                        NumericCondition(
+                            field = NumericField.TRADE,
+                            op = NumericOp.GTE,
+                            value = 50.0
+                        ),
+                        NumericCondition(
+                            field = NumericField.CROWD,
+                            op = NumericOp.LTE,
+                            value = 45.0
+                        )
+                    )
+                ),
+                actions = listOf(
+                    RecordEventAction(tag = "BULL_TREND_LONG", includeHistoryScans = 10),
+                    TagEventAction(tag = "BULL_TREND_LONG", trackOutcomeMinutes = 30)
+                )
+            ),
+            TelemetryRule(
+                id = "preset_short_trap_harvester",
+                name = "Short Trap Squeeze Harvester",
+                enabled = true,
+                timeframeFilter = null,
+                cooldownScans = 3,
+                conditions = ConditionGroup(
+                    all = listOf(
+                        BooleanCondition(
+                            field = BooleanField.IS_DEAD_MARKET,
+                            op = BooleanOp.IS,
+                            value = false
+                        ),
+                        NumericCondition(
+                            field = NumericField.TRADE,
+                            op = NumericOp.GTE,
+                            value = 30.0
+                        )
+                    ),
+                    any = listOf(
+                        EnumCondition(
+                            field = EnumField.FLOW_REGIME,
+                            op = EnumOp.EQ,
+                            value = "SHORT TRAP"
+                        ),
+                        EnumCondition(
+                            field = EnumField.FLOW_REGIME,
+                            op = EnumOp.EQ,
+                            value = "BID ABSORPTION"
+                        )
+                    )
+                ),
+                actions = listOf(
+                    RecordEventAction(tag = "SHORT_TRAP_LONG", includeHistoryScans = 10),
+                    TagEventAction(tag = "SHORT_TRAP_LONG", trackOutcomeMinutes = 30)
                 )
             ),
             TelemetryRule(
@@ -198,7 +284,7 @@ class RuleStore(private val storageFile: File) {
             TelemetryRule(
                 id = "preset_distribution_fade_sniper",
                 name = "Distribution Fade Sniper",
-                enabled = true,
+                enabled = false,
                 timeframeFilter = null,
                 cooldownScans = 4,
                 conditions = ConditionGroup(

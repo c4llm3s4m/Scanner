@@ -123,10 +123,22 @@ class RuleEventRecorder(private val storageFile: File) {
         }.getOrNull() ?: return@synchronized
 
         val events = archive.recordedEvents.take(MAX_RECORDED_EVENTS)
-        val outcomes = archive.trackedOutcomes.take(MAX_TRACKED_OUTCOMES)
+        var repaired = false
+        val outcomes = archive.trackedOutcomes.take(MAX_TRACKED_OUTCOMES).map { outcome ->
+            val inferredSide = inferExpectedSideFromText(tag = outcome.tag, ruleName = outcome.ruleName)
+            if (inferredSide != null && inferredSide != outcome.expectedSide) {
+                repaired = true
+                outcome.copy(expectedSide = inferredSide)
+            } else {
+                outcome
+            }
+        }
         _recordedEvents.value = events
         _trackedOutcomes.value = outcomes
         rebuildPendingIndex(outcomes)
+        if (repaired) {
+            persistAtomically()
+        }
     }
 
     private fun rebuildPendingIndex(outcomes: List<TrackedOutcomeEvent>) {
@@ -305,11 +317,16 @@ class RuleEventRecorder(private val storageFile: File) {
         if (botSide == PaperBotEngine.SIDE_LONG || botSide == PaperBotEngine.SIDE_SHORT) {
             return botSide
         }
+        return inferExpectedSideFromText(tag = tag, ruleName = rule.name)
+    }
 
-        val combined = "$tag ${rule.name}".uppercase(Locale.US)
+    private fun inferExpectedSideFromText(tag: String, ruleName: String): String? {
+        val combined = "$tag $ruleName".uppercase(Locale.US)
         return when {
-            combined.contains("FADE") || combined.contains("SHORT") -> PaperBotEngine.SIDE_SHORT
-            combined.contains("LONG") || combined.contains("A_PLUS") -> PaperBotEngine.SIDE_LONG
+            combined.contains("_LONG") || combined.contains(" LONG") -> PaperBotEngine.SIDE_LONG
+            combined.contains("_SHORT") || combined.contains(" SHORT") -> PaperBotEngine.SIDE_SHORT
+            combined.contains("A_PLUS") || combined.contains("BULL") -> PaperBotEngine.SIDE_LONG
+            combined.contains("FADE") || combined.contains("BEAR") -> PaperBotEngine.SIDE_SHORT
             else -> null
         }
     }

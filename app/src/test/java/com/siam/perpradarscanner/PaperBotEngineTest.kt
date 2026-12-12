@@ -278,12 +278,12 @@ class PaperBotEngineTest {
     }
 
     @Test
-    fun distributionFadeSniperPreset_isSeededEnabled_andTriggersOnDistributionLongExit() {
+    fun distributionFadeSniperPreset_isSeededDisabled_andTriggersWhenEnabledOnDistributionLongExit() {
         val presets = RuleStore.defaultPresets()
-        assertEquals(4, presets.size)
+        assertEquals(7, presets.size)
 
         val sniper = presets.first { it.id == "preset_distribution_fade_sniper" }
-        assertTrue(sniper.enabled)
+        assertFalse(sniper.enabled)
         assertEquals(4, sniper.cooldownScans)
         assertEquals(6, sniper.conditions.all.size)
         val botAction = sniper.actions.filterIsInstance<PaperBotAction>().single()
@@ -316,10 +316,11 @@ class PaperBotEngineTest {
             updatedAtMs = 1_045_000L
         )
 
-        val noMatchFirstScan = evaluator.evaluate(sniper, listOf(prev))
+        val enabledSniper = sniper.copy(enabled = true)
+        val noMatchFirstScan = evaluator.evaluate(enabledSniper, listOf(prev))
         assertFalse(noMatchFirstScan.matched)
 
-        val matchedOnTransition = evaluator.evaluate(sniper, listOf(prev, curr))
+        val matchedOnTransition = evaluator.evaluate(enabledSniper, listOf(prev, curr))
         assertTrue(matchedOnTransition.matched)
         assertFalse(matchedOnTransition.suppressedByCooldown)
         assertEquals(2, matchedOnTransition.actionsToTrigger.size)
