@@ -187,10 +187,12 @@ class LiteRtRuleCompilerTest {
 
         // System prompt documents schema & limits concisely for ekv1280 without angle-bracket placeholders
         val sysPrompt = compiler.buildSystemPrompt()
+        assertTrue("Expected sysPrompt.length < 1800, was ${sysPrompt.length}", sysPrompt.length < 1800)
         assertTrue("Expected sysPrompt.length < 2200, was ${sysPrompt.length}", sysPrompt.length < 2200)
         assertTrue(sysPrompt.contains("TelemetryRule"))
         assertTrue(sysPrompt.contains("paper_bot"))
         assertTrue(sysPrompt.contains("maxLeverage <= 5"))
+        assertTrue(sysPrompt.contains("isolatedMarginOnly=true"))
         assertTrue(sysPrompt.contains("IS_A_PLUS_LONG"))
         assertTrue(sysPrompt.contains("DISTRIBUTION"))
         assertFalse(sysPrompt.contains("<NumericField>"))

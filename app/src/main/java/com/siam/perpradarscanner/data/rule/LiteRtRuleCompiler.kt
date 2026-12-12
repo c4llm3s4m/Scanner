@@ -190,21 +190,21 @@ class LiteRtRuleCompiler(
     }
 
     fun buildSystemPrompt(): String = buildString {
-        appendLine("Output ONLY 1 valid TelemetryRule JSON object using exact enums below. No prose, markdown, or placeholders.")
-        appendLine("timeframeFilter: null, 1m, 5m, 15m, 30m, 1h, 4h, 1D")
+        appendLine("Output 1 TelemetryRule JSON only. No prose/markdown.")
+        appendLine("timeframeFilter: null,1m,5m,15m,30m,1h,4h,1D")
         appendLine("NumericField: ${NumericField.entries.joinToString(",") { it.name }}")
         appendLine("NumericOp: ${NumericOp.entries.joinToString(",") { it.name }}")
         appendLine("EnumField: ${EnumField.entries.joinToString(",") { it.name }}")
         appendLine("EnumOp: ${EnumOp.entries.joinToString(",") { it.name }}")
-        appendLine("CONFIRMED_STAGE: \"EARLY BULL\",\"ESTABLISHED BULL\",\"LATE-STAGE BULL\",\"BULL EXHAUSTION\",\"DISTRIBUTION\",\"EARLY / ESTABLISHED BEAR\",\"LATE-STAGE BEAR / SQUEEZE RISK\"")
-        appendLine("BEAR_SUB_STAGE: \"NONE\",\"EARLY_BEAR\",\"ESTABLISHED_BEAR\"")
-        appendLine("OI_REGIME: \"NEW LONGS\",\"NEW SHORTS\",\"LONG EXIT\",\"SHORT EXIT\",\"NEUTRAL\"")
-        appendLine("FLOW_REGIME: \"EXPANSIVE BUYING\",\"THIN-ASK DRIFT\",\"BID ABSORPTION\",\"SHORT TRAP\",\"EXPANSIVE SELLING\",\"THIN-BID DROP\",\"ASK ABSORPTION\",\"LONG TRAP\"")
+        appendLine("CONFIRMED_STAGE: EARLY BULL,ESTABLISHED BULL,LATE-STAGE BULL,BULL EXHAUSTION,DISTRIBUTION,EARLY / ESTABLISHED BEAR,LATE-STAGE BEAR / SQUEEZE RISK")
+        appendLine("BEAR_SUB_STAGE: NONE,EARLY_BEAR,ESTABLISHED_BEAR")
+        appendLine("OI_REGIME: NEW LONGS,NEW SHORTS,LONG EXIT,SHORT EXIT,NEUTRAL")
+        appendLine("FLOW_REGIME: EXPANSIVE BUYING,THIN-ASK DRIFT,BID ABSORPTION,SHORT TRAP,EXPANSIVE SELLING,THIN-BID DROP,ASK ABSORPTION,LONG TRAP")
         appendLine("BooleanField: ${BooleanField.entries.joinToString(",") { it.name }}")
         appendLine("BooleanOp: ${BooleanOp.entries.joinToString(",") { it.name }}")
-        appendLine("Actions: alert(title,priority:NORMAL|HIGH), record_event(tag,includeHistoryScans), tag_event(tag,trackOutcomeMinutes), paper_bot(side:LONG|SHORT,maxLeverage <= 5,stopLossPct 0.5..10.0,takeProfitPct >= 0.1,positionRiskPct <= 1.0,isolatedMarginOnly:true)")
+        appendLine("Actions: alert(title,priority:NORMAL|HIGH),record_event(tag,includeHistoryScans),tag_event(tag,trackOutcomeMinutes),paper_bot(side:LONG|SHORT,maxLeverage <= 5,stopLossPct:0.5..10.0,takeProfitPct >= 0.1,positionRiskPct <= 1.0,isolatedMarginOnly=true)")
         appendLine("Example:")
-        append("""{"id":"dist_fade","name":"DISTRIBUTION Fade","enabled":true,"timeframeFilter":null,"cooldownScans":3,"conditions":{"all":[{"type":"enum","field":"CONFIRMED_STAGE","op":"EQ","value":"DISTRIBUTION"},{"type":"boolean","field":"IS_DEAD_MARKET","op":"IS","value":false},{"type":"numeric","field":"CROWD","op":"GTE","value":50.0}]},"actions":[{"type":"paper_bot","side":"SHORT","maxLeverage":3,"stopLossPct":2.0,"takeProfitPct":3.0,"positionRiskPct":1.0,"isolatedMarginOnly":true}]}""")
+        append("""{"id":"dist_fade","name":"Dist Fade","enabled":true,"timeframeFilter":null,"cooldownScans":3,"conditions":{"all":[{"type":"enum","field":"CONFIRMED_STAGE","op":"EQ","value":"DISTRIBUTION"},{"type":"boolean","field":"IS_DEAD_MARKET","op":"IS","value":false},{"type":"numeric","field":"CROWD","op":"GTE","value":50.0}]},"actions":[{"type":"paper_bot","side":"SHORT","maxLeverage":3,"stopLossPct":2.0,"takeProfitPct":3.0,"positionRiskPct":1.0,"isolatedMarginOnly":true}]}""")
     }
 
     fun parseAndValidateRuleJson(

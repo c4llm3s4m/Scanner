@@ -146,6 +146,7 @@ fun RuleHarvesterSheet(
     onConfirmCompiledRule: () -> Unit,
     onDiscardCompiledRule: () -> Unit,
     onImportLiteRtModel: (Uri) -> Unit,
+    onImportRuleJson: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberBottomSheetState(
@@ -305,6 +306,7 @@ fun RuleHarvesterSheet(
                     onConfirmCompiledRule = onConfirmCompiledRule,
                     onDiscardCompiledRule = onDiscardCompiledRule,
                     onImportLiteRtModel = onImportLiteRtModel,
+                    onImportRuleJson = onImportRuleJson,
                     modifier = Modifier.weight(1f, fill = false)
                 )
 
@@ -352,9 +354,11 @@ private fun RulesTabContent(
     onConfirmCompiledRule: () -> Unit,
     onDiscardCompiledRule: () -> Unit,
     onImportLiteRtModel: (Uri) -> Unit,
+    onImportRuleJson: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var promptText by rememberSaveable { mutableStateOf("") }
+    val clipboardManager = LocalClipboardManager.current
     val modelPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -374,6 +378,10 @@ private fun RulesTabContent(
                 onPromptChange = { promptText = it },
                 compilerStatus = compilerStatus,
                 compilerError = compilerError,
+                onPasteJsonClick = {
+                    val clipText = clipboardManager.getText()?.text.orEmpty()
+                    onImportRuleJson(clipText)
+                },
                 onImportModelClick = { modelPickerLauncher.launch(arrayOf("*/*")) },
                 onCompileClick = { onCompilePrompt(promptText) }
             )
@@ -443,6 +451,7 @@ private fun RuleCompilerCard(
     onPromptChange: (String) -> Unit,
     compilerStatus: RuleCompilerStatus,
     compilerError: String?,
+    onPasteJsonClick: () -> Unit,
     onImportModelClick: () -> Unit,
     onCompileClick: () -> Unit
 ) {
@@ -480,23 +489,48 @@ private fun RuleCompilerCard(
                     SheetSummaryPill(text = statusLabel, accent = statusColor)
                 }
 
-                OutlinedButton(
-                    onClick = onImportModelClick,
-                    enabled = !compilerStatus.isCompiling,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = DebugPanelBg,
-                        contentColor = AccentBlue
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(30.dp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Import .litertlm",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    OutlinedButton(
+                        onClick = onPasteJsonClick,
+                        enabled = !compilerStatus.isCompiling,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = CyanAbsorption
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text(
+                            text = "Paste JSON",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onImportModelClick,
+                        enabled = !compilerStatus.isCompiling,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = AccentBlue
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text(
+                            text = "Import .litertlm",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
 

@@ -36,6 +36,7 @@ import com.siam.perpradarscanner.data.network.MarkPriceWsTick
 import com.siam.perpradarscanner.data.network.MiniTickerWsTick
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
 import com.siam.perpradarscanner.data.rule.AlertAction
+import com.siam.perpradarscanner.data.rule.CompilerBackendMode
 import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
@@ -1201,6 +1202,20 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     _compiledDraftRule.value = null
                     _compilerError.value = result.reason
                 }
+            }
+        }
+    }
+
+    fun loadDraftRuleFromJson(rawJson: String) {
+        ruleCompiler.clearLastError()
+        when (val result = ruleCompiler.parseAndValidateRuleJson(rawJson, CompilerBackendMode.DETERMINISTIC_FALLBACK)) {
+            is RuleCompileResult.Success -> {
+                _compiledDraftRule.value = result
+                _compilerError.value = null
+            }
+            is RuleCompileResult.Failure -> {
+                _compiledDraftRule.value = null
+                _compilerError.value = result.reason
             }
         }
     }

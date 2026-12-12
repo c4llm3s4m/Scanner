@@ -301,6 +301,7 @@ fun ScannerScreen(
             onConfirmCompiledRule = viewModel::confirmSaveCompiledRule,
             onDiscardCompiledRule = viewModel::discardCompiledRule,
             onImportLiteRtModel = viewModel::importLiteRtModel,
+            onImportRuleJson = viewModel::loadDraftRuleFromJson,
             onDismiss = viewModel::closeRuleHarvesterSheet
         )
     }
