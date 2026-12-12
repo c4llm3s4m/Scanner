@@ -293,6 +293,7 @@ fun ScannerScreen(
             compiledDraftRule = compiledDraftRule,
             compilerError = compilerError,
             onToggleRule = viewModel::toggleRule,
+            onDeleteRule = viewModel::deleteRule,
             onResetDefaults = viewModel::resetDefaultRules,
             onExportCsv = viewModel::exportRuleOutcomesCsv,
             onClosePosition = viewModel::closePaperPosition,
@@ -300,7 +301,6 @@ fun ScannerScreen(
             onCompilePrompt = viewModel::compileRuleFromPrompt,
             onConfirmCompiledRule = viewModel::confirmSaveCompiledRule,
             onDiscardCompiledRule = viewModel::discardCompiledRule,
-            onImportLiteRtModel = viewModel::importLiteRtModel,
             onImportRuleJson = viewModel::loadDraftRuleFromJson,
             onDismiss = viewModel::closeRuleHarvesterSheet
         )

@@ -56,6 +56,7 @@ class RuleStore(private val storageFile: File) {
     }
 
     fun deleteRule(ruleId: String) {
+        if (isBuiltInRuleId(ruleId)) return
         synchronized(lock) {
             val updated = _rules.value.filterNot { it.id == ruleId }
             _rules.value = updated
@@ -98,6 +99,9 @@ class RuleStore(private val storageFile: File) {
 
     companion object {
         const val FILE_NAME = "telemetry_rules.json"
+
+        fun isBuiltInRuleId(ruleId: String): Boolean =
+            ruleId.startsWith("builtin_") || ruleId.startsWith("preset_")
 
         fun defaultPresets(): List<TelemetryRule> = listOf(
             TelemetryRule(

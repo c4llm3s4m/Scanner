@@ -16,31 +16,19 @@ import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import kotlinx.coroutines.test.runTest
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
-import java.io.File
 
 class LiteRtRuleCompilerTest {
-
-    @get:Rule
-    val tempFolder = TemporaryFolder()
 
     private lateinit var compiler: LiteRtRuleCompiler
 
     @Before
     fun setUp() {
-        compiler = LiteRtRuleCompiler(modelsDir = File(tempFolder.root, "models"))
-    }
-
-    @After
-    fun tearDown() {
-        compiler.release()
+        compiler = LiteRtRuleCompiler()
     }
 
     @Test
@@ -75,11 +63,11 @@ class LiteRtRuleCompilerTest {
             ```
         """.trimIndent()
 
-        val result = compiler.parseAndValidateRuleJson(fencedOutput, CompilerBackendMode.LITERT_LM)
+        val result = compiler.parseAndValidateRuleJson(fencedOutput)
         assertTrue(result is RuleCompileResult.Success)
         val success = result as RuleCompileResult.Success
 
-        assertEquals(CompilerBackendMode.LITERT_LM, success.backend)
+        assertEquals(CompilerBackendMode.DETERMINISTIC_FALLBACK, success.backend)
         assertTrue(success.rule.id.startsWith("custom_"))
         assertEquals("Custom Telemetry Rule", success.rule.name)
         assertTrue(success.rule.enabled)
@@ -182,22 +170,7 @@ class LiteRtRuleCompilerTest {
         // Gibberish prompt fails cleanly
         val failResult = compiler.compileDeterministicFallback("hello world nothing matches")
         assertTrue(failResult is RuleCompileResult.Failure)
-        assertFalse(compiler.status.value.isModelInstalled)
         assertFalse(compiler.status.value.isCompiling)
-
-        // System prompt documents schema & limits concisely for ekv1280 without angle-bracket placeholders
-        val sysPrompt = compiler.buildSystemPrompt()
-        assertTrue("Expected sysPrompt.length < 1800, was ${sysPrompt.length}", sysPrompt.length < 1800)
-        assertTrue("Expected sysPrompt.length < 2200, was ${sysPrompt.length}", sysPrompt.length < 2200)
-        assertTrue(sysPrompt.contains("TelemetryRule"))
-        assertTrue(sysPrompt.contains("paper_bot"))
-        assertTrue(sysPrompt.contains("maxLeverage <= 5"))
-        assertTrue(sysPrompt.contains("isolatedMarginOnly=true"))
-        assertTrue(sysPrompt.contains("IS_A_PLUS_LONG"))
-        assertTrue(sysPrompt.contains("DISTRIBUTION"))
-        assertFalse(sysPrompt.contains("<NumericField>"))
-        assertFalse(sysPrompt.contains("<EnumField>"))
-        assertFalse(sysPrompt.contains("<BooleanField>"))
     }
 
     @Test

@@ -1,7 +1,6 @@
 package com.siam.perpradarscanner.ui.viewmodel
 
 import android.app.Application
-import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.siam.perpradarscanner.data.engine.FlowConsensusEngine
@@ -1164,6 +1163,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         ruleStore.toggleRule(ruleId)
     }
 
+    fun deleteRule(ruleId: String) {
+        ruleStore.deleteRule(ruleId)
+    }
+
     fun openRuleHarvesterSheet() {
         _uiState.update { it.copy(isRuleHarvesterSheetOpen = true) }
     }
@@ -1234,15 +1237,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         ruleCompiler.clearLastError()
     }
 
-    fun importLiteRtModel(uri: Uri) {
-        viewModelScope.launch {
-            _compilerError.value = null
-            ruleCompiler.importModelFromUri(uri).onFailure { err ->
-                _compilerError.value = err.message ?: "Failed to import .litertlm model."
-            }
-        }
-    }
-
     private fun evaluateTelemetryRulesForBatch(rows: List<ScannerRowState>) {
         if (rows.isEmpty()) return
         val enabledRules = ruleStore.rules.value.filter { it.enabled }
@@ -1303,6 +1297,5 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         wsClient.stop()
         scanJob?.cancel()
         detailExtraJob?.cancel()
-        ruleCompiler.release()
     }
 }

@@ -1,10 +1,7 @@
 package com.siam.perpradarscanner.ui.components
 
 import android.content.Intent
-import android.net.Uri
 import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -32,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Share
@@ -97,6 +95,7 @@ import com.siam.perpradarscanner.data.rule.RuleAction
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
 import com.siam.perpradarscanner.data.rule.RuleCondition
+import com.siam.perpradarscanner.data.rule.RuleStore
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
 import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
@@ -138,6 +137,7 @@ fun RuleHarvesterSheet(
     compiledDraftRule: RuleCompileResult.Success?,
     compilerError: String?,
     onToggleRule: (String) -> Unit,
+    onDeleteRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
     onExportCsv: () -> String,
     onClosePosition: (String) -> Unit,
@@ -145,7 +145,6 @@ fun RuleHarvesterSheet(
     onCompilePrompt: (String) -> Unit,
     onConfirmCompiledRule: () -> Unit,
     onDiscardCompiledRule: () -> Unit,
-    onImportLiteRtModel: (Uri) -> Unit,
     onImportRuleJson: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -301,11 +300,11 @@ fun RuleHarvesterSheet(
                     compiledDraftRule = compiledDraftRule,
                     compilerError = compilerError,
                     onToggleRule = onToggleRule,
+                    onDeleteRule = onDeleteRule,
                     onResetDefaults = onResetDefaults,
                     onCompilePrompt = onCompilePrompt,
                     onConfirmCompiledRule = onConfirmCompiledRule,
                     onDiscardCompiledRule = onDiscardCompiledRule,
-                    onImportLiteRtModel = onImportLiteRtModel,
                     onImportRuleJson = onImportRuleJson,
                     modifier = Modifier.weight(1f, fill = false)
                 )
@@ -349,23 +348,17 @@ private fun RulesTabContent(
     compiledDraftRule: RuleCompileResult.Success?,
     compilerError: String?,
     onToggleRule: (String) -> Unit,
+    onDeleteRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
     onCompilePrompt: (String) -> Unit,
     onConfirmCompiledRule: () -> Unit,
     onDiscardCompiledRule: () -> Unit,
-    onImportLiteRtModel: (Uri) -> Unit,
     onImportRuleJson: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var promptText by rememberSaveable { mutableStateOf("") }
+    @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
-    val modelPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            onImportLiteRtModel(uri)
-        }
-    }
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -382,7 +375,6 @@ private fun RulesTabContent(
                     val clipText = clipboardManager.getText()?.text.orEmpty()
                     onImportRuleJson(clipText)
                 },
-                onImportModelClick = { modelPickerLauncher.launch(arrayOf("*/*")) },
                 onCompileClick = { onCompilePrompt(promptText) }
             )
         }
@@ -437,14 +429,14 @@ private fun RulesTabContent(
             items(rules, key = { it.id }) { rule ->
                 RuleCard(
                     rule = rule,
-                    onToggle = { onToggleRule(rule.id) }
+                    onToggle = { onToggleRule(rule.id) },
+                    onDelete = { onDeleteRule(rule.id) }
                 )
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RuleCompilerCard(
     promptText: String,
@@ -452,7 +444,6 @@ private fun RuleCompilerCard(
     compilerStatus: RuleCompilerStatus,
     compilerError: String?,
     onPasteJsonClick: () -> Unit,
-    onImportModelClick: () -> Unit,
     onCompileClick: () -> Unit
 ) {
     Surface(
@@ -467,70 +458,36 @@ private fun RuleCompilerCard(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            FlowRow(
+            Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                itemVerticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "NATURAL-LANGUAGE RULE COMPILER",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = LightText,
-                        fontWeight = FontWeight.Bold
-                    )
-                    val statusLabel = if (compilerStatus.isModelInstalled) {
-                        "LiteRT-LM: ${compilerStatus.modelFileName ?: "model.litertlm"}"
-                    } else {
-                        "Fallback Ready • Import .litertlm"
-                    }
-                    val statusColor = if (compilerStatus.isModelInstalled) EmeraldBull else GoldNeutral
-                    SheetSummaryPill(text = statusLabel, accent = statusColor)
-                }
+                Text(
+                    text = "NATURAL-LANGUAGE RULE COMPILER",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = LightText,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
 
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically
+                OutlinedButton(
+                    onClick = onPasteJsonClick,
+                    enabled = !compilerStatus.isCompiling,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = DebugPanelBg,
+                        contentColor = CyanAbsorption
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = onPasteJsonClick,
-                        enabled = !compilerStatus.isCompiling,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = DebugPanelBg,
-                            contentColor = CyanAbsorption
-                        ),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(30.dp)
-                    ) {
-                        Text(
-                            text = "Paste JSON",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = onImportModelClick,
-                        enabled = !compilerStatus.isCompiling,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = DebugPanelBg,
-                            contentColor = AccentBlue
-                        ),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(30.dp)
-                    ) {
-                        Text(
-                            text = "Import .litertlm",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
+                    Text(
+                        text = "Paste JSON",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
 
@@ -626,7 +583,9 @@ private fun CompiledDraftConfirmationCard(
 ) {
     var showRawJson by rememberSaveable(draft.rule.id) { mutableStateOf(false) }
     val rule = draft.rule
-    val backendAccent = if (draft.backend == CompilerBackendMode.LITERT_LM) EmeraldBull else GoldNeutral
+    val backendAccent = when (draft.backend) {
+        CompilerBackendMode.DETERMINISTIC_FALLBACK -> CyanAbsorption
+    }
 
     Surface(
         color = DebugPanelBg,
@@ -797,9 +756,11 @@ private fun CompiledDraftConfirmationCard(
 @Composable
 private fun RuleCard(
     rule: TelemetryRule,
-    onToggle: () -> Unit
+    onToggle: () -> Unit,
+    onDelete: () -> Unit
 ) {
     val borderColor = if (rule.enabled) EmeraldBull.copy(alpha = 0.45f) else ElevatedBorder
+    val isCustomRule = !RuleStore.isBuiltInRuleId(rule.id)
     Surface(
         color = CardBackground,
         shape = RoundedCornerShape(10.dp),
@@ -845,17 +806,36 @@ private fun RuleCard(
                     }
                 }
 
-                Switch(
-                    checked = rule.enabled,
-                    onCheckedChange = { onToggle() },
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = LightText,
-                        checkedTrackColor = GreenPositive,
-                        uncheckedThumbColor = GrayText,
-                        uncheckedTrackColor = DebugPanelBg,
-                        uncheckedBorderColor = ElevatedBorder
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (isCustomRule) {
+                        IconButton(
+                            onClick = onDelete,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteOutline,
+                                contentDescription = "Delete Rule",
+                                tint = CoralNegative,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    Switch(
+                        checked = rule.enabled,
+                        onCheckedChange = { onToggle() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = LightText,
+                            checkedTrackColor = GreenPositive,
+                            uncheckedThumbColor = GrayText,
+                            uncheckedTrackColor = DebugPanelBg,
+                            uncheckedBorderColor = ElevatedBorder
+                        )
                     )
-                )
+                }
             }
 
             // Condition pills
@@ -1169,12 +1149,20 @@ private fun OutcomesTabContent(
     val clipboardManager = LocalClipboardManager.current
 
     val totalCount = outcomes.size
-    val resolvedList = remember(outcomes) { outcomes.filter { it.isResolved && it.forwardReturnPct != null } }
+    val resolvedList = remember(outcomes) { outcomes.filter { it.isResolved && it.effectiveReturnPct != null } }
     val resolvedCount = resolvedList.size
     val pendingCount = totalCount - resolvedCount
-    val avgReturnPct = remember(resolvedList) {
+    val winCount = remember(resolvedList) {
+        resolvedList.count { (it.effectiveReturnPct ?: 0.0) > 0.0 }
+    }
+    val winRatePct = if (resolvedCount > 0) {
+        (winCount.toDouble() / resolvedCount.toDouble()) * 100.0
+    } else {
+        null
+    }
+    val avgEdgePct = remember(resolvedList) {
         if (resolvedList.isNotEmpty()) {
-            resolvedList.mapNotNull { it.forwardReturnPct }.average()
+            resolvedList.mapNotNull { it.effectiveReturnPct }.average()
         } else {
             null
         }
@@ -1212,12 +1200,22 @@ private fun OutcomesTabContent(
                         OutcomeStatItem(label = "PENDING", value = "$pendingCount", valueColor = GoldNeutral)
                         OutcomeStatItem(label = "RESOLVED", value = "$resolvedCount", valueColor = AccentBlue)
                         OutcomeStatItem(
-                            label = "AVG FWD",
-                            value = avgReturnPct?.let { TelemetryFormat.signedPct(it, 2) } ?: "--",
+                            label = "WIN RATE",
+                            value = winRatePct?.let { "%.1f%%".format(Locale.US, it) } ?: "--",
                             valueColor = when {
-                                avgReturnPct == null -> GrayText
-                                avgReturnPct >= 0.0 -> GreenPositive
+                                winRatePct == null -> GrayText
+                                winRatePct >= 50.0 -> GreenPositive
                                 else -> CoralNegative
+                            }
+                        )
+                        OutcomeStatItem(
+                            label = "AVG EDGE",
+                            value = avgEdgePct?.let { TelemetryFormat.signedPct(it, 2) } ?: "--",
+                            valueColor = when {
+                                avgEdgePct == null -> GrayText
+                                avgEdgePct > 0.0 -> GreenPositive
+                                avgEdgePct < 0.0 -> CoralNegative
+                                else -> GrayText
                             }
                         )
                     }
@@ -1319,12 +1317,15 @@ private fun OutcomesTabContent(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OutcomeCard(outcome: TrackedOutcomeEvent) {
-    val retPct = outcome.forwardReturnPct
-    val isResolved = outcome.isResolved && retPct != null
+    val rawRetPct = outcome.forwardReturnPct
+    val effectiveRetPct = outcome.effectiveReturnPct
+    val isResolved = outcome.isResolved && rawRetPct != null && effectiveRetPct != null
     val statusColor = when {
         !isResolved -> GoldNeutral
-        retPct >= 0.0 -> GreenPositive
-        else -> CoralNegative
+        outcome.expectedSide == null -> CyanAbsorption
+        effectiveRetPct > 0.0 -> GreenPositive
+        effectiveRetPct < 0.0 -> CoralNegative
+        else -> GrayText
     }
 
     Surface(
@@ -1370,10 +1371,11 @@ private fun OutcomeCard(outcome: TrackedOutcomeEvent) {
                     shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, statusColor.copy(alpha = 0.6f))
                 ) {
-                    val badgeText = if (isResolved) {
-                        TelemetryFormat.signedPct(retPct, 2)
-                    } else {
-                        "PENDING (+${outcome.trackOutcomeMinutes}m)"
+                    val badgeText = when {
+                        !isResolved -> "PENDING (+${outcome.trackOutcomeMinutes}m)"
+                        outcome.expectedSide != null ->
+                            "${outcome.expectedSide} ${TelemetryFormat.signedPct(effectiveRetPct, 2)}"
+                        else -> "RAW ${TelemetryFormat.signedPct(rawRetPct, 2)}"
                     }
                     Text(
                         text = badgeText,
@@ -1593,7 +1595,7 @@ private fun formatActionBadge(action: RuleAction): Pair<String, Color> = when (a
     is RecordEventAction -> "RECORD ${action.includeHistoryScans}b" to CyanAbsorption
     is TagEventAction -> "TAG +${action.trackOutcomeMinutes}m" to GoldNeutral
     is AlertAction -> "ALERT" to EmeraldBull
-    is PaperBotAction -> "PAPER BOT ${action.maxLeverage}x" to AccentBlue
+    is PaperBotAction -> "PAPER BOT ${action.side} ${action.maxLeverage}x" to AccentBlue
 }
 
 private fun formatEventTimestamp(timestampMs: Long): String {

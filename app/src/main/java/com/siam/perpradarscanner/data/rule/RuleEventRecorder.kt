@@ -78,11 +78,18 @@ data class TrackedOutcomeEvent(
     val trackOutcomeMinutes: Int,
     val targetAtMs: Long,
     val triggerFeatures: RecordedScanPoint,
+    val expectedSide: String? = null,
+    val flowRegime: String = "",
     val resolvedPrice: Double? = null,
     val forwardReturnPct: Double? = null,
     val resolvedAtMs: Long? = null,
     val isResolved: Boolean = false
-)
+) {
+    val effectiveReturnPct: Double?
+        get() = forwardReturnPct?.let {
+            if (expectedSide.equals("SHORT", ignoreCase = true)) -it else it
+        }
+}
 
 @Serializable
 private data class RuleEventsArchive(
@@ -181,6 +188,7 @@ class RuleEventRecorder(private val storageFile: File) {
         val minutes = action.trackOutcomeMinutes.coerceAtLeast(1)
         val targetAt = triggeredAt + minutes * 60_000L
 
+        val snapshot = RecordedScanPoint.fromRow(currentRow)
         val tracked = TrackedOutcomeEvent(
             id = "out_${triggeredAt}_${idCounter.getAndIncrement()}",
             ruleId = rule.id,
@@ -192,7 +200,9 @@ class RuleEventRecorder(private val storageFile: File) {
             entryPrice = currentRow.livePrice,
             trackOutcomeMinutes = minutes,
             targetAtMs = targetAt,
-            triggerFeatures = RecordedScanPoint.fromRow(currentRow)
+            triggerFeatures = snapshot,
+            expectedSide = inferExpectedSide(rule = rule, tag = action.tag),
+            flowRegime = snapshot.flowRegime
         )
 
         val updated = (listOf(tracked) + _trackedOutcomes.value).take(MAX_TRACKED_OUTCOMES)
@@ -247,10 +257,11 @@ class RuleEventRecorder(private val storageFile: File) {
             "id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes," +
                 "targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct," +
                 "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio," +
-                "volScale,change24hPct,confirmedStage,oiRegime,flowRegime"
+                "volScale,change24hPct,confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct"
         )
         for (item in _trackedOutcomes.value) {
             val f = item.triggerFeatures
+            val resolvedFlowRegime = item.flowRegime.ifBlank { f.flowRegime }
             sb.append(csvCell(item.id)).append(',')
             sb.append(csvCell(item.ruleId)).append(',')
             sb.append(csvCell(item.ruleName)).append(',')
@@ -276,10 +287,31 @@ class RuleEventRecorder(private val storageFile: File) {
             sb.append("%.4f".format(Locale.US, f.change24hPct)).append(',')
             sb.append(csvCell(f.confirmedStage)).append(',')
             sb.append(csvCell(f.oiRegime)).append(',')
-            sb.append(csvCell(f.flowRegime))
+            sb.append(csvCell(resolvedFlowRegime)).append(',')
+            sb.append(csvCell(item.expectedSide ?: "")).append(',')
+            sb.append(item.effectiveReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "")
             sb.appendLine()
         }
         sb.toString()
+    }
+
+    private fun inferExpectedSide(rule: TelemetryRule, tag: String): String? {
+        val botSide = rule.actions
+            .filterIsInstance<PaperBotAction>()
+            .firstOrNull()
+            ?.side
+            ?.trim()
+            ?.uppercase(Locale.US)
+        if (botSide == PaperBotEngine.SIDE_LONG || botSide == PaperBotEngine.SIDE_SHORT) {
+            return botSide
+        }
+
+        val combined = "$tag ${rule.name}".uppercase(Locale.US)
+        return when {
+            combined.contains("FADE") || combined.contains("SHORT") -> PaperBotEngine.SIDE_SHORT
+            combined.contains("LONG") || combined.contains("A_PLUS") -> PaperBotEngine.SIDE_LONG
+            else -> null
+        }
     }
 
     private fun persistAtomically() {

@@ -27,6 +27,7 @@ import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.RuleStore
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
+import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -207,11 +208,30 @@ class RuleStoreAndRecorderTest {
         assertTrue(reloaded.rules.value.first { it.id == "preset_oi_squeeze_flip" }.enabled)
         assertEquals("Custom Test", reloaded.rules.value.first { it.id == "custom_1" }.name)
 
-        // Delete & resetDefaults
+        // Built-in rules cannot be deleted, while custom rules are deleted and persisted
+        val builtInRule = TelemetryRule(
+            id = "builtin_guard_test",
+            name = "Built-In Guard",
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(NumericField.TRADE, NumericOp.GTE, 80.0))
+            ),
+            actions = listOf(AlertAction("Built-In"))
+        )
+        reloaded.upsertRule(builtInRule)
+        assertEquals(6, reloaded.rules.value.size)
+
+        reloaded.deleteRule("builtin_guard_test")
+        reloaded.deleteRule("preset_exhaustion_fade")
+        assertEquals(6, reloaded.rules.value.size)
+
         reloaded.deleteRule("custom_1")
-        assertEquals(4, reloaded.rules.value.size)
-        reloaded.resetDefaults()
-        assertFalse(reloaded.rules.value.first { it.id == "preset_oi_squeeze_flip" }.enabled)
+        assertEquals(5, reloaded.rules.value.size)
+        val afterDelete = RuleStore(file)
+        assertEquals(5, afterDelete.rules.value.size)
+        assertTrue(afterDelete.rules.value.none { it.id == "custom_1" })
+
+        afterDelete.resetDefaults()
+        assertFalse(afterDelete.rules.value.first { it.id == "preset_oi_squeeze_flip" }.enabled)
 
         // Corrupt file falls back cleanly to defaults
         file.writeText("{not valid json", Charsets.UTF_8)
@@ -271,13 +291,123 @@ class RuleStoreAndRecorderTest {
         assertTrue(reloaded.trackedOutcomes.value.first().isResolved)
         assertNull(reloaded.onLivePriceTick("SOLUSDT", 110.0, nowMs = targetMs + 60_000L).let { if (it == 0) null else it })
 
-        // CSV export contains header, trigger features, entryPrice, resolvedPrice, forwardReturnPct
+        // CSV export contains header, trigger features, entryPrice, resolvedPrice, forwardReturnPct, flowRegime, expectedSide, directionalReturnPct
         val csv = reloaded.exportOutcomesCsv()
         val lines = csv.trim().lines()
         assertEquals(2, lines.size)
         assertTrue(lines[0].startsWith("id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes,targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct,struct,"))
+        assertTrue(lines[0].endsWith(",confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct"))
         assertTrue(lines[1].contains("SOLUSDT"))
         assertTrue(lines[1].contains(",100,105,5.0000,"))
         assertTrue(lines[1].contains(",84,76,78,24,86,"))
+        assertTrue(lines[1].endsWith(",EXPANSIVE BUYING,LONG,5.0000"))
+    }
+
+    @Test
+    fun ruleEventRecorder_invertsShortEffectiveReturn_populatesFlowRegime_andDeserializesLegacyArchive() {
+        val eventsFile = File(tempFolder.root, "directional_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        // 1) SHORT paper-bot rule (preset_distribution_fade_sniper)
+        val shortSniper = RuleStore.defaultPresets().first { it.id == "preset_distribution_fade_sniper" }
+        val shortRow = sampleRow(symbol = "ETHUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L).let {
+            it.copy(card7 = it.card7.copy(activeRegime = "ASK ABSORPTION"))
+        }
+        val shortOutcome = recorder.registerOutcomeTag(
+            rule = shortSniper,
+            action = TagEventAction(tag = "DIST_FADE_SNIPER", trackOutcomeMinutes = 15),
+            currentRow = shortRow
+        )
+        assertNotNull(shortOutcome)
+        assertEquals("SHORT", shortOutcome?.expectedSide)
+        assertEquals("ASK ABSORPTION", shortOutcome?.flowRegime)
+
+        // Price squeezes +5.69% against the short -> raw forwardReturnPct = +5.69, effectiveReturnPct = -5.69
+        val targetMs = 1_000_000L + 15 * 60_000L
+        assertEquals(1, recorder.onLivePriceTick("ETHUSDT", 105.69, nowMs = targetMs))
+        val resolvedShort = recorder.trackedOutcomes.value.first { it.symbol == "ETHUSDT" }
+        assertEquals(5.69, resolvedShort.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(-5.69, resolvedShort.effectiveReturnPct ?: 0.0, 1e-6)
+
+        // 2) Tag-inferred SHORT (*FADE*) without PaperBotAction & neutral tag (null expectedSide)
+        val fadeRule = RuleStore.defaultPresets().first { it.id == "preset_exhaustion_fade" }
+        val neutralRule = RuleStore.defaultPresets().first { it.id == "preset_oi_squeeze_flip" }
+        val btcRow = sampleRow(symbol = "BTCUSDT", livePrice = 200.0, updatedAtMs = 2_000_000L)
+        val xrpRow = sampleRow(symbol = "XRPUSDT", livePrice = 100.0, updatedAtMs = 2_000_000L)
+
+        val fadeOutcome = recorder.registerOutcomeTag(fadeRule, TagEventAction("EXHAUSTION_FADE", 10), btcRow)
+        val neutralOutcome = recorder.registerOutcomeTag(neutralRule, TagEventAction("OI_SQUEEZE_FLIP", 10), xrpRow)
+        assertEquals("SHORT", fadeOutcome?.expectedSide)
+        assertNull(neutralOutcome?.expectedSide)
+
+        assertEquals(1, recorder.onLivePriceTick("BTCUSDT", 190.0, nowMs = 2_000_000L + 10 * 60_000L))
+        assertEquals(1, recorder.onLivePriceTick("XRPUSDT", 104.0, nowMs = 2_000_000L + 10 * 60_000L))
+
+        val resolvedFade = recorder.trackedOutcomes.value.first { it.symbol == "BTCUSDT" }
+        assertEquals(-5.0, resolvedFade.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(5.0, resolvedFade.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val resolvedNeutral = recorder.trackedOutcomes.value.first { it.symbol == "XRPUSDT" }
+        assertEquals(4.0, resolvedNeutral.forwardReturnPct ?: 0.0, 1e-6)
+        assertEquals(4.0, resolvedNeutral.effectiveReturnPct ?: 0.0, 1e-6)
+
+        val csvLines = recorder.exportOutcomesCsv().trim().lines()
+        assertEquals(4, csvLines.size)
+        val ethCsvLine = csvLines.first { it.contains("ETHUSDT") }
+        assertTrue(ethCsvLine.contains(",100,105.69,5.6900,"))
+        assertTrue(ethCsvLine.endsWith(",ASK ABSORPTION,SHORT,-5.6900"))
+
+        val xrpCsvLine = csvLines.first { it.contains("XRPUSDT") }
+        assertTrue(xrpCsvLine.endsWith(",EXPANSIVE BUYING,,4.0000"))
+
+        // 3) Legacy JSON archive without expectedSide or flowRegime deserializes cleanly
+        val legacyJson = """
+            {
+              "recordedEvents": [],
+              "trackedOutcomes": [
+                {
+                  "id": "legacy_1",
+                  "ruleId": "preset_aplus_harvester",
+                  "ruleName": "A+ Setup Outcome Harvester",
+                  "tag": "A_PLUS_SETUP",
+                  "symbol": "DOGEUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 1000000,
+                  "entryPrice": 0.2,
+                  "trackOutcomeMinutes": 30,
+                  "targetAtMs": 2800000,
+                  "triggerFeatures": {
+                    "timestampMs": 1000000,
+                    "livePrice": 0.2,
+                    "struct": 82,
+                    "tact": 74,
+                    "inv": 75,
+                    "crowd": 25,
+                    "trade": 80,
+                    "oiDeltaPct": 1.1,
+                    "oi20bPct": 2.2,
+                    "effortRatio": 1.4,
+                    "volScale": 1.0,
+                    "change24hPct": 8.0,
+                    "confirmedStage": "EARLY BULL",
+                    "oiRegime": "NEW LONGS",
+                    "flowRegime": "THIN-ASK DRIFT"
+                  },
+                  "resolvedPrice": 0.21,
+                  "forwardReturnPct": 5.0,
+                  "resolvedAtMs": 2800000,
+                  "isResolved": true
+                }
+              ]
+            }
+        """.trimIndent()
+        val legacyFile = File(tempFolder.root, "legacy_events.json")
+        legacyFile.writeText(legacyJson, Charsets.UTF_8)
+        val legacyRecorder = RuleEventRecorder(legacyFile)
+        val legacyOutcome: TrackedOutcomeEvent = legacyRecorder.trackedOutcomes.value.single()
+        assertNull(legacyOutcome.expectedSide)
+        assertEquals("", legacyOutcome.flowRegime)
+        assertEquals(5.0, legacyOutcome.effectiveReturnPct ?: 0.0, 1e-6)
+        assertTrue(legacyRecorder.exportOutcomesCsv().trim().lines()[1].endsWith(",THIN-ASK DRIFT,,5.0000"))
     }
 }

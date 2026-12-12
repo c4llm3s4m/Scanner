@@ -1,37 +1,16 @@
 package com.siam.perpradarscanner.data.rule
 
-import android.content.ContentResolver
 import android.content.Context
-import android.net.Uri
-import android.provider.OpenableColumns
-import com.google.ai.edge.litertlm.Backend
-import com.google.ai.edge.litertlm.Content
-import com.google.ai.edge.litertlm.Contents
-import com.google.ai.edge.litertlm.ConversationConfig
-import com.google.ai.edge.litertlm.Engine
-import com.google.ai.edge.litertlm.EngineConfig
-import com.google.ai.edge.litertlm.SamplerConfig
 import com.siam.perpradarscanner.data.model.Timeframe
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
-import java.io.File
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.Locale
-import java.util.concurrent.Executors
 
 enum class CompilerBackendMode(val label: String) {
-    LITERT_LM("LITERT-LM"),
-    DETERMINISTIC_FALLBACK("FALLBACK")
+    DETERMINISTIC_FALLBACK("DETERMINISTIC")
 }
 
 sealed interface RuleCompileResult {
@@ -48,31 +27,14 @@ sealed interface RuleCompileResult {
 }
 
 data class RuleCompilerStatus(
-    val isModelInstalled: Boolean,
-    val modelFileName: String?,
     val isCompiling: Boolean = false,
     val lastError: String? = null
 )
 
-class LiteRtRuleCompiler(
-    private val modelsDir: File,
-    private val cacheDir: File? = null,
-    private val contentResolver: ContentResolver? = null
-) {
+class LiteRtRuleCompiler() {
 
-    constructor(context: Context) : this(
-        modelsDir = File(context.filesDir, MODELS_DIR_NAME),
-        cacheDir = context.cacheDir,
-        contentResolver = context.contentResolver
-    )
-
-    private val engineExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "LiteRtRuleCompilerThread").apply { isDaemon = true }
-    }
-    private val engineDispatcher = engineExecutor.asCoroutineDispatcher()
-    private val engineMutex = Mutex()
-    private var loadedEngine: Engine? = null
-    private var loadedModelPath: String? = null
+    @Suppress("UNUSED_PARAMETER")
+    constructor(context: Context) : this()
 
     private val prettyRuleJson = Json {
         ignoreUnknownKeys = true
@@ -81,135 +43,16 @@ class LiteRtRuleCompiler(
         classDiscriminator = "type"
     }
 
-    private val _status = MutableStateFlow(discoverModelStatus())
+    private val _status = MutableStateFlow(RuleCompilerStatus())
     val status: StateFlow<RuleCompilerStatus> = _status.asStateFlow()
-
-    private fun discoverModelFile(): File? {
-        if (!modelsDir.exists() || !modelsDir.isDirectory) return null
-        return modelsDir.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(MODEL_EXTENSION, ignoreCase = true) && it.length() > 0L }
-            ?.maxByOrNull { it.lastModified() }
-    }
-
-    private fun discoverModelStatus(lastError: String? = null): RuleCompilerStatus {
-        val model = discoverModelFile()
-        return RuleCompilerStatus(
-            isModelInstalled = model != null,
-            modelFileName = model?.name,
-            isCompiling = false,
-            lastError = lastError
-        )
-    }
-
-    suspend fun importModelFromUri(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val resolver = contentResolver
-                ?: throw IllegalStateException("ContentResolver is unavailable in this environment.")
-
-            if (!modelsDir.exists()) {
-                modelsDir.mkdirs()
-            }
-
-            val rawName = queryDisplayName(resolver, uri)
-                ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
-                ?.takeIf { it.isNotBlank() }
-                ?: "rule_model_${System.currentTimeMillis()}$MODEL_EXTENSION"
-
-            val targetName = if (rawName.endsWith(MODEL_EXTENSION, ignoreCase = true)) {
-                rawName
-            } else {
-                "$rawName$MODEL_EXTENSION"
-            }
-
-            val tmpFile = File(modelsDir, "$targetName.tmp")
-            val targetFile = File(modelsDir, targetName)
-
-            val bytesCopied = resolver.openInputStream(uri)?.use { input ->
-                tmpFile.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            } ?: throw IllegalArgumentException("Unable to open selected .litertlm file.")
-
-            if (bytesCopied <= 0L) {
-                tmpFile.delete()
-                throw IllegalArgumentException("Selected .litertlm file is empty.")
-            }
-
-            modelsDir.listFiles()
-                ?.filter {
-                    it.isFile &&
-                        it.name.endsWith(MODEL_EXTENSION, ignoreCase = true) &&
-                        it.absolutePath != targetFile.absolutePath
-                }
-                ?.forEach { it.delete() }
-
-            try {
-                Files.move(
-                    tmpFile.toPath(),
-                    targetFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE
-                )
-            } catch (_: Throwable) {
-                Files.move(
-                    tmpFile.toPath(),
-                    targetFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            }
-
-            releaseEngineOnOwnerThread()
-            _status.value = RuleCompilerStatus(
-                isModelInstalled = true,
-                modelFileName = targetFile.name,
-                isCompiling = false,
-                lastError = null
-            )
-            targetFile.name
-        }.onFailure { err ->
-            _status.update {
-                it.copy(
-                    isCompiling = false,
-                    lastError = err.message ?: "Failed to import .litertlm model."
-                )
-            }
-        }
-    }
-
-    private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
-        return runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (col >= 0 && cursor.moveToFirst()) cursor.getString(col) else null
-            }
-        }.getOrNull()
-    }
 
     fun clearLastError() {
         _status.update { it.copy(lastError = null) }
     }
 
-    fun buildSystemPrompt(): String = buildString {
-        appendLine("Output 1 TelemetryRule JSON only. No prose/markdown.")
-        appendLine("timeframeFilter: null,1m,5m,15m,30m,1h,4h,1D")
-        appendLine("NumericField: ${NumericField.entries.joinToString(",") { it.name }}")
-        appendLine("NumericOp: ${NumericOp.entries.joinToString(",") { it.name }}")
-        appendLine("EnumField: ${EnumField.entries.joinToString(",") { it.name }}")
-        appendLine("EnumOp: ${EnumOp.entries.joinToString(",") { it.name }}")
-        appendLine("CONFIRMED_STAGE: EARLY BULL,ESTABLISHED BULL,LATE-STAGE BULL,BULL EXHAUSTION,DISTRIBUTION,EARLY / ESTABLISHED BEAR,LATE-STAGE BEAR / SQUEEZE RISK")
-        appendLine("BEAR_SUB_STAGE: NONE,EARLY_BEAR,ESTABLISHED_BEAR")
-        appendLine("OI_REGIME: NEW LONGS,NEW SHORTS,LONG EXIT,SHORT EXIT,NEUTRAL")
-        appendLine("FLOW_REGIME: EXPANSIVE BUYING,THIN-ASK DRIFT,BID ABSORPTION,SHORT TRAP,EXPANSIVE SELLING,THIN-BID DROP,ASK ABSORPTION,LONG TRAP")
-        appendLine("BooleanField: ${BooleanField.entries.joinToString(",") { it.name }}")
-        appendLine("BooleanOp: ${BooleanOp.entries.joinToString(",") { it.name }}")
-        appendLine("Actions: alert(title,priority:NORMAL|HIGH),record_event(tag,includeHistoryScans),tag_event(tag,trackOutcomeMinutes),paper_bot(side:LONG|SHORT,maxLeverage <= 5,stopLossPct:0.5..10.0,takeProfitPct >= 0.1,positionRiskPct <= 1.0,isolatedMarginOnly=true)")
-        appendLine("Example:")
-        append("""{"id":"dist_fade","name":"Dist Fade","enabled":true,"timeframeFilter":null,"cooldownScans":3,"conditions":{"all":[{"type":"enum","field":"CONFIRMED_STAGE","op":"EQ","value":"DISTRIBUTION"},{"type":"boolean","field":"IS_DEAD_MARKET","op":"IS","value":false},{"type":"numeric","field":"CROWD","op":"GTE","value":50.0}]},"actions":[{"type":"paper_bot","side":"SHORT","maxLeverage":3,"stopLossPct":2.0,"takeProfitPct":3.0,"positionRiskPct":1.0,"isolatedMarginOnly":true}]}""")
-    }
-
     fun parseAndValidateRuleJson(
         rawOutput: String,
-        backend: CompilerBackendMode = CompilerBackendMode.LITERT_LM
+        backend: CompilerBackendMode = CompilerBackendMode.DETERMINISTIC_FALLBACK
     ): RuleCompileResult {
         val candidate = extractJsonPayload(rawOutput)
             ?: return RuleCompileResult.Failure(
@@ -273,7 +116,7 @@ class LiteRtRuleCompiler(
         )
     }
 
-    suspend fun compilePrompt(prompt: String): RuleCompileResult {
+    fun compilePrompt(prompt: String): RuleCompileResult {
         val trimmed = prompt.trim()
         if (trimmed.isEmpty()) {
             val err = "Enter a natural-language trading rule prompt first."
@@ -282,139 +125,10 @@ class LiteRtRuleCompiler(
         }
 
         _status.update { it.copy(isCompiling = true, lastError = null) }
-
-        val modelFile = discoverModelFile()
-        if (modelFile == null) {
-            val fallback = compileDeterministicFallback(trimmed)
-            val err = (fallback as? RuleCompileResult.Failure)?.reason
-            _status.update { it.copy(isModelInstalled = false, modelFileName = null, isCompiling = false, lastError = err) }
-            return fallback
-        }
-
-        val litertOutcome = runLiteRtInference(modelFile, trimmed)
-        val finalResult = when (litertOutcome) {
-            is RuleCompileResult.Success -> {
-                _status.update {
-                    it.copy(
-                        isModelInstalled = true,
-                        modelFileName = modelFile.name,
-                        isCompiling = false,
-                        lastError = null
-                    )
-                }
-                litertOutcome
-            }
-            is RuleCompileResult.Failure -> {
-                val fallback = compileDeterministicFallback(trimmed)
-                val note = "LiteRT-LM fallback (${litertOutcome.reason})"
-                _status.update {
-                    it.copy(
-                        isModelInstalled = true,
-                        modelFileName = modelFile.name,
-                        isCompiling = false,
-                        lastError = if (fallback is RuleCompileResult.Failure) fallback.reason else note
-                    )
-                }
-                fallback
-            }
-        }
-        return finalResult
-    }
-
-    private suspend fun runLiteRtInference(
-        modelFile: File,
-        userPrompt: String
-    ): RuleCompileResult = withContext(engineDispatcher) {
-        engineMutex.withLock {
-            try {
-                val engine = ensureEngineInitializedLocked(modelFile)
-                val config = ConversationConfig(
-                    systemInstruction = Contents.of(buildSystemPrompt()),
-                    samplerConfig = SamplerConfig(
-                        topK = 20,
-                        topP = 0.9,
-                        temperature = 0.1
-                    ),
-                    maxOutputToken = 384
-                )
-                val rawResponse = engine.createConversation(config).use { conversation ->
-                    val responseMessage = conversation.sendMessage(userPrompt)
-                    val textParts = responseMessage.contents.contents
-                        .filterIsInstance<Content.Text>()
-                        .joinToString(separator = "") { it.text }
-                    textParts.ifBlank { responseMessage.toString() }
-                }
-                parseAndValidateRuleJson(rawResponse, CompilerBackendMode.LITERT_LM)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                RuleCompileResult.Failure(
-                    reason = t.message ?: "LiteRT-LM inference failed."
-                )
-            }
-        }
-    }
-
-    private fun ensureEngineInitializedLocked(modelFile: File): Engine {
-        val currentEngine = loadedEngine
-        if (currentEngine != null && loadedModelPath == modelFile.absolutePath && currentEngine.isInitialized()) {
-            return currentEngine
-        }
-
-        closeLoadedEngineLocked()
-
-        val cachePath = cacheDir?.absolutePath
-        val gpuEngine = runCatching {
-            val candidate = Engine(
-                EngineConfig(
-                    modelPath = modelFile.absolutePath,
-                    backend = Backend.GPU(),
-                    cacheDir = cachePath
-                )
-            )
-            candidate.initialize()
-            candidate
-        }.getOrNull()
-
-        val initialized = gpuEngine ?: run {
-            val cpuCandidate = Engine(
-                EngineConfig(
-                    modelPath = modelFile.absolutePath,
-                    backend = Backend.CPU(),
-                    cacheDir = cachePath
-                )
-            )
-            cpuCandidate.initialize()
-            cpuCandidate
-        }
-
-        loadedEngine = initialized
-        loadedModelPath = modelFile.absolutePath
-        return initialized
-    }
-
-    private fun closeLoadedEngineLocked() {
-        val existing = loadedEngine
-        loadedEngine = null
-        loadedModelPath = null
-        if (existing != null) {
-            runCatching { existing.close() }
-        }
-    }
-
-    private suspend fun releaseEngineOnOwnerThread() {
-        withContext(engineDispatcher) {
-            engineMutex.withLock {
-                closeLoadedEngineLocked()
-            }
-        }
-    }
-
-    fun release() {
-        engineExecutor.execute {
-            closeLoadedEngineLocked()
-            engineExecutor.shutdown()
-        }
+        val result = compileDeterministicFallback(trimmed)
+        val err = (result as? RuleCompileResult.Failure)?.reason
+        _status.update { it.copy(isCompiling = false, lastError = err) }
+        return result
     }
 
     fun compileDeterministicFallback(prompt: String): RuleCompileResult {
@@ -737,10 +451,5 @@ class LiteRtRuleCompiler(
         val endIdx = unfenced.lastIndexOf(endChar)
         if (endIdx <= startIdx) return null
         return unfenced.substring(startIdx, endIdx + 1).trim()
-    }
-
-    companion object {
-        const val MODELS_DIR_NAME = "models"
-        const val MODEL_EXTENSION = ".litertlm"
     }
 }
