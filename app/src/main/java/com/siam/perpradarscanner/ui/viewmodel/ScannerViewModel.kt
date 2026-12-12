@@ -1210,11 +1210,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         ruleStore.upsertRule(draft.rule)
         _compiledDraftRule.value = null
         _compilerError.value = null
+        ruleCompiler.clearLastError()
     }
 
     fun discardCompiledRule() {
         _compiledDraftRule.value = null
         _compilerError.value = null
+        ruleCompiler.clearLastError()
     }
 
     fun importLiteRtModel(uri: Uri) {

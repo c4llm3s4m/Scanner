@@ -185,8 +185,9 @@ class LiteRtRuleCompilerTest {
         assertFalse(compiler.status.value.isModelInstalled)
         assertFalse(compiler.status.value.isCompiling)
 
-        // System prompt documents schema & limits without angle-bracket placeholders
+        // System prompt documents schema & limits concisely for ekv1280 without angle-bracket placeholders
         val sysPrompt = compiler.buildSystemPrompt()
+        assertTrue("Expected sysPrompt.length < 2200, was ${sysPrompt.length}", sysPrompt.length < 2200)
         assertTrue(sysPrompt.contains("TelemetryRule"))
         assertTrue(sysPrompt.contains("paper_bot"))
         assertTrue(sysPrompt.contains("maxLeverage <= 5"))
@@ -195,5 +196,15 @@ class LiteRtRuleCompilerTest {
         assertFalse(sysPrompt.contains("<NumericField>"))
         assertFalse(sysPrompt.contains("<EnumField>"))
         assertFalse(sysPrompt.contains("<BooleanField>"))
+    }
+
+    @Test
+    fun compilePromptEmptySetsLastErrorAndClearLastErrorResetsIt() = runTest {
+        val res = compiler.compilePrompt("   ")
+        assertTrue(res is RuleCompileResult.Failure)
+        assertFalse(compiler.status.value.lastError.isNullOrBlank())
+
+        compiler.clearLastError()
+        assertEquals(null, compiler.status.value.lastError)
     }
 }

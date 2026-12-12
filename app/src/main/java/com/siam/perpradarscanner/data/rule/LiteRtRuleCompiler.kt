@@ -185,33 +185,26 @@ class LiteRtRuleCompiler(
         }.getOrNull()
     }
 
+    fun clearLastError() {
+        _status.update { it.copy(lastError = null) }
+    }
+
     fun buildSystemPrompt(): String = buildString {
-        appendLine("You are PerpRadarScanner's JSON Rule Compiler.")
-        appendLine("Output ONLY one valid TelemetryRule JSON object using exact enum names from the lists below. Never output prose, markdown fences, or placeholder names.")
-        appendLine()
-        appendLine("Allowed enum values:")
-        appendLine("- timeframeFilter: null, \"1m\", \"5m\", \"15m\", \"30m\", \"1h\", \"4h\", \"1D\"")
-        appendLine("- NumericField: ${NumericField.entries.joinToString(", ") { it.name }}")
-        appendLine("- NumericOp: ${NumericOp.entries.joinToString(", ") { it.name }}")
-        appendLine("- EnumField: ${EnumField.entries.joinToString(", ") { it.name }}")
-        appendLine("- EnumOp: ${EnumOp.entries.joinToString(", ") { it.name }}")
-        appendLine("- CONFIRMED_STAGE values: \"EARLY BULL\", \"ESTABLISHED BULL\", \"LATE-STAGE BULL\", \"BULL EXHAUSTION\", \"DISTRIBUTION\", \"EARLY / ESTABLISHED BEAR\", \"LATE-STAGE BEAR / SQUEEZE RISK\"")
-        appendLine("- BEAR_SUB_STAGE values: \"NONE\", \"EARLY_BEAR\", \"ESTABLISHED_BEAR\"")
-        appendLine("- OI_REGIME values: \"NEW LONGS\", \"NEW SHORTS\", \"LONG EXIT\", \"SHORT EXIT\", \"NEUTRAL\"")
-        appendLine("- FLOW_REGIME values: \"EXPANSIVE BUYING\", \"THIN-ASK DRIFT\", \"BID ABSORPTION\", \"SHORT TRAP\", \"EXPANSIVE SELLING\", \"THIN-BID DROP\", \"ASK ABSORPTION\", \"LONG TRAP\"")
-        appendLine("- BooleanField: ${BooleanField.entries.joinToString(", ") { it.name }}")
-        appendLine("- BooleanOp: ${BooleanOp.entries.joinToString(", ") { it.name }}")
-        appendLine("- RuleAction types: \"alert\" (title, priority: NORMAL or HIGH), \"record_event\" (tag, includeHistoryScans), \"tag_event\" (tag, trackOutcomeMinutes), \"paper_bot\" (side: LONG or SHORT, maxLeverage <= 5, stopLossPct in 0.5..10.0, takeProfitPct >= 0.1, positionRiskPct <= 1.0, isolatedMarginOnly: true)")
-        appendLine()
-        appendLine("Example 1 (A+ Long Paper Bot):")
-        appendLine("Prompt: Long 3x on 15m when A+ long, trade >= 75, crowd <= 35, SL 1.5%, TP 4%, alert")
-        appendLine("JSON:")
-        appendLine("""{"id":"custom_aplus_long","name":"A+ Long 3x Bot","enabled":true,"timeframeFilter":"15m","cooldownScans":3,"conditions":{"all":[{"type":"boolean","field":"IS_A_PLUS_LONG","op":"IS","value":true},{"type":"numeric","field":"TRADE","op":"GTE","value":75.0},{"type":"numeric","field":"CROWD","op":"LTE","value":35.0}]},"actions":[{"type":"paper_bot","side":"LONG","maxLeverage":3,"stopLossPct":1.5,"takeProfitPct":4.0,"positionRiskPct":1.0,"isolatedMarginOnly":true},{"type":"alert","title":"A+ Long 3x Bot","priority":"HIGH"}]}""")
-        appendLine()
-        appendLine("Example 2 (DISTRIBUTION Short Paper Bot):")
-        appendLine("Prompt: Short 3x when DISTRIBUTION, not dead market, trade >= 30, 24h change >= 18%, crowd >= 50, OI became LONG EXIT, SL 2%, TP 3%, record 10b")
-        appendLine("JSON:")
-        appendLine("""{"id":"custom_dist_fade","name":"DISTRIBUTION SHORT 3x Bot","enabled":true,"timeframeFilter":null,"cooldownScans":4,"conditions":{"all":[{"type":"enum","field":"CONFIRMED_STAGE","op":"EQ","value":"DISTRIBUTION"},{"type":"boolean","field":"IS_DEAD_MARKET","op":"IS","value":false},{"type":"numeric","field":"TRADE","op":"GTE","value":30.0},{"type":"numeric","field":"CHANGE_24H_PCT","op":"GTE","value":18.0},{"type":"numeric","field":"CROWD","op":"GTE","value":50.0},{"type":"enum","field":"OI_REGIME","op":"BECAME","value":"LONG EXIT","lookbackScans":1}]},"actions":[{"type":"paper_bot","side":"SHORT","maxLeverage":3,"stopLossPct":2.0,"takeProfitPct":3.0,"positionRiskPct":1.0,"isolatedMarginOnly":true},{"type":"record_event","tag":"DISTRIBUTION_FADE","includeHistoryScans":10}]}""")
+        appendLine("Output ONLY 1 valid TelemetryRule JSON object using exact enums below. No prose, markdown, or placeholders.")
+        appendLine("timeframeFilter: null, 1m, 5m, 15m, 30m, 1h, 4h, 1D")
+        appendLine("NumericField: ${NumericField.entries.joinToString(",") { it.name }}")
+        appendLine("NumericOp: ${NumericOp.entries.joinToString(",") { it.name }}")
+        appendLine("EnumField: ${EnumField.entries.joinToString(",") { it.name }}")
+        appendLine("EnumOp: ${EnumOp.entries.joinToString(",") { it.name }}")
+        appendLine("CONFIRMED_STAGE: \"EARLY BULL\",\"ESTABLISHED BULL\",\"LATE-STAGE BULL\",\"BULL EXHAUSTION\",\"DISTRIBUTION\",\"EARLY / ESTABLISHED BEAR\",\"LATE-STAGE BEAR / SQUEEZE RISK\"")
+        appendLine("BEAR_SUB_STAGE: \"NONE\",\"EARLY_BEAR\",\"ESTABLISHED_BEAR\"")
+        appendLine("OI_REGIME: \"NEW LONGS\",\"NEW SHORTS\",\"LONG EXIT\",\"SHORT EXIT\",\"NEUTRAL\"")
+        appendLine("FLOW_REGIME: \"EXPANSIVE BUYING\",\"THIN-ASK DRIFT\",\"BID ABSORPTION\",\"SHORT TRAP\",\"EXPANSIVE SELLING\",\"THIN-BID DROP\",\"ASK ABSORPTION\",\"LONG TRAP\"")
+        appendLine("BooleanField: ${BooleanField.entries.joinToString(",") { it.name }}")
+        appendLine("BooleanOp: ${BooleanOp.entries.joinToString(",") { it.name }}")
+        appendLine("Actions: alert(title,priority:NORMAL|HIGH), record_event(tag,includeHistoryScans), tag_event(tag,trackOutcomeMinutes), paper_bot(side:LONG|SHORT,maxLeverage <= 5,stopLossPct 0.5..10.0,takeProfitPct >= 0.1,positionRiskPct <= 1.0,isolatedMarginOnly:true)")
+        appendLine("Example:")
+        append("""{"id":"dist_fade","name":"DISTRIBUTION Fade","enabled":true,"timeframeFilter":null,"cooldownScans":3,"conditions":{"all":[{"type":"enum","field":"CONFIRMED_STAGE","op":"EQ","value":"DISTRIBUTION"},{"type":"boolean","field":"IS_DEAD_MARKET","op":"IS","value":false},{"type":"numeric","field":"CROWD","op":"GTE","value":50.0}]},"actions":[{"type":"paper_bot","side":"SHORT","maxLeverage":3,"stopLossPct":2.0,"takeProfitPct":3.0,"positionRiskPct":1.0,"isolatedMarginOnly":true}]}""")
     }
 
     fun parseAndValidateRuleJson(
@@ -341,7 +334,8 @@ class LiteRtRuleCompiler(
                         topK = 20,
                         topP = 0.9,
                         temperature = 0.1
-                    )
+                    ),
+                    maxOutputToken = 384
                 )
                 val rawResponse = engine.createConversation(config).use { conversation ->
                     val responseMessage = conversation.sendMessage(userPrompt)
