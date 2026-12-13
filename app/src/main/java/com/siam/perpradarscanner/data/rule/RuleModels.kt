@@ -108,7 +108,13 @@ private data class PaperBotActionSurrogate(
     @SerialName("invalidationThreshold")
     val invalidationThreshold: Int = PaperBotAction.DEFAULT_INVALIDATION_THRESHOLD,
     @SerialName("invalidationConfirmationScans")
-    val invalidationConfirmationScans: Int = PaperBotAction.DEFAULT_INVALIDATION_CONFIRMATION_SCANS
+    val invalidationConfirmationScans: Int = PaperBotAction.DEFAULT_INVALIDATION_CONFIRMATION_SCANS,
+    @SerialName("maxDcaEntries")
+    val maxDcaEntries: Int = PaperBotAction.DEFAULT_MAX_DCA_ENTRIES,
+    @SerialName("minDcaStepPct")
+    val minDcaStepPct: Double = PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT,
+    @SerialName("dcaRiskPct")
+    val dcaRiskPct: Double = PaperBotAction.DEFAULT_DCA_RISK_PCT
 )
 
 object PaperBotActionSerializer : KSerializer<PaperBotAction> {
@@ -126,7 +132,10 @@ object PaperBotActionSerializer : KSerializer<PaperBotAction> {
             exitOnContradictoryFlags = value.exitOnContradictoryFlags,
             exitConditions = value.exitConditions,
             invalidationThreshold = value.invalidationThreshold,
-            invalidationConfirmationScans = value.invalidationConfirmationScans
+            invalidationConfirmationScans = value.invalidationConfirmationScans,
+            maxDcaEntries = value.maxDcaEntries,
+            minDcaStepPct = value.minDcaStepPct,
+            dcaRiskPct = value.dcaRiskPct
         )
         encoder.encodeSerializableValue(PaperBotActionSurrogate.serializer(), surrogate)
     }
@@ -142,7 +151,10 @@ object PaperBotActionSerializer : KSerializer<PaperBotAction> {
             exitOnContradictoryFlags = surrogate.exitOnContradictoryFlags,
             exitConditions = surrogate.exitConditions,
             invalidationThreshold = surrogate.invalidationThreshold,
-            invalidationConfirmationScans = surrogate.invalidationConfirmationScans
+            invalidationConfirmationScans = surrogate.invalidationConfirmationScans,
+            maxDcaEntries = surrogate.maxDcaEntries,
+            minDcaStepPct = surrogate.minDcaStepPct,
+            dcaRiskPct = surrogate.dcaRiskPct
         )
     }
 }
@@ -158,7 +170,10 @@ class PaperBotAction(
     val exitOnContradictoryFlags: Boolean = true,
     val exitConditions: ConditionGroup? = null,
     invalidationThreshold: Int = DEFAULT_INVALIDATION_THRESHOLD,
-    invalidationConfirmationScans: Int = DEFAULT_INVALIDATION_CONFIRMATION_SCANS
+    invalidationConfirmationScans: Int = DEFAULT_INVALIDATION_CONFIRMATION_SCANS,
+    maxDcaEntries: Int = DEFAULT_MAX_DCA_ENTRIES,
+    minDcaStepPct: Double = DEFAULT_MIN_DCA_STEP_PCT,
+    dcaRiskPct: Double = DEFAULT_DCA_RISK_PCT
 ) : RuleAction {
     val side: String = side.trim().uppercase()
     val maxLeverage: Int = maxLeverage.coerceIn(1, MAX_LEVERAGE)
@@ -168,6 +183,11 @@ class PaperBotAction(
     val isolatedMarginOnly: Boolean = true
     val invalidationThreshold: Int = invalidationThreshold.coerceAtLeast(1)
     val invalidationConfirmationScans: Int = invalidationConfirmationScans.coerceAtLeast(1)
+    val maxDcaEntries: Int = maxDcaEntries.coerceIn(MIN_DCA_ENTRIES, MAX_DCA_ENTRIES)
+    val minDcaStepPct: Double = (if (minDcaStepPct.isFinite()) minDcaStepPct else DEFAULT_MIN_DCA_STEP_PCT)
+        .coerceIn(MIN_DCA_STEP_PCT, MAX_DCA_STEP_PCT)
+    val dcaRiskPct: Double = (if (dcaRiskPct.isFinite()) dcaRiskPct else DEFAULT_DCA_RISK_PCT)
+        .coerceIn(MIN_POSITION_RISK_PCT, MAX_POSITION_RISK_PCT)
 
     fun copy(
         side: String = this.side,
@@ -178,7 +198,10 @@ class PaperBotAction(
         exitOnContradictoryFlags: Boolean = this.exitOnContradictoryFlags,
         exitConditions: ConditionGroup? = this.exitConditions,
         invalidationThreshold: Int = this.invalidationThreshold,
-        invalidationConfirmationScans: Int = this.invalidationConfirmationScans
+        invalidationConfirmationScans: Int = this.invalidationConfirmationScans,
+        maxDcaEntries: Int = this.maxDcaEntries,
+        minDcaStepPct: Double = this.minDcaStepPct,
+        dcaRiskPct: Double = this.dcaRiskPct
     ): PaperBotAction = PaperBotAction(
         side = side,
         maxLeverage = maxLeverage,
@@ -188,7 +211,10 @@ class PaperBotAction(
         exitOnContradictoryFlags = exitOnContradictoryFlags,
         exitConditions = exitConditions,
         invalidationThreshold = invalidationThreshold,
-        invalidationConfirmationScans = invalidationConfirmationScans
+        invalidationConfirmationScans = invalidationConfirmationScans,
+        maxDcaEntries = maxDcaEntries,
+        minDcaStepPct = minDcaStepPct,
+        dcaRiskPct = dcaRiskPct
     )
 
     override fun equals(other: Any?): Boolean {
@@ -203,7 +229,10 @@ class PaperBotAction(
             exitOnContradictoryFlags == other.exitOnContradictoryFlags &&
             exitConditions == other.exitConditions &&
             invalidationThreshold == other.invalidationThreshold &&
-            invalidationConfirmationScans == other.invalidationConfirmationScans
+            invalidationConfirmationScans == other.invalidationConfirmationScans &&
+            maxDcaEntries == other.maxDcaEntries &&
+            minDcaStepPct == other.minDcaStepPct &&
+            dcaRiskPct == other.dcaRiskPct
     }
 
     override fun hashCode(): Int {
@@ -217,6 +246,9 @@ class PaperBotAction(
         result = 31 * result + (exitConditions?.hashCode() ?: 0)
         result = 31 * result + invalidationThreshold
         result = 31 * result + invalidationConfirmationScans
+        result = 31 * result + maxDcaEntries
+        result = 31 * result + minDcaStepPct.hashCode()
+        result = 31 * result + dcaRiskPct.hashCode()
         return result
     }
 
@@ -225,7 +257,8 @@ class PaperBotAction(
             "takeProfitPct=$takeProfitPct, positionRiskPct=$positionRiskPct, " +
             "isolatedMarginOnly=$isolatedMarginOnly, exitOnContradictoryFlags=$exitOnContradictoryFlags, " +
             "exitConditions=$exitConditions, invalidationThreshold=$invalidationThreshold, " +
-            "invalidationConfirmationScans=$invalidationConfirmationScans)"
+            "invalidationConfirmationScans=$invalidationConfirmationScans, maxDcaEntries=$maxDcaEntries, " +
+            "minDcaStepPct=$minDcaStepPct, dcaRiskPct=$dcaRiskPct)"
 
     companion object {
         const val MAX_LEVERAGE = 5
@@ -236,6 +269,13 @@ class PaperBotAction(
         const val MAX_POSITION_RISK_PCT = 1.0
         const val DEFAULT_INVALIDATION_THRESHOLD = 50
         const val DEFAULT_INVALIDATION_CONFIRMATION_SCANS = 2
+        const val MIN_DCA_ENTRIES = 1
+        const val MAX_DCA_ENTRIES = 4
+        const val DEFAULT_MAX_DCA_ENTRIES = 2
+        const val MIN_DCA_STEP_PCT = 0.1
+        const val MAX_DCA_STEP_PCT = 10.0
+        const val DEFAULT_MIN_DCA_STEP_PCT = 0.8
+        const val DEFAULT_DCA_RISK_PCT = 0.5
     }
 }
 

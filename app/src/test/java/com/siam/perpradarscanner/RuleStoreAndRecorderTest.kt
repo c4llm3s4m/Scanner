@@ -627,8 +627,11 @@ class RuleStoreAndRecorderTest {
         assertNull(legacyBot.exitConditions)
         assertEquals(50, legacyBot.invalidationThreshold)
         assertEquals(2, legacyBot.invalidationConfirmationScans)
+        assertEquals(2, legacyBot.maxDcaEntries)
+        assertEquals(0.8, legacyBot.minDcaStepPct, 1e-9)
+        assertEquals(0.5, legacyBot.dcaRiskPct, 1e-9)
 
-        // New invalidation fields + IS_LEVERAGED_STANDOFF / HAS_SQUEEZE_RISK round-trip intact
+        // New invalidation & DCA fields + IS_LEVERAGED_STANDOFF / HAS_SQUEEZE_RISK round-trip intact
         val exitConds = ConditionGroup(
             any = listOf(
                 BooleanCondition(BooleanField.IS_LEVERAGED_STANDOFF, BooleanOp.IS, true),
@@ -651,7 +654,10 @@ class RuleStoreAndRecorderTest {
                     exitOnContradictoryFlags = false,
                     exitConditions = exitConds,
                     invalidationThreshold = 75,
-                    invalidationConfirmationScans = 3
+                    invalidationConfirmationScans = 3,
+                    maxDcaEntries = 3,
+                    minDcaStepPct = 1.25,
+                    dcaRiskPct = 0.4
                 )
             )
         )
@@ -662,7 +668,31 @@ class RuleStoreAndRecorderTest {
         assertEquals(exitConds, decodedBot.exitConditions)
         assertEquals(75, decodedBot.invalidationThreshold)
         assertEquals(3, decodedBot.invalidationConfirmationScans)
+        assertEquals(3, decodedBot.maxDcaEntries)
+        assertEquals(1.25, decodedBot.minDcaStepPct, 1e-9)
+        assertEquals(0.4, decodedBot.dcaRiskPct, 1e-9)
         assertEquals(modernRule, decoded)
+
+        // Clamping checks for out-of-range DCA fields
+        val clampedBot = PaperBotAction(
+            side = "LONG",
+            maxDcaEntries = 9,
+            minDcaStepPct = 25.0,
+            dcaRiskPct = 5.0
+        )
+        assertEquals(4, clampedBot.maxDcaEntries)
+        assertEquals(10.0, clampedBot.minDcaStepPct, 1e-9)
+        assertEquals(1.0, clampedBot.dcaRiskPct, 1e-9)
+
+        val lowerClampedBot = PaperBotAction(
+            side = "LONG",
+            maxDcaEntries = 0,
+            minDcaStepPct = 0.01,
+            dcaRiskPct = 0.01
+        )
+        assertEquals(1, lowerClampedBot.maxDcaEntries)
+        assertEquals(0.1, lowerClampedBot.minDcaStepPct, 1e-9)
+        assertEquals(0.1, lowerClampedBot.dcaRiskPct, 1e-9)
 
         val standoffRow = sampleRow().let { base ->
             base.copy(

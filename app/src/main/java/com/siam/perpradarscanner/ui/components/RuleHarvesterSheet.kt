@@ -1797,6 +1797,12 @@ private fun OpenPaperBotCard(
                     SheetSummaryPill(text = position.timeframe, accent = AccentBlue)
                     SheetSummaryPill(text = position.side, accent = sideColor)
                     SheetSummaryPill(text = "ISOLATED • ${position.leverage}x", accent = CyanAbsorption)
+                    if (position.maxDcaEntries > 1) {
+                        SheetSummaryPill(
+                            text = "DCA ${position.entryCount}/${position.maxDcaEntries}",
+                            accent = AccentBlue
+                        )
+                    }
                     if (position.contradictionScore > 0 || position.contradictionStreak > 0) {
                         SheetSummaryPill(
                             text = "INV ${position.contradictionScore} (${position.contradictionStreak}/${position.invalidationConfirmationScans})",
@@ -1921,6 +1927,12 @@ private fun ClosedPaperBotCard(position: PaperBotPosition) {
                     SheetSummaryPill(text = position.timeframe, accent = AccentBlue)
                     SheetSummaryPill(text = position.side, accent = sideColor)
                     SheetSummaryPill(text = "ISOLATED • ${position.leverage}x", accent = GrayText)
+                    if (position.entryCount > 1) {
+                        SheetSummaryPill(
+                            text = "DCA ${position.entryCount}x",
+                            accent = AccentBlue
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(8.dp))

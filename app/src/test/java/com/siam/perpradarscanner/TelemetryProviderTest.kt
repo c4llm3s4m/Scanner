@@ -334,8 +334,10 @@ class TelemetryProviderTest {
         assertEquals(2, lines.size)
         assertTrue(lines[0].startsWith("id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice,"))
         assertTrue(lines[0].contains("maxAdverseExcursionPct,maxFavorableExcursionPct"))
+        assertTrue(lines[0].endsWith(",openedAtMs,closedAtMs,entryCount"))
         assertTrue(lines[1].contains(",preset_dist_fade,Distribution Fade Sniper,ETHUSDT,5m,SHORT,3,"))
         assertTrue(lines[1].contains(",2000,1940,TAKE_PROFIT,9.0000,"))
         assertTrue(lines[1].contains(",-3.0000,9.0000,"))
+        assertTrue(lines[1].endsWith(",1"))
     }
 }

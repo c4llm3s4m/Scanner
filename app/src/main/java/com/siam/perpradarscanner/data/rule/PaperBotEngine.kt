@@ -71,7 +71,13 @@ data class PaperBotPosition(
     @SerialName("maxAdverseExcursionPct")
     val maxAdverseExcursionPct: Double = 0.0,
     @SerialName("maxFavorableExcursionPct")
-    val maxFavorableExcursionPct: Double = 0.0
+    val maxFavorableExcursionPct: Double = 0.0,
+    @SerialName("entryCount")
+    val entryCount: Int = 1,
+    @SerialName("maxDcaEntries")
+    val maxDcaEntries: Int = PaperBotAction.DEFAULT_MAX_DCA_ENTRIES,
+    @SerialName("minDcaStepPct")
+    val minDcaStepPct: Double = PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT
 )
 
 @Serializable
@@ -124,7 +130,15 @@ class PaperBotEngine(private val storageFile: File) {
                     maxAdverseExcursionPct = pos.maxAdverseExcursionPct
                         .takeIf { it.isFinite() }?.coerceAtMost(0.0) ?: 0.0,
                     maxFavorableExcursionPct = pos.maxFavorableExcursionPct
-                        .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+                        .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0,
+                    entryCount = pos.entryCount.coerceAtLeast(1),
+                    maxDcaEntries = pos.maxDcaEntries.coerceIn(
+                        PaperBotAction.MIN_DCA_ENTRIES,
+                        PaperBotAction.MAX_DCA_ENTRIES
+                    ),
+                    minDcaStepPct = (pos.minDcaStepPct.takeIf { it.isFinite() }
+                        ?: PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT)
+                        .coerceIn(PaperBotAction.MIN_DCA_STEP_PCT, PaperBotAction.MAX_DCA_STEP_PCT)
                 )
             }
         val safeClosed = archive.closedPositions
@@ -141,7 +155,15 @@ class PaperBotEngine(private val storageFile: File) {
                     maxAdverseExcursionPct = pos.maxAdverseExcursionPct
                         .takeIf { it.isFinite() }?.coerceAtMost(0.0) ?: 0.0,
                     maxFavorableExcursionPct = pos.maxFavorableExcursionPct
-                        .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+                        .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0,
+                    entryCount = pos.entryCount.coerceAtLeast(1),
+                    maxDcaEntries = pos.maxDcaEntries.coerceIn(
+                        PaperBotAction.MIN_DCA_ENTRIES,
+                        PaperBotAction.MAX_DCA_ENTRIES
+                    ),
+                    minDcaStepPct = (pos.minDcaStepPct.takeIf { it.isFinite() }
+                        ?: PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT)
+                        .coerceIn(PaperBotAction.MIN_DCA_STEP_PCT, PaperBotAction.MAX_DCA_STEP_PCT)
                 )
             }
 
@@ -174,14 +196,95 @@ class PaperBotEngine(private val storageFile: File) {
         if (safeSide != SIDE_LONG && safeSide != SIDE_SHORT) return@synchronized null
 
         val currentOpen = _openPositions.value
-        if (currentOpen.size >= MAX_OPEN_POSITIONS) return@synchronized null
 
-        // Global (symbol, timeframe) exclusivity across ALL rules and sides
-        val alreadyOpen = currentOpen.any {
+        // Global (symbol, timeframe) exclusivity with controlled DCA scale-in
+        val existing = currentOpen.firstOrNull {
             it.symbol == currentRow.symbol &&
                 it.timeframe == currentRow.timeframe
         }
-        if (alreadyOpen) return@synchronized null
+        if (existing != null) {
+            if (existing.side != safeSide) return@synchronized null
+            if (existing.entryCount >= minOf(existing.maxDcaEntries, action.maxDcaEntries)) {
+                return@synchronized null
+            }
+            if (existing.entryPrice <= 0.0) return@synchronized null
+
+            val adverseMovePct = if (safeSide == SIDE_LONG) {
+                ((existing.entryPrice - entryPrice) / existing.entryPrice) * 100.0
+            } else {
+                ((entryPrice - existing.entryPrice) / existing.entryPrice) * 100.0
+            }
+            val requiredStepPct = maxOf(existing.minDcaStepPct, action.minDcaStepPct)
+            if (!adverseMovePct.isFinite() || adverseMovePct < requiredStepPct) {
+                return@synchronized null
+            }
+
+            val availableFreeEquity = _virtualEquityUsd.value
+            if (!availableFreeEquity.isFinite() || availableFreeEquity <= 0.0) return@synchronized null
+            val openEquity = currentOpen.sumOf { (it.marginUsd + it.unrealizedPnlUsd).coerceAtLeast(0.0) }
+            val totalAccountEquity = availableFreeEquity + openEquity
+            if (!totalAccountEquity.isFinite() || totalAccountEquity <= 0.0) return@synchronized null
+
+            val safeDcaRiskPct = action.dcaRiskPct.coerceIn(
+                PaperBotAction.MIN_POSITION_RISK_PCT,
+                PaperBotAction.MAX_POSITION_RISK_PCT
+            )
+            val addRiskUsd = totalAccountEquity * (safeDcaRiskPct / 100.0)
+            val rawAddMargin = addRiskUsd / (existing.stopLossPct / 100.0)
+            val maxSinglePositionMargin = (totalAccountEquity * MAX_SINGLE_MARGIN_FRACTION - existing.marginUsd)
+                .coerceAtLeast(0.0)
+            val addMarginUsd = rawAddMargin
+                .coerceAtMost(maxSinglePositionMargin)
+                .coerceAtMost(availableFreeEquity)
+            if (!addMarginUsd.isFinite() || addMarginUsd <= 0.0) return@synchronized null
+
+            val addNotionalUsd = addMarginUsd * existing.leverage
+            val oldQty = existing.notionalUsd / existing.entryPrice
+            val addQty = addNotionalUsd / entryPrice
+            val totalQty = oldQty + addQty
+            if (!totalQty.isFinite() || totalQty <= 0.0) return@synchronized null
+
+            val newNotionalUsd = existing.notionalUsd + addNotionalUsd
+            val newMarginUsd = existing.marginUsd + addMarginUsd
+            val newAvgEntry = newNotionalUsd / totalQty
+            val newStopLossPrice = if (safeSide == SIDE_LONG) {
+                newAvgEntry * (1.0 - existing.stopLossPct / 100.0)
+            } else {
+                newAvgEntry * (1.0 + existing.stopLossPct / 100.0)
+            }
+            val newTakeProfitPrice = if (safeSide == SIDE_LONG) {
+                newAvgEntry * (1.0 + existing.takeProfitPct / 100.0)
+            } else {
+                newAvgEntry * (1.0 - existing.takeProfitPct / 100.0)
+            }
+
+            val mergedDraft = existing.copy(
+                marginUsd = newMarginUsd,
+                notionalUsd = newNotionalUsd,
+                entryPrice = newAvgEntry,
+                currentPrice = entryPrice,
+                stopLossPrice = newStopLossPrice,
+                takeProfitPrice = newTakeProfitPrice,
+                entryCount = existing.entryCount + 1,
+                contradictionStreak = 0
+            )
+            val (roePct, pnlUsd) = computeIsolatedPnl(mergedDraft, entryPrice)
+            val mergedPosition = mergedDraft.copy(
+                unrealizedPnlPct = roePct,
+                unrealizedPnlUsd = pnlUsd,
+                maxAdverseExcursionPct = minOf(existing.maxAdverseExcursionPct, roePct),
+                maxFavorableExcursionPct = maxOf(existing.maxFavorableExcursionPct, roePct)
+            )
+
+            _virtualEquityUsd.value = (availableFreeEquity - addMarginUsd).coerceAtLeast(0.0)
+            val updatedOpen = currentOpen.map { if (it.id == existing.id) mergedPosition else it }
+            _openPositions.value = updatedOpen
+            rebuildOpenSymbolIndex(updatedOpen)
+            persistAtomically()
+            return@synchronized mergedPosition
+        }
+
+        if (currentOpen.size >= MAX_OPEN_POSITIONS) return@synchronized null
 
         val equity = _virtualEquityUsd.value
         if (!equity.isFinite() || equity <= 0.0) return@synchronized null
@@ -189,7 +292,8 @@ class PaperBotEngine(private val storageFile: File) {
         val safeLeverage = action.maxLeverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE)
         val safeSlPct = action.stopLossPct.coerceIn(PaperBotAction.MIN_SL_PCT, PaperBotAction.MAX_SL_PCT)
         val safeTpPct = action.takeProfitPct.coerceAtLeast(PaperBotAction.MIN_TP_PCT)
-        val safeRiskPct = action.positionRiskPct.coerceIn(
+        val rawRiskPct = if (action.maxDcaEntries > 1) action.dcaRiskPct else action.positionRiskPct
+        val safeRiskPct = rawRiskPct.coerceIn(
             PaperBotAction.MIN_POSITION_RISK_PCT,
             PaperBotAction.MAX_POSITION_RISK_PCT
         )
@@ -247,7 +351,10 @@ class PaperBotEngine(private val storageFile: File) {
             exitOnContradictoryFlags = action.exitOnContradictoryFlags,
             exitConditions = action.exitConditions,
             invalidationThreshold = action.invalidationThreshold.coerceAtLeast(1),
-            invalidationConfirmationScans = action.invalidationConfirmationScans.coerceAtLeast(1)
+            invalidationConfirmationScans = action.invalidationConfirmationScans.coerceAtLeast(1),
+            entryCount = 1,
+            maxDcaEntries = action.maxDcaEntries,
+            minDcaStepPct = action.minDcaStepPct
         )
 
         _virtualEquityUsd.value = (equity - marginUsd).coerceAtLeast(0.0)
@@ -588,7 +695,7 @@ class PaperBotEngine(private val storageFile: File) {
             "id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice," +
                 "exitReason,realizedPnlPct,realizedPnlUsd,maxAdverseExcursionPct,maxFavorableExcursionPct," +
                 "contradictionScore,contradictionStreak,invalidationThreshold,invalidationConfirmationScans," +
-                "openedAtMs,closedAtMs"
+                "openedAtMs,closedAtMs,entryCount"
         )
         for (pos in _closedPositions.value) {
             sb.append(csvCell(pos.id)).append(',')
@@ -611,7 +718,8 @@ class PaperBotEngine(private val storageFile: File) {
             sb.append(pos.invalidationThreshold).append(',')
             sb.append(pos.invalidationConfirmationScans).append(',')
             sb.append(pos.openedAtMs).append(',')
-            sb.append(pos.closedAtMs?.toString() ?: "")
+            sb.append(pos.closedAtMs?.toString() ?: "").append(',')
+            sb.append(pos.entryCount)
             sb.appendLine()
         }
         sb.toString()

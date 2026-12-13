@@ -700,6 +700,9 @@ class PaperBotEngineTest {
         assertNull(pos.entryThesis.stage)
         assertEquals(0.0, pos.maxAdverseExcursionPct, 1e-9)
         assertEquals(0.0, pos.maxFavorableExcursionPct, 1e-9)
+        assertEquals(1, pos.entryCount)
+        assertEquals(2, pos.maxDcaEntries)
+        assertEquals(0.8, pos.minDcaStepPct, 1e-9)
     }
 
     @Test
@@ -721,7 +724,8 @@ class PaperBotEngineTest {
                     stopLossPct = 3.0,
                     takeProfitPct = 4.0,
                     invalidationThreshold = 50,
-                    invalidationConfirmationScans = 2
+                    invalidationConfirmationScans = 2,
+                    maxDcaEntries = 1
                 )
             )
         )
@@ -780,10 +784,210 @@ class PaperBotEngineTest {
             "id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice," +
                 "exitReason,realizedPnlPct,realizedPnlUsd,maxAdverseExcursionPct,maxFavorableExcursionPct," +
                 "contradictionScore,contradictionStreak,invalidationThreshold,invalidationConfirmationScans," +
-                "openedAtMs,closedAtMs",
+                "openedAtMs,closedAtMs,entryCount",
             lines[0]
         )
         assertTrue(lines[1].contains("\"MAE MFE, Bot\""))
-        assertTrue(lines[1].contains(",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000"))
+        assertTrue(lines[1].contains(",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000,1"))
+    }
+
+    @Test
+    fun dca_rejectsSamePriceOrInsufficientStep_andRejectsOppositeSide() {
+        val file = File(tempFolder.root, "paper_bot_dca_gates.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "dca_gate_rule",
+            name = "DCA Gate Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 2,
+                    stopLossPct = 5.0,
+                    takeProfitPct = 6.0,
+                    maxDcaEntries = 2,
+                    minDcaStepPct = 0.8,
+                    dcaRiskPct = 0.5
+                )
+            )
+        )
+        val longAction = rule.actions.first() as PaperBotAction
+        val shortRule = rule.copy(
+            id = "dca_gate_short",
+            name = "DCA Gate Short",
+            actions = listOf(longAction.copy(side = "SHORT"))
+        )
+        val shortAction = shortRule.actions.first() as PaperBotAction
+
+        val entryRow = sampleRow(symbol = "ETHUSDT", timeframe = "5m", livePrice = 100.0)
+        val p1 = engine.openPosition(rule, longAction, entryRow)
+        assertNotNull(p1)
+        assertEquals(1, p1!!.entryCount)
+        assertEquals(100.0, p1.marginUsd, 1e-9)
+
+        // Same-price duplicate must be rejected (0.0% adverse move < 0.8%)
+        assertNull(engine.openPosition(rule, longAction, entryRow.copy(livePrice = 100.0)))
+        // Favorable move must be rejected (-1.0% adverse move < 0.8%)
+        assertNull(engine.openPosition(rule, longAction, entryRow.copy(livePrice = 101.0)))
+        // Insufficient adverse step (0.5% < 0.8%) must be rejected
+        assertNull(engine.openPosition(rule, longAction, entryRow.copy(livePrice = 99.5)))
+        // Opposite-side hedge on same (symbol, timeframe) must be rejected even at large price move
+        assertNull(engine.openPosition(shortRule, shortAction, entryRow.copy(livePrice = 105.0)))
+        assertNull(engine.openPosition(shortRule, shortAction, entryRow.copy(livePrice = 95.0)))
+
+        assertEquals(1, engine.openPositions.value.size)
+        assertEquals(1, engine.openPositions.value.first().entryCount)
+    }
+
+    @Test
+    fun dca_mergesQuantityWeightedTranches_recalculatesStops_exportsEntryCount_andCapsEntries() {
+        val file = File(tempFolder.root, "paper_bot_dca_merge.json")
+        val engine = PaperBotEngine(file)
+        val longRule = TelemetryRule(
+            id = "dca_long_rule",
+            name = "DCA Long Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 2,
+                    stopLossPct = 5.0,
+                    takeProfitPct = 6.0,
+                    maxDcaEntries = 2,
+                    minDcaStepPct = 1.0,
+                    dcaRiskPct = 0.5
+                )
+            )
+        )
+        val longAction = longRule.actions.first() as PaperBotAction
+        val entryRow = sampleRow(
+            symbol = "SOLUSDT",
+            timeframe = "5m",
+            livePrice = 100.0,
+            stage = "EARLY BULL",
+            flowRegime = "EXPANSIVE BUYING",
+            updatedAtMs = 1_000_000L
+        )
+
+        // Tranche 1: equity = 1000, dcaRisk = 0.5% -> $5 risk / 5% SL = $100 margin, $200 notional, qty = 2.0
+        val tranche1 = engine.openPosition(longRule, longAction, entryRow)
+        assertNotNull(tranche1)
+        requireNotNull(tranche1)
+        assertEquals(1, tranche1.entryCount)
+        assertEquals(100.0, tranche1.marginUsd, 1e-9)
+        assertEquals(200.0, tranche1.notionalUsd, 1e-9)
+        assertEquals(900.0, engine.virtualEquityUsd.value, 1e-9)
+
+        // Trigger a 1-scan contradiction streak at 98.0 (-2% move -> -4% ROE = -$4 unrealized)
+        val warningScan = sampleRow(
+            symbol = "SOLUSDT",
+            timeframe = "5m",
+            livePrice = 98.0,
+            stage = "DISTRIBUTION",
+            flowRegime = "EXPANSIVE SELLING",
+            updatedAtMs = 1_030_000L
+        )
+        assertEquals(0, engine.evaluateScanCycleForRow(warningScan, rules = listOf(longRule)))
+        assertEquals(1, engine.openPositions.value.first().contradictionStreak)
+
+        // Tranche 2 at 98.0 (adverseMovePct = 2.0% >= 1.0%):
+        // availableFreeEquity = 900.0, openEquity = 100.0 - 4.0 = 96.0 -> totalAccountEquity = 996.0
+        // addMargin = (996 * 0.005) / 0.05 = 99.6, addNotional = 199.2
+        // oldQty = 200.0 / 100.0 = 2.0, addQty = 199.2 / 98.0 = 2.03265306...
+        // newAvgEntry = 399.2 / (2.0 + 199.2 / 98.0)
+        val tranche2 = engine.openPosition(longRule, longAction, warningScan)
+        assertNotNull(tranche2)
+        requireNotNull(tranche2)
+
+        val expectedAddMargin = (996.0 * 0.005) / 0.05
+        val expectedAddNotional = expectedAddMargin * 2
+        val expectedNewNotional = 200.0 + expectedAddNotional
+        val expectedTotalQty = 2.0 + expectedAddNotional / 98.0
+        val expectedAvgEntry = expectedNewNotional / expectedTotalQty
+
+        assertEquals(2, tranche2.entryCount)
+        assertEquals(0, tranche2.contradictionStreak)
+        assertEquals(100.0 + expectedAddMargin, tranche2.marginUsd, 1e-6)
+        assertEquals(expectedNewNotional, tranche2.notionalUsd, 1e-6)
+        assertEquals(expectedAvgEntry, tranche2.entryPrice, 1e-6)
+        assertEquals(expectedAvgEntry * 0.95, tranche2.stopLossPrice, 1e-6)
+        assertEquals(expectedAvgEntry * 1.06, tranche2.takeProfitPrice, 1e-6)
+        assertEquals(900.0 - expectedAddMargin, engine.virtualEquityUsd.value, 1e-6)
+
+        // 3rd tranche at 95.0 must be rejected since entryCount == maxDcaEntries (2)
+        assertNull(engine.openPosition(longRule, longAction, warningScan.copy(livePrice = 95.0)))
+
+        // Take-profit hit above newTakeProfitPrice closes and exports entryCount = 2 in CSV
+        assertEquals(1, engine.onLivePriceTick("SOLUSDT", tranche2.takeProfitPrice + 0.5, nowMs = 1_060_000L))
+        val closedLong = engine.closedPositions.value.first()
+        assertEquals(2, closedLong.entryCount)
+        val csvLines = engine.exportClosedPositionsCsv().trimEnd().lines()
+        assertEquals(2, csvLines.size)
+        assertTrue(csvLines[1].endsWith(",1000000,1060000,2"))
+
+        // Verify SHORT DCA weighted entry and stops as well
+        val shortRule = longRule.copy(
+            id = "dca_short_rule",
+            name = "DCA Short Rule",
+            actions = listOf(longAction.copy(side = "SHORT"))
+        )
+        val shortAction = shortRule.actions.first() as PaperBotAction
+        val shortStart = sampleRow(symbol = "AVAXUSDT", timeframe = "15m", livePrice = 100.0, updatedAtMs = 2_000_000L)
+        val s1 = engine.openPosition(shortRule, shortAction, shortStart)
+        assertNotNull(s1)
+        val s2 = engine.openPosition(shortRule, shortAction, shortStart.copy(livePrice = 102.0, updatedAtMs = 2_030_000L))
+        assertNotNull(s2)
+        requireNotNull(s2)
+        assertEquals(2, s2.entryCount)
+        assertTrue(s2.entryPrice > 100.0 && s2.entryPrice < 102.0)
+        assertEquals(s2.entryPrice * 1.05, s2.stopLossPrice, 1e-6)
+        assertEquals(s2.entryPrice * 0.94, s2.takeProfitPrice, 1e-6)
+    }
+
+    @Test
+    fun dca_respects25PercentSingleMarginCapAcrossTranches() {
+        val file = File(tempFolder.root, "paper_bot_dca_margin_cap.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "dca_cap_rule",
+            name = "DCA Cap Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 2,
+                    stopLossPct = 2.5,
+                    takeProfitPct = 6.0,
+                    maxDcaEntries = 3,
+                    minDcaStepPct = 1.0,
+                    dcaRiskPct = 0.5
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val row = sampleRow(symbol = "BTCUSDT", timeframe = "5m", livePrice = 100.0, updatedAtMs = 1_000_000L)
+
+        // Tranche 1: 1000 * 0.5% / 2.5% = $200.0 margin (20% of equity)
+        val p1 = engine.openPosition(rule, action, row)
+        assertNotNull(p1)
+        assertEquals(200.0, p1!!.marginUsd, 1e-9)
+
+        // Price moves to 98.0 (-2% move -> -4% ROE at 2x = -$8 unrealized -> totalAccountEquity = 992.0)
+        assertEquals(0, engine.onLivePriceTick("BTCUSDT", 98.0, nowMs = 1_010_000L))
+
+        // Tranche 2 at 98.0: maxSinglePositionMargin = 992 * 0.25 - 200 = 48.0; rawAddMargin = 198.4 -> clamped to 48.0
+        val p2 = engine.openPosition(rule, action, row.copy(livePrice = 98.0, updatedAtMs = 1_020_000L))
+        assertNotNull(p2)
+        assertEquals(2, p2!!.entryCount)
+        assertEquals(248.0, p2.marginUsd, 1e-6)
+
+        // Tranche 3 at 96.0 (-2% more below entryPrice -> merged unrealized loss keeps cap <= 0 -> rejected)
+        assertNull(engine.openPosition(rule, action, row.copy(livePrice = 96.0, updatedAtMs = 1_040_000L)))
     }
 }
