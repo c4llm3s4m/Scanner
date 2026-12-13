@@ -151,18 +151,18 @@ class PaperBotEngineTest {
         assertEquals(PaperBotAction.MAX_LEVERAGE, pos.leverage) // 5x hard cap
         assertTrue(pos.isolatedMarginOnly)
         assertEquals(PaperBotAction.MIN_SL_PCT, pos.stopLossPct, 1e-9) // 0.5% min SL
-        // riskUsd = 1000 * 1% = $10; riskUsd / 0.5% = $2000 -> capped at 25% of $1000 = $250
-        assertEquals(250.0, pos.marginUsd, 1e-9)
-        assertEquals(1250.0, pos.notionalUsd, 1e-9)
+        // Default maxDcaEntries = 2 -> perTrancheMaxMargin = 1000 * 25% / 2 = $125 (12.5% of equity)
+        assertEquals(125.0, pos.marginUsd, 1e-9)
+        assertEquals(625.0, pos.notionalUsd, 1e-9)
         assertEquals(99.5, pos.stopLossPrice, 1e-9)
         assertEquals(104.0, pos.takeProfitPrice, 1e-9)
-        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(875.0, engine.virtualEquityUsd.value, 1e-9)
 
-        // Duplicate (ruleId, symbol, timeframe) must be blocked
+        // Duplicate (ruleId, symbol, timeframe) at same price must be blocked
         val duplicate = engine.openPosition(rule, action, sampleRow(symbol = "BTCUSDT", livePrice = 100.0))
         assertNull(duplicate)
 
-        // Uncapped smaller margin case: 0.5% risk with 5.0% SL -> $750 * 0.5% / 5% = $75 (< 25% of $750 = $187.5)
+        // Uncapped smaller margin case: 0.5% risk with 5.0% SL -> $875 * 0.5% / 5% = $87.5 (< 12.5% per-tranche cap of $125)
         val smallerAction = PaperBotAction(
             side = "SHORT",
             maxLeverage = 2,
@@ -173,11 +173,11 @@ class PaperBotEngineTest {
         val pos2 = engine.openPosition(rule, smallerAction, sampleRow(symbol = "SOLUSDT", livePrice = 200.0))
         assertNotNull(pos2)
         requireNotNull(pos2)
-        assertEquals(75.0, pos2.marginUsd, 1e-9)
-        assertEquals(150.0, pos2.notionalUsd, 1e-9)
+        assertEquals(87.5, pos2.marginUsd, 1e-9)
+        assertEquals(175.0, pos2.notionalUsd, 1e-9)
         assertEquals(210.0, pos2.stopLossPrice, 1e-9)
         assertEquals(180.0, pos2.takeProfitPrice, 1e-9)
-        assertEquals(675.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(787.5, engine.virtualEquityUsd.value, 1e-9)
     }
 
     @Test
@@ -196,7 +196,8 @@ class PaperBotEngineTest {
                     maxLeverage = 4,
                     stopLossPct = 2.0,
                     takeProfitPct = 5.0,
-                    positionRiskPct = 1.0
+                    positionRiskPct = 1.0,
+                    maxDcaEntries = 1
                 )
             )
         )
@@ -246,27 +247,28 @@ class PaperBotEngineTest {
         val sniperRule = RuleStore.defaultPresets().first { it.id == "preset_distribution_fade_sniper" }
         val sniperAction = sniperRule.actions.filterIsInstance<PaperBotAction>().first()
 
-        // Open SHORT at 100.0 (3x, SL 2% = 102.0, TP 3% = 97.0, margin = 250)
+        // Open SHORT at 100.0 (3x, SL 2% = 102.0, TP 3% = 97.0, default maxDcaEntries = 2 -> tranche 1 margin = 125)
         val p1 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "DOGEUSDT", livePrice = 100.0))
         assertNotNull(p1)
         requireNotNull(p1)
         assertEquals("SHORT", p1.side)
+        assertEquals(125.0, p1.marginUsd, 1e-9)
         assertEquals(102.0, p1.stopLossPrice, 1e-9)
         assertEquals(97.0, p1.takeProfitPrice, 1e-9)
 
-        // Hit TP at 97.0 (+3% * 3x = +9% ROE = +$22.50)
+        // Hit TP at 97.0 (+3% * 3x = +9% ROE = +$11.25)
         assertEquals(1, engine.onLivePriceTick("DOGEUSDT", 97.0, nowMs = 5_000_000L))
-        assertEquals(1022.5, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(1011.25, engine.virtualEquityUsd.value, 1e-6)
         assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, engine.closedPositions.value.first().exitReason)
 
         // Open second SHORT and hit SL at 102.0 (-2% * 3x = -6% ROE)
         val p2 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "XRPUSDT", livePrice = 100.0))
         assertNotNull(p2)
         requireNotNull(p2)
-        val p2Margin = p2.marginUsd // 1022.5 * 0.25 = 255.625
+        val p2Margin = p2.marginUsd // 1011.25 * 0.125 = 126.40625
         assertEquals(1, engine.onLivePriceTick("XRPUSDT", 102.0, nowMs = 6_000_000L))
         assertEquals(PaperBotEngine.REASON_STOP_LOSS, engine.closedPositions.value.first().exitReason)
-        val expectedAfterSl = 1022.5 - p2Margin * 0.06
+        val expectedAfterSl = 1011.25 - p2Margin * 0.06
         assertEquals(expectedAfterSl, engine.virtualEquityUsd.value, 1e-6)
 
         // Open third SHORT, tick to 99.0 (+3% ROE), then manual close & reload from disk
@@ -949,7 +951,50 @@ class PaperBotEngineTest {
     }
 
     @Test
-    fun dca_respects25PercentSingleMarginCapAcrossTranches() {
+    fun dca_defaultTwoTrancheCap_allocates125Plus125ToFull250OnAdverseMove() {
+        val file = File(tempFolder.root, "paper_bot_dca_default_125_250.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "dca_default_rule",
+            name = "DCA Default 2x Tranche Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                // Defaults: dcaRiskPct = 0.5%, maxDcaEntries = 2, minDcaStepPct = 0.8%
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 3,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 4.0
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val row = sampleRow(symbol = "ETHUSDT", timeframe = "5m", livePrice = 100.0, updatedAtMs = 1_000_000L)
+
+        // Tranche 1: rawMargin = 1000 * 0.5% / 2.0% = $250, capped at perTrancheMaxMargin = $125.00 (12.5%)
+        val p1 = engine.openPosition(rule, action, row)
+        assertNotNull(p1)
+        requireNotNull(p1)
+        assertEquals(1, p1.entryCount)
+        assertEquals(125.0, p1.marginUsd, 1e-6)
+        assertEquals(875.0, engine.virtualEquityUsd.value, 1e-6)
+
+        // Tranche 2 after 1.0% adverse move (>= 0.8% minDcaStepPct): merges with $125.00 -> $250.00 (25.0%)
+        val p2 = engine.openPosition(rule, action, row.copy(livePrice = 99.0, updatedAtMs = 1_020_000L))
+        assertNotNull(p2)
+        requireNotNull(p2)
+        assertEquals(2, p2.entryCount)
+        assertEquals(250.0, p2.marginUsd, 1e-6)
+        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-6)
+
+        // Tranche 3 rejected at maxDcaEntries == 2
+        assertNull(engine.openPosition(rule, action, row.copy(livePrice = 97.5, updatedAtMs = 1_040_000L)))
+    }
+
+    @Test
+    fun dca_respectsPerTrancheAnd25PercentSingleMarginCapAcrossTranches() {
         val file = File(tempFolder.root, "paper_bot_dca_margin_cap.json")
         val engine = PaperBotEngine(file)
         val rule = TelemetryRule(
@@ -962,7 +1007,7 @@ class PaperBotEngineTest {
                 PaperBotAction(
                     side = "LONG",
                     maxLeverage = 2,
-                    stopLossPct = 2.5,
+                    stopLossPct = 5.0,
                     takeProfitPct = 6.0,
                     maxDcaEntries = 3,
                     minDcaStepPct = 1.0,
@@ -973,21 +1018,31 @@ class PaperBotEngineTest {
         val action = rule.actions.first() as PaperBotAction
         val row = sampleRow(symbol = "BTCUSDT", timeframe = "5m", livePrice = 100.0, updatedAtMs = 1_000_000L)
 
-        // Tranche 1: 1000 * 0.5% / 2.5% = $200.0 margin (20% of equity)
+        // Tranche 1: rawMargin = 1000 * 0.5% / 5.0% = $100, capped at perTrancheMaxMargin = 1000 * 25% / 3 = $83.3333...
         val p1 = engine.openPosition(rule, action, row)
         assertNotNull(p1)
-        assertEquals(200.0, p1!!.marginUsd, 1e-9)
+        val expectedTranche1Margin = 1000.0 * 0.25 / 3.0
+        assertEquals(expectedTranche1Margin, p1!!.marginUsd, 1e-6)
 
-        // Price moves to 98.0 (-2% move -> -4% ROE at 2x = -$8 unrealized -> totalAccountEquity = 992.0)
+        // Price moves to 98.0 (-2% move -> -4% ROE at 2x)
         assertEquals(0, engine.onLivePriceTick("BTCUSDT", 98.0, nowMs = 1_010_000L))
+        val eqBefore2 = engine.virtualEquityUsd.value + p1.marginUsd + engine.openPositions.value.first().unrealizedPnlUsd
 
-        // Tranche 2 at 98.0: maxSinglePositionMargin = 992 * 0.25 - 200 = 48.0; rawAddMargin = 198.4 -> clamped to 48.0
+        // Tranche 2 at 98.0: capped at eqBefore2 * 25% / 3
         val p2 = engine.openPosition(rule, action, row.copy(livePrice = 98.0, updatedAtMs = 1_020_000L))
         assertNotNull(p2)
         assertEquals(2, p2!!.entryCount)
-        assertEquals(248.0, p2.marginUsd, 1e-6)
+        assertEquals(p1.marginUsd + eqBefore2 * 0.25 / 3.0, p2.marginUsd, 1e-6)
 
-        // Tranche 3 at 96.0 (-2% more below entryPrice -> merged unrealized loss keeps cap <= 0 -> rejected)
-        assertNull(engine.openPosition(rule, action, row.copy(livePrice = 96.0, updatedAtMs = 1_040_000L)))
+        // Tranche 3 at 96.0 (-3% adverse from merged entryPrice ~99.0): total combined margin stays <= 25% of equity
+        assertEquals(0, engine.onLivePriceTick("BTCUSDT", 96.0, nowMs = 1_030_000L))
+        val eqBefore3 = engine.virtualEquityUsd.value + p2.marginUsd + engine.openPositions.value.first().unrealizedPnlUsd
+        val p3 = engine.openPosition(rule, action, row.copy(livePrice = 96.0, updatedAtMs = 1_040_000L))
+        assertNotNull(p3)
+        assertEquals(3, p3!!.entryCount)
+        assertTrue(p3.marginUsd <= eqBefore3 * 0.25 + 1e-6)
+
+        // Tranche 4 at 94.5 rejected at maxDcaEntries == 3
+        assertNull(engine.openPosition(rule, action, row.copy(livePrice = 94.5, updatedAtMs = 1_060_000L)))
     }
 }

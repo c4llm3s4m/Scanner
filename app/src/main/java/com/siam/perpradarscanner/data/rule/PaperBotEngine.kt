@@ -204,7 +204,9 @@ class PaperBotEngine(private val storageFile: File) {
         }
         if (existing != null) {
             if (existing.side != safeSide) return@synchronized null
-            if (existing.entryCount >= minOf(existing.maxDcaEntries, action.maxDcaEntries)) {
+            val effectiveMaxDcaEntries = minOf(existing.maxDcaEntries, action.maxDcaEntries)
+                .coerceIn(PaperBotAction.MIN_DCA_ENTRIES, PaperBotAction.MAX_DCA_ENTRIES)
+            if (existing.entryCount >= effectiveMaxDcaEntries) {
                 return@synchronized null
             }
             if (existing.entryPrice <= 0.0) return@synchronized null
@@ -231,9 +233,11 @@ class PaperBotEngine(private val storageFile: File) {
             )
             val addRiskUsd = totalAccountEquity * (safeDcaRiskPct / 100.0)
             val rawAddMargin = addRiskUsd / (existing.stopLossPct / 100.0)
+            val perTrancheMaxMargin = (totalAccountEquity * MAX_SINGLE_MARGIN_FRACTION) / effectiveMaxDcaEntries
             val maxSinglePositionMargin = (totalAccountEquity * MAX_SINGLE_MARGIN_FRACTION - existing.marginUsd)
                 .coerceAtLeast(0.0)
             val addMarginUsd = rawAddMargin
+                .coerceAtMost(perTrancheMaxMargin)
                 .coerceAtMost(maxSinglePositionMargin)
                 .coerceAtMost(availableFreeEquity)
             if (!addMarginUsd.isFinite() || addMarginUsd <= 0.0) return@synchronized null
@@ -286,20 +290,31 @@ class PaperBotEngine(private val storageFile: File) {
 
         if (currentOpen.size >= MAX_OPEN_POSITIONS) return@synchronized null
 
-        val equity = _virtualEquityUsd.value
-        if (!equity.isFinite() || equity <= 0.0) return@synchronized null
+        val availableFreeEquity = _virtualEquityUsd.value
+        if (!availableFreeEquity.isFinite() || availableFreeEquity <= 0.0) return@synchronized null
+        val openEquity = currentOpen.sumOf { (it.marginUsd + it.unrealizedPnlUsd).coerceAtLeast(0.0) }
+        val totalAccountEquity = availableFreeEquity + openEquity
+        if (!totalAccountEquity.isFinite() || totalAccountEquity <= 0.0) return@synchronized null
 
         val safeLeverage = action.maxLeverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE)
         val safeSlPct = action.stopLossPct.coerceIn(PaperBotAction.MIN_SL_PCT, PaperBotAction.MAX_SL_PCT)
         val safeTpPct = action.takeProfitPct.coerceAtLeast(PaperBotAction.MIN_TP_PCT)
-        val rawRiskPct = if (action.maxDcaEntries > 1) action.dcaRiskPct else action.positionRiskPct
+        val effectiveMaxDcaEntries = action.maxDcaEntries.coerceIn(
+            PaperBotAction.MIN_DCA_ENTRIES,
+            PaperBotAction.MAX_DCA_ENTRIES
+        )
+        val rawRiskPct = if (effectiveMaxDcaEntries > 1) action.dcaRiskPct else action.positionRiskPct
         val safeRiskPct = rawRiskPct.coerceIn(
             PaperBotAction.MIN_POSITION_RISK_PCT,
             PaperBotAction.MAX_POSITION_RISK_PCT
         )
 
-        val riskUsd = equity * (safeRiskPct / 100.0)
-        val marginUsd = (riskUsd / (safeSlPct / 100.0)).coerceAtMost(equity * MAX_SINGLE_MARGIN_FRACTION)
+        val riskUsd = availableFreeEquity * (safeRiskPct / 100.0)
+        val rawMargin = riskUsd / (safeSlPct / 100.0)
+        val perTrancheMaxMargin = (totalAccountEquity * MAX_SINGLE_MARGIN_FRACTION) / effectiveMaxDcaEntries
+        val marginUsd = rawMargin
+            .coerceAtMost(perTrancheMaxMargin)
+            .coerceAtMost(availableFreeEquity)
         if (!marginUsd.isFinite() || marginUsd <= 0.0) return@synchronized null
 
         val notionalUsd = marginUsd * safeLeverage
@@ -357,7 +372,7 @@ class PaperBotEngine(private val storageFile: File) {
             minDcaStepPct = action.minDcaStepPct
         )
 
-        _virtualEquityUsd.value = (equity - marginUsd).coerceAtLeast(0.0)
+        _virtualEquityUsd.value = (availableFreeEquity - marginUsd).coerceAtLeast(0.0)
         val updatedOpen = (listOf(position) + currentOpen).take(MAX_OPEN_POSITIONS)
         _openPositions.value = updatedOpen
         rebuildOpenSymbolIndex(updatedOpen)
