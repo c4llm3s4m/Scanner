@@ -1,5 +1,7 @@
 package com.siam.perpradarscanner.data.model
 
+import kotlinx.serialization.Serializable
+
 enum class UniversePreset(val label: String, val maxSymbols: Int) {
     TOP_20_VOL("Top 20 by Vol (24h)", 20),
     TOP_30_VOL("Top 30 by Vol (24h)", 30),
@@ -49,6 +51,7 @@ enum class SortColumn(val label: String, val subtitle: String) {
     SYMBOL("Symbol", "Alphabetical contract ticker")
 }
 
+@Serializable
 enum class WarningFlag(val label: String, val detailLabel: String = label) {
     LOW_TRADEABILITY("LOW TRADEABILITY"),
     LONG_TRAP("LONG TRAP"),

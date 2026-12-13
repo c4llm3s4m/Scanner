@@ -113,6 +113,14 @@ class RuleEvaluator {
         )
     }
 
+    fun evaluateConditions(
+        conditions: ConditionGroup,
+        historySnapshots: List<ScannerRowState>
+    ): Boolean {
+        if (historySnapshots.isEmpty()) return false
+        return evaluateGroup(conditions, historySnapshots).first
+    }
+
     private fun evaluateGroup(
         group: ConditionGroup,
         historySnapshots: List<ScannerRowState>

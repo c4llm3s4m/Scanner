@@ -52,7 +52,9 @@ enum class BooleanField(override val label: String) : TelemetryField {
     LONG_TRAP("Long Trap Flag"),
     SHORT_TRAP("Short Trap Regime/Consensus"),
     LEVERAGED_STANDOFF("Leveraged Standoff"),
-    SQUEEZE_RISK("Squeeze Risk Flag")
+    SQUEEZE_RISK("Squeeze Risk Flag"),
+    IS_LEVERAGED_STANDOFF("Leveraged Standoff (Card8)"),
+    HAS_SQUEEZE_RISK("Has Squeeze Risk")
 }
 
 object TelemetryExtractor {
@@ -101,5 +103,7 @@ object TelemetryExtractor {
         BooleanField.LEVERAGED_STANDOFF ->
             row.card8.isLeveragedStandoff || WarningFlag.LEVERAGED_STANDOFF in row.warningFlags
         BooleanField.SQUEEZE_RISK -> WarningFlag.SQUEEZE_RISK in row.warningFlags
+        BooleanField.IS_LEVERAGED_STANDOFF -> row.card8.isLeveragedStandoff
+        BooleanField.HAS_SQUEEZE_RISK -> WarningFlag.SQUEEZE_RISK in row.warningFlags
     }
 }

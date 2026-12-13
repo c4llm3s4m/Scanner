@@ -100,7 +100,15 @@ private data class PaperBotActionSurrogate(
     val stopLossPct: Double = 1.5,
     val takeProfitPct: Double = 3.0,
     val positionRiskPct: Double = PaperBotAction.MAX_POSITION_RISK_PCT,
-    val isolatedMarginOnly: Boolean = true
+    val isolatedMarginOnly: Boolean = true,
+    @SerialName("exitOnContradictoryFlags")
+    val exitOnContradictoryFlags: Boolean = true,
+    @SerialName("exitConditions")
+    val exitConditions: ConditionGroup? = null,
+    @SerialName("invalidationThreshold")
+    val invalidationThreshold: Int = PaperBotAction.DEFAULT_INVALIDATION_THRESHOLD,
+    @SerialName("invalidationConfirmationScans")
+    val invalidationConfirmationScans: Int = PaperBotAction.DEFAULT_INVALIDATION_CONFIRMATION_SCANS
 )
 
 object PaperBotActionSerializer : KSerializer<PaperBotAction> {
@@ -114,7 +122,11 @@ object PaperBotActionSerializer : KSerializer<PaperBotAction> {
             stopLossPct = value.stopLossPct,
             takeProfitPct = value.takeProfitPct,
             positionRiskPct = value.positionRiskPct,
-            isolatedMarginOnly = value.isolatedMarginOnly
+            isolatedMarginOnly = value.isolatedMarginOnly,
+            exitOnContradictoryFlags = value.exitOnContradictoryFlags,
+            exitConditions = value.exitConditions,
+            invalidationThreshold = value.invalidationThreshold,
+            invalidationConfirmationScans = value.invalidationConfirmationScans
         )
         encoder.encodeSerializableValue(PaperBotActionSurrogate.serializer(), surrogate)
     }
@@ -126,7 +138,11 @@ object PaperBotActionSerializer : KSerializer<PaperBotAction> {
             maxLeverage = surrogate.maxLeverage,
             stopLossPct = surrogate.stopLossPct,
             takeProfitPct = surrogate.takeProfitPct,
-            positionRiskPct = surrogate.positionRiskPct
+            positionRiskPct = surrogate.positionRiskPct,
+            exitOnContradictoryFlags = surrogate.exitOnContradictoryFlags,
+            exitConditions = surrogate.exitConditions,
+            invalidationThreshold = surrogate.invalidationThreshold,
+            invalidationConfirmationScans = surrogate.invalidationConfirmationScans
         )
     }
 }
@@ -138,7 +154,11 @@ class PaperBotAction(
     maxLeverage: Int = 3,
     stopLossPct: Double = 1.5,
     takeProfitPct: Double = 3.0,
-    positionRiskPct: Double = MAX_POSITION_RISK_PCT
+    positionRiskPct: Double = MAX_POSITION_RISK_PCT,
+    val exitOnContradictoryFlags: Boolean = true,
+    val exitConditions: ConditionGroup? = null,
+    invalidationThreshold: Int = DEFAULT_INVALIDATION_THRESHOLD,
+    invalidationConfirmationScans: Int = DEFAULT_INVALIDATION_CONFIRMATION_SCANS
 ) : RuleAction {
     val side: String = side.trim().uppercase()
     val maxLeverage: Int = maxLeverage.coerceIn(1, MAX_LEVERAGE)
@@ -146,19 +166,29 @@ class PaperBotAction(
     val takeProfitPct: Double = takeProfitPct.coerceAtLeast(MIN_TP_PCT)
     val positionRiskPct: Double = positionRiskPct.coerceIn(MIN_POSITION_RISK_PCT, MAX_POSITION_RISK_PCT)
     val isolatedMarginOnly: Boolean = true
+    val invalidationThreshold: Int = invalidationThreshold.coerceAtLeast(1)
+    val invalidationConfirmationScans: Int = invalidationConfirmationScans.coerceAtLeast(1)
 
     fun copy(
         side: String = this.side,
         maxLeverage: Int = this.maxLeverage,
         stopLossPct: Double = this.stopLossPct,
         takeProfitPct: Double = this.takeProfitPct,
-        positionRiskPct: Double = this.positionRiskPct
+        positionRiskPct: Double = this.positionRiskPct,
+        exitOnContradictoryFlags: Boolean = this.exitOnContradictoryFlags,
+        exitConditions: ConditionGroup? = this.exitConditions,
+        invalidationThreshold: Int = this.invalidationThreshold,
+        invalidationConfirmationScans: Int = this.invalidationConfirmationScans
     ): PaperBotAction = PaperBotAction(
         side = side,
         maxLeverage = maxLeverage,
         stopLossPct = stopLossPct,
         takeProfitPct = takeProfitPct,
-        positionRiskPct = positionRiskPct
+        positionRiskPct = positionRiskPct,
+        exitOnContradictoryFlags = exitOnContradictoryFlags,
+        exitConditions = exitConditions,
+        invalidationThreshold = invalidationThreshold,
+        invalidationConfirmationScans = invalidationConfirmationScans
     )
 
     override fun equals(other: Any?): Boolean {
@@ -169,7 +199,11 @@ class PaperBotAction(
             stopLossPct == other.stopLossPct &&
             takeProfitPct == other.takeProfitPct &&
             positionRiskPct == other.positionRiskPct &&
-            isolatedMarginOnly == other.isolatedMarginOnly
+            isolatedMarginOnly == other.isolatedMarginOnly &&
+            exitOnContradictoryFlags == other.exitOnContradictoryFlags &&
+            exitConditions == other.exitConditions &&
+            invalidationThreshold == other.invalidationThreshold &&
+            invalidationConfirmationScans == other.invalidationConfirmationScans
     }
 
     override fun hashCode(): Int {
@@ -179,12 +213,19 @@ class PaperBotAction(
         result = 31 * result + takeProfitPct.hashCode()
         result = 31 * result + positionRiskPct.hashCode()
         result = 31 * result + isolatedMarginOnly.hashCode()
+        result = 31 * result + exitOnContradictoryFlags.hashCode()
+        result = 31 * result + (exitConditions?.hashCode() ?: 0)
+        result = 31 * result + invalidationThreshold
+        result = 31 * result + invalidationConfirmationScans
         return result
     }
 
     override fun toString(): String =
         "PaperBotAction(side=$side, maxLeverage=$maxLeverage, stopLossPct=$stopLossPct, " +
-            "takeProfitPct=$takeProfitPct, positionRiskPct=$positionRiskPct, isolatedMarginOnly=$isolatedMarginOnly)"
+            "takeProfitPct=$takeProfitPct, positionRiskPct=$positionRiskPct, " +
+            "isolatedMarginOnly=$isolatedMarginOnly, exitOnContradictoryFlags=$exitOnContradictoryFlags, " +
+            "exitConditions=$exitConditions, invalidationThreshold=$invalidationThreshold, " +
+            "invalidationConfirmationScans=$invalidationConfirmationScans)"
 
     companion object {
         const val MAX_LEVERAGE = 5
@@ -193,6 +234,8 @@ class PaperBotAction(
         const val MIN_TP_PCT = 0.1
         const val MIN_POSITION_RISK_PCT = 0.1
         const val MAX_POSITION_RISK_PCT = 1.0
+        const val DEFAULT_INVALIDATION_THRESHOLD = 50
+        const val DEFAULT_INVALIDATION_CONFIRMATION_SCANS = 2
     }
 }
 

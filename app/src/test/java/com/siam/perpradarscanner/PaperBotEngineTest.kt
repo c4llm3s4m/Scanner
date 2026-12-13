@@ -9,6 +9,18 @@ import com.siam.perpradarscanner.data.model.CleanGateChecklist
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.ValtVolatilityState
 import com.siam.perpradarscanner.data.model.WyckoffDebugState
+import com.siam.perpradarscanner.data.model.WarningFlag
+import com.siam.perpradarscanner.data.rule.BooleanCondition
+import com.siam.perpradarscanner.data.rule.BooleanField
+import com.siam.perpradarscanner.data.rule.BooleanOp
+import com.siam.perpradarscanner.data.rule.ConditionGroup
+import com.siam.perpradarscanner.data.rule.EnumCondition
+import com.siam.perpradarscanner.data.rule.EnumField
+import com.siam.perpradarscanner.data.rule.EnumOp
+import com.siam.perpradarscanner.data.rule.ExitReason
+import com.siam.perpradarscanner.data.rule.NumericCondition
+import com.siam.perpradarscanner.data.rule.NumericField
+import com.siam.perpradarscanner.data.rule.NumericOp
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
@@ -16,10 +28,6 @@ import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.RuleStore
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
-import com.siam.perpradarscanner.data.rule.ConditionGroup
-import com.siam.perpradarscanner.data.rule.BooleanCondition
-import com.siam.perpradarscanner.data.rule.BooleanField
-import com.siam.perpradarscanner.data.rule.BooleanOp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -41,10 +49,15 @@ class PaperBotEngineTest {
         livePrice: Double = 100.0,
         stage: String = "DISTRIBUTION",
         oiRegime: String = "LONG EXIT",
+        flowRegime: String = "EXPANSIVE SELLING",
         tradeability: Int = 65,
         crowd: Int = 55,
         change24hPct: Double = 22.0,
         isDeadMarket: Boolean = false,
+        warningFlags: List<WarningFlag> = emptyList(),
+        isLeveragedStandoff: Boolean = false,
+        isAPlusLongSignal: Boolean = false,
+        isAPlusShortSignal: Boolean = false,
         updatedAtMs: Long = 1_000_000L
     ): ScannerRowState = ScannerRowState(
         symbol = symbol,
@@ -62,11 +75,12 @@ class PaperBotEngineTest {
             oiRegime20 = "LONG EXIT"
         ),
         card7 = Card7OrderFlowRegimeState(
-            activeRegime = "EXPANSIVE SELLING",
+            activeRegime = flowRegime,
             deltaPct = -8.0,
             debugState = WyckoffDebugState(effortRatio = 1.3)
         ),
         card8 = Card8FlowConsensusState(
+            isLeveragedStandoff = isLeveragedStandoff,
             structuralDirectionScore = 42,
             tacticalDirectionScore = 38,
             inventoryScore = 44,
@@ -86,12 +100,12 @@ class PaperBotEngineTest {
         pendingStage = null,
         pendingBearSubStage = null,
         pendingCount = 0,
-        warningFlags = emptyList(),
+        warningFlags = warningFlags,
         isChoppy = false,
         cleanBullChecklist = CleanGateChecklist(isClean = false),
         cleanBearChecklist = CleanGateChecklist(isClean = false),
-        isAPlusLongSignal = false,
-        isAPlusShortSignal = false,
+        isAPlusLongSignal = isAPlusLongSignal,
+        isAPlusShortSignal = isAPlusShortSignal,
         isNearEarlyBull = false,
         updatedAtMs = updatedAtMs
     )
@@ -324,5 +338,365 @@ class PaperBotEngineTest {
         assertTrue(matchedOnTransition.matched)
         assertFalse(matchedOnTransition.suppressedByCooldown)
         assertEquals(2, matchedOnTransition.actionsToTrigger.size)
+    }
+
+    @Test
+    fun longInvalidation_distributionPlusExpansiveSelling_closesAfterTwoConsecutiveScans() {
+        val file = File(tempFolder.root, "paper_bot_long_invalidation.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "long_bot",
+            name = "Long Bull Bot",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 3,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 6.0,
+                    invalidationThreshold = 50,
+                    invalidationConfirmationScans = 2
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val entryRow = sampleRow(
+            symbol = "BTCUSDT",
+            timeframe = "5m",
+            livePrice = 100.0,
+            stage = "EARLY BULL",
+            flowRegime = "EXPANSIVE BUYING",
+            isAPlusLongSignal = true
+        )
+        val opened = engine.openPosition(rule, action, entryRow)
+        assertNotNull(opened)
+
+        // Scan 1: DISTRIBUTION (+30) + EXPANSIVE SELLING (+20) = 50 -> streak = 1, stays open
+        val scan1 = sampleRow(
+            symbol = "BTCUSDT",
+            timeframe = "5m",
+            livePrice = 101.0,
+            stage = "DISTRIBUTION",
+            flowRegime = "EXPANSIVE SELLING",
+            updatedAtMs = 2_000_000L
+        )
+        assertEquals(50, engine.computeContradictionScore(opened!!, scan1))
+        assertEquals(0, engine.evaluateScanCycleForRow(scan1, rules = listOf(rule)))
+        assertEquals(1, engine.openPositions.value.size)
+        assertEquals(50, engine.openPositions.value.first().contradictionScore)
+        assertEquals(1, engine.openPositions.value.first().contradictionStreak)
+
+        // Scan 2: sustained score = 50 -> streak = 2 -> closes with SIGNAL_INVALIDATED
+        val scan2 = scan1.copy(livePrice = 101.5, updatedAtMs = 2_045_000L)
+        assertEquals(1, engine.evaluateScanCycleForRow(scan2, rules = listOf(rule)))
+        assertTrue(engine.openPositions.value.isEmpty())
+        assertEquals(1, engine.closedPositions.value.size)
+        val closed = engine.closedPositions.value.first()
+        assertEquals(ExitReason.SIGNAL_INVALIDATED.name, closed.exitReason)
+        assertEquals(101.5, closed.exitPrice ?: 0.0, 1e-9)
+        assertEquals(50, closed.contradictionScore)
+        assertEquals(2, closed.contradictionStreak)
+    }
+
+    @Test
+    fun shortInvalidation_lateStageBullOrEarlyBull_closesAfterTwoConsecutiveScans() {
+        val file = File(tempFolder.root, "paper_bot_short_invalidation.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "short_bot",
+            name = "Short Fade Bot",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "SHORT",
+                    maxLeverage = 3,
+                    stopLossPct = 3.0,
+                    takeProfitPct = 5.0
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val entryRow = sampleRow(
+            symbol = "SOLUSDT",
+            timeframe = "15m",
+            livePrice = 100.0,
+            stage = "DISTRIBUTION",
+            flowRegime = "EXPANSIVE SELLING"
+        )
+        assertNotNull(engine.openPosition(rule, action, entryRow))
+
+        // Scan 1: LATE-STAGE BULL (+50) -> streak 1, stays open
+        val scan1 = sampleRow(
+            symbol = "SOLUSDT",
+            timeframe = "15m",
+            livePrice = 101.0,
+            stage = "LATE-STAGE BULL",
+            flowRegime = "BALANCED FLOW",
+            updatedAtMs = 2_000_000L
+        )
+        assertEquals(0, engine.evaluateScanCycleForRow(scan1, rules = listOf(rule)))
+        assertEquals(1, engine.openPositions.value.first().contradictionStreak)
+
+        // Scan 2: EARLY BULL (+50) -> streak 2 -> SIGNAL_INVALIDATED
+        val scan2 = scan1.copy(
+            confirmedStage = "EARLY BULL",
+            livePrice = 101.2,
+            updatedAtMs = 2_060_000L
+        )
+        assertEquals(1, engine.evaluateScanCycleForRow(scan2, rules = listOf(rule)))
+        assertTrue(engine.openPositions.value.isEmpty())
+        assertEquals(ExitReason.SIGNAL_INVALIDATED.name, engine.closedPositions.value.first().exitReason)
+    }
+
+    @Test
+    fun antiSelfCancellation_squeezeRiskAtEntry_keepsScoreZeroWhilePersisting() {
+        val file = File(tempFolder.root, "paper_bot_anti_self_cancel.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "squeeze_fade_short",
+            name = "Squeeze Fade Short",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.HAS_SQUEEZE_RISK, BooleanOp.IS, true))
+            ),
+            actions = listOf(PaperBotAction(side = "SHORT", maxLeverage = 3, stopLossPct = 2.5, takeProfitPct = 4.0))
+        )
+        val action = rule.actions.first() as PaperBotAction
+
+        val entryRow = sampleRow(
+            symbol = "PEPEUSDT",
+            timeframe = "5m",
+            livePrice = 100.0,
+            stage = "BULL EXHAUSTION",
+            flowRegime = "ASK ABSORPTION",
+            warningFlags = listOf(WarningFlag.SQUEEZE_RISK),
+            isLeveragedStandoff = true
+        )
+        val pos = engine.openPosition(rule, action, entryRow)
+        assertNotNull(pos)
+
+        // Subsequent scans with exact same pre-existing Squeeze Risk, Ask Absorption, and Standoff score 0
+        val persistRow1 = entryRow.copy(livePrice = 99.5, updatedAtMs = 2_000_000L)
+        val persistRow2 = entryRow.copy(livePrice = 99.0, updatedAtMs = 2_045_000L)
+        assertEquals(0, engine.computeContradictionScore(pos!!, persistRow1))
+        assertEquals(0, engine.evaluateScanCycleForRow(persistRow1, rules = listOf(rule)))
+        assertEquals(0, engine.evaluateScanCycleForRow(persistRow2, rules = listOf(rule)))
+        assertEquals(1, engine.openPositions.value.size)
+        assertEquals(0, engine.openPositions.value.first().contradictionScore)
+        assertEquals(0, engine.openPositions.value.first().contradictionStreak)
+    }
+
+    @Test
+    fun invalidationStreakResets_whenContradictionDropsBelowThreshold() {
+        val file = File(tempFolder.root, "paper_bot_streak_reset.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "long_streak_rule",
+            name = "Long Streak Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 3,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 5.0,
+                    invalidationThreshold = 50,
+                    invalidationConfirmationScans = 2
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val entryRow = sampleRow(
+            symbol = "AVAXUSDT",
+            timeframe = "5m",
+            livePrice = 100.0,
+            stage = "EARLY BULL",
+            flowRegime = "EXPANSIVE BUYING"
+        )
+        assertNotNull(engine.openPosition(rule, action, entryRow))
+
+        // Scan 1: score = 50 -> streak = 1, stays open
+        val scan1 = sampleRow(
+            symbol = "AVAXUSDT",
+            timeframe = "5m",
+            livePrice = 99.5,
+            stage = "DISTRIBUTION",
+            flowRegime = "EXPANSIVE SELLING",
+            updatedAtMs = 2_000_000L
+        )
+        assertEquals(0, engine.evaluateScanCycleForRow(scan1, rules = listOf(rule)))
+        assertEquals(1, engine.openPositions.value.first().contradictionStreak)
+
+        // Scan 2: score = 20 (EARLY BULL + EXPANSIVE SELLING) -> streak resets to 0, stays open
+        val scan2 = sampleRow(
+            symbol = "AVAXUSDT",
+            timeframe = "5m",
+            livePrice = 99.8,
+            stage = "EARLY BULL",
+            flowRegime = "EXPANSIVE SELLING",
+            updatedAtMs = 2_045_000L
+        )
+        assertEquals(0, engine.evaluateScanCycleForRow(scan2, rules = listOf(rule)))
+        assertEquals(1, engine.openPositions.value.size)
+        assertEquals(20, engine.openPositions.value.first().contradictionScore)
+        assertEquals(0, engine.openPositions.value.first().contradictionStreak)
+    }
+
+    @Test
+    fun globalSymbolTimeframeExclusivity_rejectsCrossRuleSamePair_allowsDifferentTimeframe() {
+        val file = File(tempFolder.root, "paper_bot_global_exclusivity.json")
+        val engine = PaperBotEngine(file)
+        val ruleA = TelemetryRule(
+            id = "rule_a",
+            name = "Rule A Short",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(PaperBotAction(side = "SHORT", maxLeverage = 3, stopLossPct = 2.0, takeProfitPct = 3.0))
+        )
+        val ruleBShort = TelemetryRule(
+            id = "rule_b_short",
+            name = "Rule B Short",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(PaperBotAction(side = "SHORT", maxLeverage = 2, stopLossPct = 2.0, takeProfitPct = 4.0))
+        )
+        val ruleBLong = TelemetryRule(
+            id = "rule_b_long",
+            name = "Rule B Long",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(PaperBotAction(side = "LONG", maxLeverage = 2, stopLossPct = 2.0, takeProfitPct = 4.0))
+        )
+
+        val row1m = sampleRow(symbol = "TNSRUSDT", timeframe = "1m", livePrice = 1.0)
+        assertNotNull(engine.openPosition(ruleA, ruleA.actions.first() as PaperBotAction, row1m))
+
+        // Different rule attempting SHORT or LONG on same (TNSRUSDT, 1m) must be rejected
+        assertNull(engine.openPosition(ruleBShort, ruleBShort.actions.first() as PaperBotAction, row1m))
+        assertNull(engine.openPosition(ruleBLong, ruleBLong.actions.first() as PaperBotAction, row1m))
+
+        // Different timeframe (5m) on TNSRUSDT is allowed
+        val row5m = sampleRow(symbol = "TNSRUSDT", timeframe = "5m", livePrice = 1.0)
+        assertNotNull(engine.openPosition(ruleBLong, ruleBLong.actions.first() as PaperBotAction, row5m))
+        assertEquals(2, engine.openPositions.value.size)
+    }
+
+    @Test
+    fun customExitConditions_closesImmediatelyWithRuleExit() {
+        val file = File(tempFolder.root, "paper_bot_custom_exit.json")
+        val engine = PaperBotEngine(file)
+        val evaluator = RuleEvaluator()
+        val exitConds = ConditionGroup(
+            all = listOf(
+                EnumCondition(EnumField.OI_REGIME, EnumOp.EQ, "NEW SHORTS"),
+                NumericCondition(NumericField.TRADE, NumericOp.LTE, 35.0)
+            )
+        )
+        val rule = TelemetryRule(
+            id = "custom_exit_rule",
+            name = "Custom Exit Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 3,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 5.0,
+                    exitOnContradictoryFlags = false,
+                    exitConditions = exitConds
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val entryRow = sampleRow(
+            symbol = "SUIUSDT",
+            timeframe = "5m",
+            livePrice = 2.0,
+            stage = "EARLY BULL",
+            oiRegime = "NEW LONGS",
+            flowRegime = "EXPANSIVE BUYING",
+            tradeability = 75
+        )
+        assertNotNull(engine.openPosition(rule, action, entryRow))
+
+        // Non-matching scan keeps position open
+        val neutralScan = entryRow.copy(livePrice = 2.05, updatedAtMs = 2_000_000L)
+        assertEquals(0, engine.evaluateScanCycleForRow(neutralScan, listOf(entryRow, neutralScan), listOf(rule), evaluator))
+        assertEquals(1, engine.openPositions.value.size)
+
+        // Exit condition satisfied -> immediate close with RULE_EXIT
+        val exitScan = sampleRow(
+            symbol = "SUIUSDT",
+            timeframe = "5m",
+            livePrice = 2.02,
+            stage = "EARLY BULL",
+            oiRegime = "NEW SHORTS",
+            flowRegime = "BALANCED FLOW",
+            tradeability = 30,
+            updatedAtMs = 2_045_000L
+        )
+        assertEquals(1, engine.evaluateScanCycleForRow(exitScan, listOf(entryRow, neutralScan, exitScan), listOf(rule), evaluator))
+        assertTrue(engine.openPositions.value.isEmpty())
+        val closed = engine.closedPositions.value.first()
+        assertEquals(ExitReason.RULE_EXIT.name, closed.exitReason)
+        assertEquals(2.02, closed.exitPrice ?: 0.0, 1e-9)
+    }
+
+    @Test
+    fun legacyPaperBotPositionsArchive_deserializesWithDefaultEntryThesisAndInvalidationFields() {
+        val file = File(tempFolder.root, "legacy_paper_positions.json")
+        file.writeText(
+            """
+            {
+              "virtualEquityUsd": 750.0,
+              "openPositions": [
+                {
+                  "id": "bot_1000_1",
+                  "ruleId": "preset_distribution_fade_sniper",
+                  "ruleName": "Distribution Fade Sniper",
+                  "symbol": "ETHUSDT",
+                  "timeframe": "5m",
+                  "side": "SHORT",
+                  "leverage": 3,
+                  "isolatedMarginOnly": true,
+                  "marginUsd": 250.0,
+                  "notionalUsd": 750.0,
+                  "entryPrice": 2000.0,
+                  "currentPrice": 1990.0,
+                  "stopLossPct": 2.0,
+                  "takeProfitPct": 3.0,
+                  "stopLossPrice": 2040.0,
+                  "takeProfitPrice": 1940.0,
+                  "unrealizedPnlPct": 1.5,
+                  "unrealizedPnlUsd": 3.75,
+                  "openedAtMs": 1000000,
+                  "isOpen": true
+                }
+              ],
+              "closedPositions": []
+            }
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val engine = PaperBotEngine(file)
+        assertEquals(1, engine.openPositions.value.size)
+        val pos = engine.openPositions.value.first()
+        assertEquals(0, pos.contradictionScore)
+        assertEquals(0, pos.contradictionStreak)
+        assertTrue(pos.exitOnContradictoryFlags)
+        assertEquals(50, pos.invalidationThreshold)
+        assertEquals(2, pos.invalidationConfirmationScans)
+        assertNull(pos.entryThesis.stage)
     }
 }

@@ -1239,14 +1239,22 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     private fun evaluateTelemetryRulesForBatch(rows: List<ScannerRowState>) {
         if (rows.isEmpty()) return
-        val enabledRules = ruleStore.rules.value.filter { it.enabled }
+        val allRules = ruleStore.rules.value
+        val enabledRules = allRules.filter { it.enabled }
         val alertsEnabled = _uiState.value.alertsEnabled
 
         for (row in rows) {
             telemetryHistoryBuffer.record(row)
-            if (enabledRules.isEmpty()) continue
-
             val history = telemetryHistoryBuffer.history(row.symbol, row.timeframe)
+
+            paperBotEngine.evaluateScanCycleForRow(
+                row = row,
+                historySnapshots = history,
+                rules = allRules,
+                ruleEvaluator = ruleEvaluator
+            )
+
+            if (enabledRules.isEmpty()) continue
             for (rule in enabledRules) {
                 val result = ruleEvaluator.evaluate(rule, history)
                 if (!result.matched || result.suppressedByCooldown) continue

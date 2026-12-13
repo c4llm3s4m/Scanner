@@ -100,6 +100,7 @@ import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
 import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
 import com.siam.perpradarscanner.ui.theme.AccentBlue
+import com.siam.perpradarscanner.ui.theme.AmberWarning
 import com.siam.perpradarscanner.ui.theme.CardBackground
 import com.siam.perpradarscanner.ui.theme.CoralNegative
 import com.siam.perpradarscanner.ui.theme.CyanAbsorption
@@ -1301,12 +1302,13 @@ private fun OutcomesTabContent(
                 message = "No tracked outcomes yet. Enabled rules with TAG actions will register forward return targets here."
             )
         } else {
+            val visibleOutcomes = remember(outcomes) { outcomes.take(200) }
             LazyColumn(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 8.dp)
             ) {
-                items(outcomes, key = { it.id }) { outcome ->
+                items(visibleOutcomes, key = { it.id }) { outcome ->
                     OutcomeCard(outcome = outcome)
                 }
             }
@@ -1793,6 +1795,12 @@ private fun OpenPaperBotCard(
                     SheetSummaryPill(text = position.timeframe, accent = AccentBlue)
                     SheetSummaryPill(text = position.side, accent = sideColor)
                     SheetSummaryPill(text = "ISOLATED • ${position.leverage}x", accent = CyanAbsorption)
+                    if (position.contradictionScore > 0 || position.contradictionStreak > 0) {
+                        SheetSummaryPill(
+                            text = "INV ${position.contradictionScore} (${position.contradictionStreak}/${position.invalidationConfirmationScans})",
+                            accent = AmberWarning
+                        )
+                    }
                 }
 
                 Spacer(modifier = Modifier.width(8.dp))
@@ -1874,6 +1882,8 @@ private fun ClosedPaperBotCard(position: PaperBotPosition) {
     val reasonColor = when (position.exitReason) {
         PaperBotEngine.REASON_TAKE_PROFIT -> GreenPositive
         PaperBotEngine.REASON_STOP_LOSS -> CoralNegative
+        PaperBotEngine.REASON_SIGNAL_INVALIDATED -> AmberWarning
+        PaperBotEngine.REASON_RULE_EXIT -> AccentBlue
         else -> GoldNeutral
     }
 

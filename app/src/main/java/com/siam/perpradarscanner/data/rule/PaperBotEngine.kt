@@ -2,6 +2,7 @@ package com.siam.perpradarscanner.data.rule
 
 import android.content.Context
 import com.siam.perpradarscanner.data.model.ScannerRowState
+import com.siam.perpradarscanner.data.model.WarningFlag
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,6 +12,25 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+@Serializable
+enum class ExitReason {
+    TAKE_PROFIT,
+    STOP_LOSS,
+    MANUAL_CLOSE,
+    SIGNAL_INVALIDATED,
+    RULE_EXIT
+}
+
+@Serializable
+data class EntryThesis(
+    val stage: String? = null,
+    val flowRegime: String? = null,
+    val warningFlags: Set<WarningFlag> = emptySet(),
+    val leveragedStandoff: Boolean = false,
+    val aPlusLong: Boolean = false,
+    val aPlusShort: Boolean = false
+)
 
 @Serializable
 data class PaperBotPosition(
@@ -38,7 +58,14 @@ data class PaperBotPosition(
     val exitReason: String? = null,
     val realizedPnlPct: Double? = null,
     val realizedPnlUsd: Double? = null,
-    val isOpen: Boolean = true
+    val isOpen: Boolean = true,
+    val entryThesis: EntryThesis = EntryThesis(),
+    val contradictionScore: Int = 0,
+    val contradictionStreak: Int = 0,
+    val exitOnContradictoryFlags: Boolean = true,
+    val exitConditions: ConditionGroup? = null,
+    val invalidationThreshold: Int = PaperBotAction.DEFAULT_INVALIDATION_THRESHOLD,
+    val invalidationConfirmationScans: Int = PaperBotAction.DEFAULT_INVALIDATION_CONFIRMATION_SCANS
 )
 
 @Serializable
@@ -83,7 +110,11 @@ class PaperBotEngine(private val storageFile: File) {
                 pos.copy(
                     leverage = pos.leverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE),
                     isolatedMarginOnly = true,
-                    isOpen = true
+                    isOpen = true,
+                    contradictionScore = pos.contradictionScore.coerceAtLeast(0),
+                    contradictionStreak = pos.contradictionStreak.coerceAtLeast(0),
+                    invalidationThreshold = pos.invalidationThreshold.coerceAtLeast(1),
+                    invalidationConfirmationScans = pos.invalidationConfirmationScans.coerceAtLeast(1)
                 )
             }
         val safeClosed = archive.closedPositions
@@ -92,7 +123,11 @@ class PaperBotEngine(private val storageFile: File) {
                 pos.copy(
                     leverage = pos.leverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE),
                     isolatedMarginOnly = true,
-                    isOpen = false
+                    isOpen = false,
+                    contradictionScore = pos.contradictionScore.coerceAtLeast(0),
+                    contradictionStreak = pos.contradictionStreak.coerceAtLeast(0),
+                    invalidationThreshold = pos.invalidationThreshold.coerceAtLeast(1),
+                    invalidationConfirmationScans = pos.invalidationConfirmationScans.coerceAtLeast(1)
                 )
             }
 
@@ -127,9 +162,9 @@ class PaperBotEngine(private val storageFile: File) {
         val currentOpen = _openPositions.value
         if (currentOpen.size >= MAX_OPEN_POSITIONS) return@synchronized null
 
+        // Global (symbol, timeframe) exclusivity across ALL rules and sides
         val alreadyOpen = currentOpen.any {
-            it.ruleId == rule.id &&
-                it.symbol == currentRow.symbol &&
+            it.symbol == currentRow.symbol &&
                 it.timeframe == currentRow.timeframe
         }
         if (alreadyOpen) return@synchronized null
@@ -161,6 +196,15 @@ class PaperBotEngine(private val storageFile: File) {
             entryPrice * (1.0 - safeTpPct / 100.0)
         }
 
+        val entryThesis = EntryThesis(
+            stage = currentRow.confirmedStage,
+            flowRegime = currentRow.card7.activeRegime,
+            warningFlags = currentRow.warningFlags.toSet(),
+            leveragedStandoff = currentRow.card8.isLeveragedStandoff,
+            aPlusLong = currentRow.isAPlusLongSignal,
+            aPlusShort = currentRow.isAPlusShortSignal
+        )
+
         val openedAt = if (currentRow.updatedAtMs > 0L) currentRow.updatedAtMs else System.currentTimeMillis()
         val position = PaperBotPosition(
             id = "bot_${openedAt}_${idCounter.getAndIncrement()}",
@@ -182,7 +226,14 @@ class PaperBotEngine(private val storageFile: File) {
             unrealizedPnlPct = 0.0,
             unrealizedPnlUsd = 0.0,
             openedAtMs = openedAt,
-            isOpen = true
+            isOpen = true,
+            entryThesis = entryThesis,
+            contradictionScore = 0,
+            contradictionStreak = 0,
+            exitOnContradictoryFlags = action.exitOnContradictoryFlags,
+            exitConditions = action.exitConditions,
+            invalidationThreshold = action.invalidationThreshold.coerceAtLeast(1),
+            invalidationConfirmationScans = action.invalidationConfirmationScans.coerceAtLeast(1)
         )
 
         _virtualEquityUsd.value = (equity - marginUsd).coerceAtLeast(0.0)
@@ -191,6 +242,205 @@ class PaperBotEngine(private val storageFile: File) {
         rebuildOpenSymbolIndex(updatedOpen)
         persistAtomically()
         position
+    }
+
+    fun computeContradictionScore(position: PaperBotPosition, row: ScannerRowState): Int {
+        val thesis = position.entryThesis
+        val currentStage = row.confirmedStage
+        val currentFlow = row.card7.activeRegime
+        val currentFlags = row.warningFlags
+        val standoffNow = row.card8.isLeveragedStandoff || WarningFlag.LEVERAGED_STANDOFF in currentFlags
+        val standoffAtEntry = thesis.leveragedStandoff || WarningFlag.LEVERAGED_STANDOFF in thesis.warningFlags
+
+        var score = 0
+        if (position.side == SIDE_LONG) {
+            // Strong thesis reversals
+            if (row.isAPlusShortSignal && !thesis.aPlusShort) {
+                score += 50
+            }
+            if (currentStage in BEAR_CONTRADICTION_STAGES && thesis.stage != currentStage) {
+                score += 50
+            }
+            // Structural deterioration
+            if (currentStage == "DISTRIBUTION" && thesis.stage != "DISTRIBUTION") {
+                score += 30
+            }
+            if (currentStage == "BULL EXHAUSTION" && thesis.stage != "BULL EXHAUSTION") {
+                score += 30
+            }
+            if (standoffNow && !standoffAtEntry) {
+                score += 25
+            }
+            // Bearish flow
+            if (currentFlow == "LONG TRAP" && thesis.flowRegime != "LONG TRAP") {
+                score += 25
+            }
+            if (currentFlow == "EXPANSIVE SELLING" && thesis.flowRegime != "EXPANSIVE SELLING") {
+                score += 20
+            }
+            if (currentFlow == "THIN-BID DROP" && thesis.flowRegime != "THIN-BID DROP") {
+                score += 20
+            }
+            // Bearish warnings (WarningFlag enum constants in codebase)
+            if (WarningFlag.LONG_TRAP in currentFlags && WarningFlag.LONG_TRAP !in thesis.warningFlags) {
+                score += 20
+            }
+        } else if (position.side == SIDE_SHORT) {
+            // Strong thesis reversals
+            if (row.isAPlusLongSignal && !thesis.aPlusLong) {
+                score += 50
+            }
+            if (currentStage in BULL_CONTRADICTION_STAGES && thesis.stage != currentStage) {
+                score += 50
+            }
+            // Structural deterioration
+            if (WarningFlag.SQUEEZE_RISK in currentFlags && WarningFlag.SQUEEZE_RISK !in thesis.warningFlags) {
+                score += 25
+            }
+            if (standoffNow && !standoffAtEntry) {
+                score += 25
+            }
+            // Bullish flow
+            if (currentFlow == "SHORT TRAP" && thesis.flowRegime != "SHORT TRAP") {
+                score += 25
+            }
+            if (currentFlow == "EXPANSIVE BUYING" && thesis.flowRegime != "EXPANSIVE BUYING") {
+                score += 20
+            }
+            if (currentFlow == "ASK ABSORPTION" && thesis.flowRegime != "ASK ABSORPTION") {
+                score += 20
+            }
+        }
+        return score
+    }
+
+    fun evaluateScanCycleForRow(
+        row: ScannerRowState,
+        historySnapshots: List<ScannerRowState> = listOf(row),
+        rules: List<TelemetryRule> = emptyList(),
+        ruleEvaluator: RuleEvaluator = RuleEvaluator(),
+        nowMs: Long = if (row.updatedAtMs > 0L) row.updatedAtMs else System.currentTimeMillis()
+    ): Int = synchronized(lock) {
+        val currentOpen = _openPositions.value
+        if (currentOpen.none { it.symbol == row.symbol && it.timeframe == row.timeframe }) {
+            return@synchronized 0
+        }
+
+        val effectiveHistory = if (historySnapshots.isNotEmpty()) historySnapshots else listOf(row)
+        val rulesById = rules.associateBy { it.id }
+
+        val remainingOpen = ArrayList<PaperBotPosition>(currentOpen.size)
+        val newlyClosed = ArrayList<PaperBotPosition>()
+        var equityDelta = 0.0
+        var anyStateChanged = false
+
+        for (pos in currentOpen) {
+            if (pos.symbol != row.symbol || pos.timeframe != row.timeframe) {
+                remainingOpen.add(pos)
+                continue
+            }
+
+            val ruleActions = rulesById[pos.ruleId]?.actions?.filterIsInstance<PaperBotAction>().orEmpty()
+            val matchingAction = ruleActions.firstOrNull { it.side == pos.side } ?: ruleActions.firstOrNull()
+
+            val exitConditions = matchingAction?.exitConditions ?: pos.exitConditions
+            val exitOnContradictoryFlags = matchingAction?.exitOnContradictoryFlags ?: pos.exitOnContradictoryFlags
+            val threshold = (matchingAction?.invalidationThreshold ?: pos.invalidationThreshold).coerceAtLeast(1)
+            val confirmationScans = (matchingAction?.invalidationConfirmationScans ?: pos.invalidationConfirmationScans)
+                .coerceAtLeast(1)
+
+            val exitPrice = row.livePrice.takeIf { it.isFinite() && it > 0.0 }
+                ?: pos.currentPrice.takeIf { it.isFinite() && it > 0.0 }
+                ?: pos.entryPrice
+            val (roePct, pnlUsd) = computeIsolatedPnl(pos, exitPrice)
+
+            val hasExitConditions = exitConditions != null &&
+                (exitConditions.all.isNotEmpty() || exitConditions.any.isNotEmpty())
+
+            if (hasExitConditions && ruleEvaluator.evaluateConditions(exitConditions, effectiveHistory)) {
+                val closedPos = pos.copy(
+                    currentPrice = exitPrice,
+                    unrealizedPnlPct = roePct,
+                    unrealizedPnlUsd = pnlUsd,
+                    closedAtMs = nowMs,
+                    exitPrice = exitPrice,
+                    exitReason = REASON_RULE_EXIT,
+                    realizedPnlPct = roePct,
+                    realizedPnlUsd = pnlUsd,
+                    isOpen = false
+                )
+                newlyClosed.add(closedPos)
+                equityDelta += (pos.marginUsd + pnlUsd).coerceAtLeast(0.0)
+                anyStateChanged = true
+            } else if (exitOnContradictoryFlags) {
+                val score = computeContradictionScore(pos, row)
+                val nextStreak = if (score >= threshold) pos.contradictionStreak + 1 else 0
+
+                if (nextStreak >= confirmationScans) {
+                    val closedPos = pos.copy(
+                        currentPrice = exitPrice,
+                        unrealizedPnlPct = roePct,
+                        unrealizedPnlUsd = pnlUsd,
+                        closedAtMs = nowMs,
+                        exitPrice = exitPrice,
+                        exitReason = REASON_SIGNAL_INVALIDATED,
+                        realizedPnlPct = roePct,
+                        realizedPnlUsd = pnlUsd,
+                        isOpen = false,
+                        contradictionScore = score,
+                        contradictionStreak = nextStreak
+                    )
+                    newlyClosed.add(closedPos)
+                    equityDelta += (pos.marginUsd + pnlUsd).coerceAtLeast(0.0)
+                    anyStateChanged = true
+                } else {
+                    if (pos.contradictionScore != score ||
+                        pos.contradictionStreak != nextStreak ||
+                        pos.currentPrice != exitPrice
+                    ) {
+                        anyStateChanged = true
+                    }
+                    remainingOpen.add(
+                        pos.copy(
+                            currentPrice = exitPrice,
+                            unrealizedPnlPct = roePct,
+                            unrealizedPnlUsd = pnlUsd,
+                            contradictionScore = score,
+                            contradictionStreak = nextStreak
+                        )
+                    )
+                }
+            } else {
+                if (pos.contradictionScore != 0 ||
+                    pos.contradictionStreak != 0 ||
+                    pos.currentPrice != exitPrice
+                ) {
+                    anyStateChanged = true
+                }
+                remainingOpen.add(
+                    pos.copy(
+                        currentPrice = exitPrice,
+                        unrealizedPnlPct = roePct,
+                        unrealizedPnlUsd = pnlUsd,
+                        contradictionScore = 0,
+                        contradictionStreak = 0
+                    )
+                )
+            }
+        }
+
+        if (newlyClosed.isNotEmpty()) {
+            _virtualEquityUsd.value = (_virtualEquityUsd.value + equityDelta).coerceAtLeast(0.0)
+            _openPositions.value = remainingOpen
+            _closedPositions.value = (newlyClosed + _closedPositions.value).take(MAX_CLOSED_POSITIONS)
+            rebuildOpenSymbolIndex(remainingOpen)
+            persistAtomically()
+        } else if (anyStateChanged) {
+            _openPositions.value = remainingOpen
+            persistAtomically()
+        }
+
+        newlyClosed.size
     }
 
     fun onLivePriceTick(
@@ -368,8 +618,21 @@ class PaperBotEngine(private val storageFile: File) {
 
         const val SIDE_LONG = "LONG"
         const val SIDE_SHORT = "SHORT"
-        const val REASON_TAKE_PROFIT = "TAKE_PROFIT"
-        const val REASON_STOP_LOSS = "STOP_LOSS"
-        const val REASON_MANUAL_CLOSE = "MANUAL_CLOSE"
+        val REASON_TAKE_PROFIT = ExitReason.TAKE_PROFIT.name
+        val REASON_STOP_LOSS = ExitReason.STOP_LOSS.name
+        val REASON_MANUAL_CLOSE = ExitReason.MANUAL_CLOSE.name
+        val REASON_SIGNAL_INVALIDATED = ExitReason.SIGNAL_INVALIDATED.name
+        val REASON_RULE_EXIT = ExitReason.RULE_EXIT.name
+
+        private val BEAR_CONTRADICTION_STAGES = setOf(
+            "EARLY / ESTABLISHED BEAR",
+            "LATE-STAGE BEAR / SQUEEZE RISK"
+        )
+
+        private val BULL_CONTRADICTION_STAGES = setOf(
+            "EARLY BULL",
+            "ESTABLISHED BULL",
+            "LATE-STAGE BULL"
+        )
     }
 }

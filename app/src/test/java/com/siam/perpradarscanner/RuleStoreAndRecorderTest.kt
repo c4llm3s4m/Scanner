@@ -25,7 +25,9 @@ import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.RuleStore
+import com.siam.perpradarscanner.data.model.WarningFlag
 import com.siam.perpradarscanner.data.rule.TagEventAction
+import com.siam.perpradarscanner.data.rule.TelemetryExtractor
 import com.siam.perpradarscanner.data.rule.TelemetryRule
 import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
 import org.junit.Assert.assertEquals
@@ -556,5 +558,118 @@ class RuleStoreAndRecorderTest {
         assertTrue(legacyCsvLines.first { it.contains("ADAUSDT") }.endsWith(",SHORT TRAP,LONG,4.0000"))
         assertTrue(legacyCsvLines.first { it.contains("SUIUSDT") }.endsWith(",EXPANSIVE BUYING,LONG,5.0000"))
         assertTrue(legacyCsvLines.first { it.contains("PEPEUSDT") }.endsWith(",ASK ABSORPTION,SHORT,6.0000"))
+    }
+
+    @Test
+    fun ruleEventRecorder_capsTrackedOutcomesAt2500AndPreservesAllInCsvAndReload() {
+        assertEquals(2500, RuleEventRecorder.MAX_TRACKED_OUTCOMES)
+        val eventsFile = File(tempFolder.root, "cap_2500_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        val rule = RuleStore.defaultPresets().first { it.id == "preset_aplus_long_harvester" }
+        val tagAction = TagEventAction(tag = "A_PLUS_LONG", trackOutcomeMinutes = 30)
+        val totalInserted = RuleEventRecorder.MAX_TRACKED_OUTCOMES + 15
+
+        for (i in 1..totalInserted) {
+            val row = sampleRow(
+                symbol = "SYM${i}USDT",
+                livePrice = 100.0 + i,
+                updatedAtMs = 1_000_000L + i * 1_000L
+            )
+            recorder.registerOutcomeTag(rule, tagAction, row)
+        }
+
+        val current = recorder.trackedOutcomes.value
+        assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES, current.size)
+        // Newest inserted rows are kept at head; oldest 15 are evicted
+        assertEquals("SYM${totalInserted}USDT", current.first().symbol)
+        assertEquals("SYM16USDT", current.last().symbol)
+
+        // CSV exports all 2500 rows + header line
+        val csvLines = recorder.exportOutcomesCsv().trim().lines()
+        assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES + 1, csvLines.size)
+
+        // Reload preserves all 2500 rows
+        val reloaded = RuleEventRecorder(eventsFile)
+        assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES, reloaded.trackedOutcomes.value.size)
+    }
+
+    @Test
+    fun paperBotAction_backwardCompatibleDeserialization_andNewBooleanFieldsRoundTrip() {
+        // Legacy JSON without new invalidation fields deserializes with defaults
+        val legacyRuleJson = """
+            [
+              {
+                "id": "legacy_bot_rule",
+                "name": "Legacy Bot Rule",
+                "enabled": true,
+                "conditions": {
+                  "all": [{"type": "boolean", "field": "IS_DEAD_MARKET", "op": "IS", "value": false}]
+                },
+                "actions": [
+                  {
+                    "type": "paper_bot",
+                    "side": "SHORT",
+                    "maxLeverage": 3,
+                    "stopLossPct": 2.0,
+                    "takeProfitPct": 3.0,
+                    "positionRiskPct": 1.0,
+                    "isolatedMarginOnly": true
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val legacyRule = RuleJson.decodeRules(legacyRuleJson).single()
+        val legacyBot = legacyRule.actions.single() as PaperBotAction
+        assertTrue(legacyBot.exitOnContradictoryFlags)
+        assertNull(legacyBot.exitConditions)
+        assertEquals(50, legacyBot.invalidationThreshold)
+        assertEquals(2, legacyBot.invalidationConfirmationScans)
+
+        // New invalidation fields + IS_LEVERAGED_STANDOFF / HAS_SQUEEZE_RISK round-trip intact
+        val exitConds = ConditionGroup(
+            any = listOf(
+                BooleanCondition(BooleanField.IS_LEVERAGED_STANDOFF, BooleanOp.IS, true),
+                BooleanCondition(BooleanField.HAS_SQUEEZE_RISK, BooleanOp.IS, true)
+            )
+        )
+        val modernRule = TelemetryRule(
+            id = "modern_bot_rule",
+            name = "Modern Bot Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "SHORT",
+                    maxLeverage = 4,
+                    stopLossPct = 1.5,
+                    takeProfitPct = 4.0,
+                    positionRiskPct = 0.75,
+                    exitOnContradictoryFlags = false,
+                    exitConditions = exitConds,
+                    invalidationThreshold = 75,
+                    invalidationConfirmationScans = 3
+                )
+            )
+        )
+        val encoded = RuleJson.encodeRules(listOf(modernRule))
+        val decoded = RuleJson.decodeRules(encoded).single()
+        val decodedBot = decoded.actions.single() as PaperBotAction
+        assertFalse(decodedBot.exitOnContradictoryFlags)
+        assertEquals(exitConds, decodedBot.exitConditions)
+        assertEquals(75, decodedBot.invalidationThreshold)
+        assertEquals(3, decodedBot.invalidationConfirmationScans)
+        assertEquals(modernRule, decoded)
+
+        val standoffRow = sampleRow().let { base ->
+            base.copy(
+                card8 = base.card8.copy(isLeveragedStandoff = true),
+                warningFlags = listOf(WarningFlag.SQUEEZE_RISK)
+            )
+        }
+        assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.IS_LEVERAGED_STANDOFF))
+        assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.HAS_SQUEEZE_RISK))
     }
 }
