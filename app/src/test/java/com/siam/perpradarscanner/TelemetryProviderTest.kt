@@ -17,6 +17,7 @@ import com.siam.perpradarscanner.data.rule.NumericCondition
 import com.siam.perpradarscanner.data.rule.NumericField
 import com.siam.perpradarscanner.data.rule.NumericOp
 import com.siam.perpradarscanner.data.rule.PaperBotAction
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.RuleStore
@@ -49,6 +50,10 @@ class TelemetryProviderTest {
             "text/csv",
             TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/outcomes")
         )
+        assertEquals(
+            "text/csv",
+            TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/bot_trades")
+        )
 
         assertEquals(
             TelemetryProvider.TelemetryRoute.RULES,
@@ -57,6 +62,10 @@ class TelemetryProviderTest {
         assertEquals(
             TelemetryProvider.TelemetryRoute.OUTCOMES,
             TelemetryProvider.resolveRoute(TelemetryProvider.OUTCOMES_URI_STRING)
+        )
+        assertEquals(
+            TelemetryProvider.TelemetryRoute.BOT_TRADES,
+            TelemetryProvider.resolveRoute(TelemetryProvider.BOT_TRADES_URI_STRING)
         )
 
         assertNull(TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/unknown"))
@@ -234,5 +243,99 @@ class TelemetryProviderTest {
         assertTrue(lines[1].contains("ETHUSDT"))
         assertTrue(lines[1].contains(",true,2000,1940,-3.0000,"))
         assertTrue(lines[1].contains(",DISTRIBUTION,LONG EXIT,ABSORPTION,SHORT,3.0000"))
+    }
+
+    @Test
+    fun readClosedPositionsCsvPayload_streamsPersistedClosedBotTradesCsv() {
+        val positionsFile = File(tempFolder.root, PaperBotEngine.FILE_NAME)
+        val engine = PaperBotEngine(positionsFile)
+
+        val rule = TelemetryRule(
+            id = "preset_dist_fade",
+            name = "Distribution Fade Sniper",
+            enabled = true,
+            conditions = ConditionGroup(
+                all = listOf(
+                    EnumCondition(
+                        field = EnumField.CONFIRMED_STAGE,
+                        op = EnumOp.EQ,
+                        value = "DISTRIBUTION"
+                    )
+                )
+            ),
+            actions = listOf(
+                PaperBotAction(side = "SHORT", maxLeverage = 3, stopLossPct = 2.0, takeProfitPct = 3.0)
+            )
+        )
+        val entryTimeMs = 1_000_000L
+        val row = ScannerRowState(
+            symbol = "ETHUSDT",
+            timeframe = "5m",
+            livePrice = 2000.0,
+            activeCandleOpen = 1980.0,
+            priceChange24hPct = 21.0,
+            quoteVolume24h = 800_000_000.0,
+            isPinned = false,
+            card3 = Card3SmpeState(capitalRatio = 1.3),
+            card6 = Card6OiFlowRegimeState(
+                activeRegime = "LONG EXIT",
+                oiDeltaPercent = -0.8,
+                oiDelta20Pct = -1.5,
+                oiRegime20 = "LONG UNWIND"
+            ),
+            card7 = Card7OrderFlowRegimeState(
+                activeRegime = "ABSORPTION",
+                deltaPct = -8.5,
+                debugState = WyckoffDebugState(effortRatio = 1.45)
+            ),
+            card8 = Card8FlowConsensusState(
+                structuralDirectionScore = 30,
+                tacticalDirectionScore = 25,
+                inventoryScore = 35,
+                crowdingRiskScore = 62,
+                tradeabilityScore = 36,
+                tradeabilityTier = "MODERATE",
+                campaignStage = "DISTRIBUTION"
+            ),
+            valtState = ValtVolatilityState(
+                volScaleFactor = 1.15,
+                rawIntensityYardstick = 2.0,
+                latestRawMovePct = 1.3,
+                isDeadMarket = false
+            ),
+            confirmedStage = "DISTRIBUTION",
+            confirmedBearSubStage = BearSubStage.NONE,
+            pendingStage = null,
+            pendingBearSubStage = null,
+            pendingCount = 0,
+            warningFlags = emptyList(),
+            isChoppy = false,
+            cleanBullChecklist = CleanGateChecklist(isClean = false),
+            cleanBearChecklist = CleanGateChecklist(isClean = false),
+            isAPlusLongSignal = false,
+            isAPlusShortSignal = false,
+            isNearEarlyBull = false,
+            updatedAtMs = entryTimeMs
+        )
+
+        val action = rule.actions.single() as PaperBotAction
+        assertNotNull(engine.openPosition(rule, action, row))
+        // Drawdown tick at 2020 (+1% adverse on SHORT -> -3% ROE at 3x)
+        assertEquals(0, engine.onLivePriceTick("ETHUSDT", 2020.0, nowMs = entryTimeMs + 30_000L))
+        // Take profit at 1940 (+3% favorable on SHORT -> +9% ROE at 3x)
+        assertEquals(1, engine.onLivePriceTick("ETHUSDT", 1940.0, nowMs = entryTimeMs + 60_000L))
+
+        val csvBytes = TelemetryProvider.readClosedPositionsCsvPayload(positionsFile)
+        val stream = ByteArrayOutputStream()
+        TelemetryProvider.writePayloadToOutputStream(csvBytes, stream)
+        val csvText = stream.toString(Charsets.UTF_8.name())
+
+        val lines = csvText.trimEnd().lines()
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].startsWith("id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice,"))
+        assertTrue(lines[0].contains("maxAdverseExcursionPct,maxFavorableExcursionPct"))
+        assertTrue(lines[1].contains(",preset_dist_fade,Distribution Fade Sniper,ETHUSDT,5m,SHORT,3,"))
+        assertTrue(lines[1].contains(",2000,1940,TAKE_PROFIT,9.0000,"))
+        assertTrue(lines[1].contains(",-3.0000,9.0000,"))
     }
 }

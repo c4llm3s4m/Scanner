@@ -894,12 +894,13 @@ private fun EventsTabContent(
         return
     }
 
+    val visibleEvents = remember(events) { events.take(200) }
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(bottom = 8.dp)
     ) {
-        items(events, key = { it.id }) { event ->
+        items(visibleEvents, key = { it.id }) { event ->
             val expanded = expandedEventIds[event.id] == true
             Surface(
                 color = CardBackground,
@@ -1707,6 +1708,7 @@ private fun BotsTabContent(
             }
         }
 
+        val visibleClosedPositions = remember(closedPositions) { closedPositions.take(200) }
         if (openPositions.isEmpty() && closedPositions.isEmpty()) {
             EmptyTabNotice(
                 message = "No paper bot positions yet. Enabled rules with PAPER BOT actions (max 5x isolated) will simulate trades here."
@@ -1744,7 +1746,7 @@ private fun BotsTabContent(
                             modifier = Modifier.padding(top = if (openPositions.isNotEmpty()) 4.dp else 0.dp)
                         )
                     }
-                    items(closedPositions, key = { it.id }) { pos ->
+                    items(visibleClosedPositions, key = { it.id }) { pos ->
                         ClosedPaperBotCard(position = pos)
                     }
                 }

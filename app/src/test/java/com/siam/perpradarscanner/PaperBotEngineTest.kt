@@ -698,5 +698,92 @@ class PaperBotEngineTest {
         assertEquals(50, pos.invalidationThreshold)
         assertEquals(2, pos.invalidationConfirmationScans)
         assertNull(pos.entryThesis.stage)
+        assertEquals(0.0, pos.maxAdverseExcursionPct, 1e-9)
+        assertEquals(0.0, pos.maxFavorableExcursionPct, 1e-9)
+    }
+
+    @Test
+    fun maeAndMfeTracking_andExportClosedPositionsCsv_capsAt1000() {
+        assertEquals(1000, PaperBotEngine.MAX_CLOSED_POSITIONS)
+
+        val file = File(tempFolder.root, "paper_bot_mae_mfe.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "mae_mfe_rule",
+            name = "MAE MFE, Bot",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 4,
+                    stopLossPct = 3.0,
+                    takeProfitPct = 4.0,
+                    invalidationThreshold = 50,
+                    invalidationConfirmationScans = 2
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val entryRow = sampleRow(
+            symbol = "BTCUSDT",
+            timeframe = "5m",
+            livePrice = 100.0,
+            stage = "EARLY BULL",
+            flowRegime = "EXPANSIVE BUYING",
+            updatedAtMs = 1_000_000L
+        )
+        val opened = engine.openPosition(rule, action, entryRow)
+        assertNotNull(opened)
+
+        // Tick 1: favorable +2% raw -> +8% ROE at 4x (MFE = +8.0, MAE = 0.0)
+        assertEquals(0, engine.onLivePriceTick("BTCUSDT", 102.0, nowMs = 1_010_000L))
+        var live = engine.openPositions.value.first()
+        assertEquals(0.0, live.maxAdverseExcursionPct, 1e-6)
+        assertEquals(8.0, live.maxFavorableExcursionPct, 1e-6)
+
+        // Tick 2: adverse -1.5% raw -> -6% ROE at 4x (MFE = +8.0, MAE = -6.0)
+        assertEquals(0, engine.onLivePriceTick("BTCUSDT", 98.5, nowMs = 1_020_000L))
+        live = engine.openPositions.value.first()
+        assertEquals(-6.0, live.maxAdverseExcursionPct, 1e-6)
+        assertEquals(8.0, live.maxFavorableExcursionPct, 1e-6)
+
+        // Scan-cycle update at 98.0 (-2% raw -> -8% ROE) updates MAE further to -8.0
+        val scan1 = sampleRow(
+            symbol = "BTCUSDT",
+            timeframe = "5m",
+            livePrice = 98.0,
+            stage = "DISTRIBUTION",
+            flowRegime = "EXPANSIVE SELLING",
+            updatedAtMs = 1_030_000L
+        )
+        assertEquals(0, engine.evaluateScanCycleForRow(scan1, rules = listOf(rule)))
+        live = engine.openPositions.value.first()
+        assertEquals(-8.0, live.maxAdverseExcursionPct, 1e-6)
+        assertEquals(8.0, live.maxFavorableExcursionPct, 1e-6)
+
+        // Closing TP tick at 104.5 (+4.5% raw -> +18% ROE at 4x) updates MFE on closing tick
+        assertEquals(1, engine.onLivePriceTick("BTCUSDT", 104.5, nowMs = 1_040_000L))
+        val closed = engine.closedPositions.value.single()
+        assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, closed.exitReason)
+        assertEquals(18.0, closed.realizedPnlPct ?: 0.0, 1e-6)
+        assertEquals(-8.0, closed.maxAdverseExcursionPct, 1e-6)
+        assertEquals(18.0, closed.maxFavorableExcursionPct, 1e-6)
+
+        // Verify persistence and CSV export
+        val reloaded = PaperBotEngine(file)
+        val csv = reloaded.exportClosedPositionsCsv()
+        val lines = csv.trimEnd().lines()
+        assertEquals(2, lines.size)
+        assertEquals(
+            "id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice," +
+                "exitReason,realizedPnlPct,realizedPnlUsd,maxAdverseExcursionPct,maxFavorableExcursionPct," +
+                "contradictionScore,contradictionStreak,invalidationThreshold,invalidationConfirmationScans," +
+                "openedAtMs,closedAtMs",
+            lines[0]
+        )
+        assertTrue(lines[1].contains("\"MAE MFE, Bot\""))
+        assertTrue(lines[1].contains(",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000"))
     }
 }

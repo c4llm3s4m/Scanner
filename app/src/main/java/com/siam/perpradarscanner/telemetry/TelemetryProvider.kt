@@ -6,6 +6,7 @@ import android.content.UriMatcher
 import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.RuleStore
@@ -16,14 +17,16 @@ import java.net.URI
 
 /**
  * Read-only, signature-protected [ContentProvider] exposing PerpRadarScanner's persisted
- * [com.siam.perpradarscanner.data.rule.TelemetryRule] definitions (`/rules`) and
- * tracked outcome telemetry CSV (`/outcomes`) to trusted companion apps such as PerpRadarAnalyzer.
+ * [com.siam.perpradarscanner.data.rule.TelemetryRule] definitions (`/rules`),
+ * tracked outcome telemetry CSV (`/outcomes`), and closed paper-bot trades CSV (`/bot_trades`)
+ * to trusted companion apps such as PerpRadarAnalyzer.
  */
 class TelemetryProvider : ContentProvider() {
 
     private val uriMatcher = UriMatcher(UriMatcher.NO_MATCH).apply {
         addURI(AUTHORITY, PATH_RULES, CODE_RULES)
         addURI(AUTHORITY, PATH_OUTCOMES, CODE_OUTCOMES)
+        addURI(AUTHORITY, PATH_BOT_TRADES, CODE_BOT_TRADES)
     }
 
     override fun onCreate(): Boolean = true
@@ -31,6 +34,7 @@ class TelemetryProvider : ContentProvider() {
     override fun getType(uri: Uri): String? = when (uriMatcher.match(uri)) {
         CODE_RULES -> MIME_TYPE_JSON
         CODE_OUTCOMES -> MIME_TYPE_CSV
+        CODE_BOT_TRADES -> MIME_TYPE_CSV
         else -> null
     }
 
@@ -49,6 +53,11 @@ class TelemetryProvider : ContentProvider() {
             CODE_OUTCOMES -> {
                 val csv = RuleEventRecorder(appContext).exportOutcomesCsv()
                 MIME_TYPE_CSV to csv.toByteArray(Charsets.UTF_8)
+            }
+            CODE_BOT_TRADES -> {
+                MIME_TYPE_CSV to PaperBotEngine.readClosedPositionsCsvPayload(
+                    File(appContext.filesDir, PaperBotEngine.FILE_NAME)
+                )
             }
             else -> throw FileNotFoundException("Unknown telemetry URI: $uri")
         }
@@ -96,22 +105,26 @@ class TelemetryProvider : ContentProvider() {
 
     internal enum class TelemetryRoute(val code: Int, val mimeType: String) {
         RULES(CODE_RULES, MIME_TYPE_JSON),
-        OUTCOMES(CODE_OUTCOMES, MIME_TYPE_CSV)
+        OUTCOMES(CODE_OUTCOMES, MIME_TYPE_CSV),
+        BOT_TRADES(CODE_BOT_TRADES, MIME_TYPE_CSV)
     }
 
     companion object {
         const val AUTHORITY = "com.siam.perpradarscanner.telemetry"
         const val PATH_RULES = "rules"
         const val PATH_OUTCOMES = "outcomes"
+        const val PATH_BOT_TRADES = "bot_trades"
 
         const val MIME_TYPE_JSON = "application/json"
         const val MIME_TYPE_CSV = "text/csv"
 
         const val RULES_URI_STRING = "content://$AUTHORITY/$PATH_RULES"
         const val OUTCOMES_URI_STRING = "content://$AUTHORITY/$PATH_OUTCOMES"
+        const val BOT_TRADES_URI_STRING = "content://$AUTHORITY/$PATH_BOT_TRADES"
 
         private const val CODE_RULES = 1
         private const val CODE_OUTCOMES = 2
+        private const val CODE_BOT_TRADES = 3
 
         internal fun validateReadMode(mode: String) {
             if (mode != "r") {
@@ -126,6 +139,7 @@ class TelemetryProvider : ContentProvider() {
             return when (parsed.path) {
                 "/$PATH_RULES" -> TelemetryRoute.RULES
                 "/$PATH_OUTCOMES" -> TelemetryRoute.OUTCOMES
+                "/$PATH_BOT_TRADES" -> TelemetryRoute.BOT_TRADES
                 else -> null
             }
         }
@@ -142,6 +156,9 @@ class TelemetryProvider : ContentProvider() {
             val csv = RuleEventRecorder(eventsFile).exportOutcomesCsv()
             return csv.toByteArray(Charsets.UTF_8)
         }
+
+        internal fun readClosedPositionsCsvPayload(positionsFile: File): ByteArray =
+            PaperBotEngine.readClosedPositionsCsvPayload(positionsFile)
 
         internal fun writePayloadToOutputStream(payload: ByteArray, outputStream: OutputStream) {
             outputStream.write(payload)

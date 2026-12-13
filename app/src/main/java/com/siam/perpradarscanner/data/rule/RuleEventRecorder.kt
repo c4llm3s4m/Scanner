@@ -376,7 +376,7 @@ class RuleEventRecorder(private val storageFile: File) {
 
     companion object {
         const val FILE_NAME = "rule_events.json"
-        const val MAX_RECORDED_EVENTS = 250
+        const val MAX_RECORDED_EVENTS = 1000
         const val MAX_TRACKED_OUTCOMES = 2500
     }
 }

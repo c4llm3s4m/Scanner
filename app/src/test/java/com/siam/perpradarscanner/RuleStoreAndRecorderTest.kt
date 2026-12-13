@@ -592,6 +592,7 @@ class RuleStoreAndRecorderTest {
         // Reload preserves all 2500 rows
         val reloaded = RuleEventRecorder(eventsFile)
         assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES, reloaded.trackedOutcomes.value.size)
+        assertEquals(1000, RuleEventRecorder.MAX_RECORDED_EVENTS)
     }
 
     @Test
