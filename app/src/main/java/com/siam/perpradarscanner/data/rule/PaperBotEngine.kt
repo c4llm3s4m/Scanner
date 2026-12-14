@@ -3,12 +3,15 @@ package com.siam.perpradarscanner.data.rule
 import android.content.Context
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.WarningFlag
+import com.siam.perpradarscanner.data.network.ExchangeInfoCache
+import com.siam.perpradarscanner.data.network.SymbolTradingRules
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
+import java.math.BigDecimal
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
@@ -21,7 +24,8 @@ enum class ExitReason {
     STOP_LOSS,
     MANUAL_CLOSE,
     SIGNAL_INVALIDATED,
-    RULE_EXIT
+    RULE_EXIT,
+    LIQUIDATION
 }
 
 @Serializable
@@ -77,7 +81,19 @@ data class PaperBotPosition(
     @SerialName("maxDcaEntries")
     val maxDcaEntries: Int = PaperBotAction.DEFAULT_MAX_DCA_ENTRIES,
     @SerialName("minDcaStepPct")
-    val minDcaStepPct: Double = PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT
+    val minDcaStepPct: Double = PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT,
+    @SerialName("takerFeeRatePct")
+    val takerFeeRatePct: Double = PaperBotEngine.DEFAULT_TAKER_FEE_RATE_PCT,
+    @SerialName("feesPaidUsd")
+    val feesPaidUsd: Double = 0.0,
+    @SerialName("fundingPaidUsd")
+    val fundingPaidUsd: Double = 0.0,
+    @SerialName("lastFundingSettledAtMs")
+    val lastFundingSettledAtMs: Long = 0L,
+    @SerialName("netRealizedPnlUsd")
+    val netRealizedPnlUsd: Double? = null,
+    @SerialName("netRealizedPnlPct")
+    val netRealizedPnlPct: Double? = null
 )
 
 @Serializable
@@ -87,9 +103,15 @@ private data class PaperBotArchive(
     val closedPositions: List<PaperBotPosition> = emptyList()
 )
 
-class PaperBotEngine(private val storageFile: File) {
+class PaperBotEngine(
+    private val storageFile: File,
+    private val exchangeInfoCache: ExchangeInfoCache = ExchangeInfoCache()
+) {
 
-    constructor(context: Context) : this(File(context.filesDir, FILE_NAME))
+    constructor(
+        context: Context,
+        exchangeInfoCache: ExchangeInfoCache = ExchangeInfoCache()
+    ) : this(File(context.filesDir, FILE_NAME), exchangeInfoCache)
 
     private val lock = Any()
     private val idCounter = AtomicLong(1L)
@@ -103,6 +125,9 @@ class PaperBotEngine(private val storageFile: File) {
 
     private val _closedPositions = MutableStateFlow<List<PaperBotPosition>>(emptyList())
     val closedPositions: StateFlow<List<PaperBotPosition>> = _closedPositions.asStateFlow()
+
+    private val _lastSkipReason = MutableStateFlow<String?>(null)
+    val lastSkipReason: StateFlow<String?> = _lastSkipReason.asStateFlow()
 
     init {
         loadFromDisk()
@@ -118,59 +143,56 @@ class PaperBotEngine(private val storageFile: File) {
         val safeEquity = archive.virtualEquityUsd.takeIf { it.isFinite() && it >= 0.0 } ?: INITIAL_EQUITY_USD
         val safeOpen = archive.openPositions
             .take(MAX_OPEN_POSITIONS)
-            .map { pos ->
-                pos.copy(
-                    leverage = pos.leverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE),
-                    isolatedMarginOnly = true,
-                    isOpen = true,
-                    contradictionScore = pos.contradictionScore.coerceAtLeast(0),
-                    contradictionStreak = pos.contradictionStreak.coerceAtLeast(0),
-                    invalidationThreshold = pos.invalidationThreshold.coerceAtLeast(1),
-                    invalidationConfirmationScans = pos.invalidationConfirmationScans.coerceAtLeast(1),
-                    maxAdverseExcursionPct = pos.maxAdverseExcursionPct
-                        .takeIf { it.isFinite() }?.coerceAtMost(0.0) ?: 0.0,
-                    maxFavorableExcursionPct = pos.maxFavorableExcursionPct
-                        .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0,
-                    entryCount = pos.entryCount.coerceAtLeast(1),
-                    maxDcaEntries = pos.maxDcaEntries.coerceIn(
-                        PaperBotAction.MIN_DCA_ENTRIES,
-                        PaperBotAction.MAX_DCA_ENTRIES
-                    ),
-                    minDcaStepPct = (pos.minDcaStepPct.takeIf { it.isFinite() }
-                        ?: PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT)
-                        .coerceIn(PaperBotAction.MIN_DCA_STEP_PCT, PaperBotAction.MAX_DCA_STEP_PCT)
-                )
-            }
+            .map { pos -> sanitizePosition(pos, isOpenFlag = true) }
         val safeClosed = archive.closedPositions
             .take(MAX_CLOSED_POSITIONS)
-            .map { pos ->
-                pos.copy(
-                    leverage = pos.leverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE),
-                    isolatedMarginOnly = true,
-                    isOpen = false,
-                    contradictionScore = pos.contradictionScore.coerceAtLeast(0),
-                    contradictionStreak = pos.contradictionStreak.coerceAtLeast(0),
-                    invalidationThreshold = pos.invalidationThreshold.coerceAtLeast(1),
-                    invalidationConfirmationScans = pos.invalidationConfirmationScans.coerceAtLeast(1),
-                    maxAdverseExcursionPct = pos.maxAdverseExcursionPct
-                        .takeIf { it.isFinite() }?.coerceAtMost(0.0) ?: 0.0,
-                    maxFavorableExcursionPct = pos.maxFavorableExcursionPct
-                        .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0,
-                    entryCount = pos.entryCount.coerceAtLeast(1),
-                    maxDcaEntries = pos.maxDcaEntries.coerceIn(
-                        PaperBotAction.MIN_DCA_ENTRIES,
-                        PaperBotAction.MAX_DCA_ENTRIES
-                    ),
-                    minDcaStepPct = (pos.minDcaStepPct.takeIf { it.isFinite() }
-                        ?: PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT)
-                        .coerceIn(PaperBotAction.MIN_DCA_STEP_PCT, PaperBotAction.MAX_DCA_STEP_PCT)
-                )
-            }
+            .map { pos -> sanitizePosition(pos, isOpenFlag = false) }
 
         _virtualEquityUsd.value = safeEquity
         _openPositions.value = safeOpen
         _closedPositions.value = safeClosed
         rebuildOpenSymbolIndex(safeOpen)
+    }
+
+    private fun sanitizePosition(pos: PaperBotPosition, isOpenFlag: Boolean): PaperBotPosition {
+        val safeTakerFee = pos.takerFeeRatePct
+            .takeIf { it.isFinite() && it >= 0.0 }
+            ?: DEFAULT_TAKER_FEE_RATE_PCT
+        val safeFeesPaid = pos.feesPaidUsd
+            .takeIf { it.isFinite() && it >= 0.0 }
+            ?: 0.0
+        val safeFundingPaid = pos.fundingPaidUsd
+            .takeIf { it.isFinite() }
+            ?: 0.0
+        val safeNetUsd = pos.netRealizedPnlUsd?.takeIf { it.isFinite() }
+        val safeNetPct = pos.netRealizedPnlPct?.takeIf { it.isFinite() }
+        return pos.copy(
+            leverage = pos.leverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE),
+            isolatedMarginOnly = true,
+            isOpen = isOpenFlag,
+            contradictionScore = pos.contradictionScore.coerceAtLeast(0),
+            contradictionStreak = pos.contradictionStreak.coerceAtLeast(0),
+            invalidationThreshold = pos.invalidationThreshold.coerceAtLeast(1),
+            invalidationConfirmationScans = pos.invalidationConfirmationScans.coerceAtLeast(1),
+            maxAdverseExcursionPct = pos.maxAdverseExcursionPct
+                .takeIf { it.isFinite() }?.coerceAtMost(0.0) ?: 0.0,
+            maxFavorableExcursionPct = pos.maxFavorableExcursionPct
+                .takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0,
+            entryCount = pos.entryCount.coerceAtLeast(1),
+            maxDcaEntries = pos.maxDcaEntries.coerceIn(
+                PaperBotAction.MIN_DCA_ENTRIES,
+                PaperBotAction.MAX_DCA_ENTRIES
+            ),
+            minDcaStepPct = (pos.minDcaStepPct.takeIf { it.isFinite() }
+                ?: PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT)
+                .coerceIn(PaperBotAction.MIN_DCA_STEP_PCT, PaperBotAction.MAX_DCA_STEP_PCT),
+            takerFeeRatePct = safeTakerFee,
+            feesPaidUsd = safeFeesPaid,
+            fundingPaidUsd = safeFundingPaid,
+            lastFundingSettledAtMs = pos.lastFundingSettledAtMs.coerceAtLeast(0L),
+            netRealizedPnlUsd = safeNetUsd,
+            netRealizedPnlPct = safeNetPct
+        )
     }
 
     private fun rebuildOpenSymbolIndex(positions: List<PaperBotPosition>) {
@@ -189,11 +211,20 @@ class PaperBotEngine(private val storageFile: File) {
         action: PaperBotAction,
         currentRow: ScannerRowState
     ): PaperBotPosition? = synchronized(lock) {
-        val entryPrice = currentRow.livePrice
-        if (!entryPrice.isFinite() || entryPrice <= 0.0) return@synchronized null
+        val rawEntryPrice = currentRow.livePrice
+        if (!rawEntryPrice.isFinite() || rawEntryPrice <= 0.0) return@synchronized null
 
         val safeSide = action.side.trim().uppercase()
         if (safeSide != SIDE_LONG && safeSide != SIDE_SHORT) return@synchronized null
+
+        val rules = exchangeInfoCache.getRulesOrDefault(currentRow.symbol)
+        if (!rules.status.equals(SymbolTradingRules.STATUS_TRADING, ignoreCase = true)) {
+            _lastSkipReason.value = "${currentRow.symbol}: contract status ${rules.status} is not TRADING"
+            return@synchronized null
+        }
+
+        val entryPrice = ExchangeInfoCache.roundPriceToTick(rawEntryPrice, rules.tickSize)
+            .takeIf { it.isFinite() && it > 0.0 } ?: rawEntryPrice
 
         val currentOpen = _openPositions.value
 
@@ -242,6 +273,17 @@ class PaperBotEngine(private val storageFile: File) {
                 .coerceAtMost(availableFreeEquity)
             if (!addMarginUsd.isFinite() || addMarginUsd <= 0.0) return@synchronized null
 
+            val dcaSizing = ExchangeInfoCache.validateOrderSizing(
+                marginUsd = addMarginUsd,
+                leverage = existing.leverage,
+                entryPrice = entryPrice,
+                rules = rules
+            )
+            if (!dcaSizing.isValid) {
+                _lastSkipReason.value = "${currentRow.symbol} DCA: ${dcaSizing.reason ?: "Order sizing invalid"}"
+                return@synchronized null
+            }
+
             val addNotionalUsd = addMarginUsd * existing.leverage
             val oldQty = existing.notionalUsd / existing.entryPrice
             val addQty = addNotionalUsd / entryPrice
@@ -251,16 +293,14 @@ class PaperBotEngine(private val storageFile: File) {
             val newNotionalUsd = existing.notionalUsd + addNotionalUsd
             val newMarginUsd = existing.marginUsd + addMarginUsd
             val newAvgEntry = newNotionalUsd / totalQty
-            val newStopLossPrice = if (safeSide == SIDE_LONG) {
-                newAvgEntry * (1.0 - existing.stopLossPct / 100.0)
-            } else {
-                newAvgEntry * (1.0 + existing.stopLossPct / 100.0)
-            }
-            val newTakeProfitPrice = if (safeSide == SIDE_LONG) {
-                newAvgEntry * (1.0 + existing.takeProfitPct / 100.0)
-            } else {
-                newAvgEntry * (1.0 - existing.takeProfitPct / 100.0)
-            }
+            val (newStopLossPrice, newTakeProfitPrice) = snapTargetsToTick(
+                anchorPrice = newAvgEntry,
+                side = safeSide,
+                slPct = existing.stopLossPct,
+                tpPct = existing.takeProfitPct,
+                tickSize = rules.tickSize
+            )
+            val addFeeUsd = addNotionalUsd * (existing.takerFeeRatePct / 100.0)
 
             val mergedDraft = existing.copy(
                 marginUsd = newMarginUsd,
@@ -270,7 +310,8 @@ class PaperBotEngine(private val storageFile: File) {
                 stopLossPrice = newStopLossPrice,
                 takeProfitPrice = newTakeProfitPrice,
                 entryCount = existing.entryCount + 1,
-                contradictionStreak = 0
+                contradictionStreak = 0,
+                feesPaidUsd = existing.feesPaidUsd + addFeeUsd
             )
             val (roePct, pnlUsd) = computeIsolatedPnl(mergedDraft, entryPrice)
             val mergedPosition = mergedDraft.copy(
@@ -281,6 +322,7 @@ class PaperBotEngine(private val storageFile: File) {
             )
 
             _virtualEquityUsd.value = (availableFreeEquity - addMarginUsd).coerceAtLeast(0.0)
+            _lastSkipReason.value = null
             val updatedOpen = currentOpen.map { if (it.id == existing.id) mergedPosition else it }
             _openPositions.value = updatedOpen
             rebuildOpenSymbolIndex(updatedOpen)
@@ -317,17 +359,26 @@ class PaperBotEngine(private val storageFile: File) {
             .coerceAtMost(availableFreeEquity)
         if (!marginUsd.isFinite() || marginUsd <= 0.0) return@synchronized null
 
+        val sizingCheck = ExchangeInfoCache.validateOrderSizing(
+            marginUsd = marginUsd,
+            leverage = safeLeverage,
+            entryPrice = entryPrice,
+            rules = rules
+        )
+        if (!sizingCheck.isValid) {
+            _lastSkipReason.value = "${currentRow.symbol}: ${sizingCheck.reason ?: "Order sizing invalid"}"
+            return@synchronized null
+        }
+
         val notionalUsd = marginUsd * safeLeverage
-        val stopLossPrice = if (safeSide == SIDE_LONG) {
-            entryPrice * (1.0 - safeSlPct / 100.0)
-        } else {
-            entryPrice * (1.0 + safeSlPct / 100.0)
-        }
-        val takeProfitPrice = if (safeSide == SIDE_LONG) {
-            entryPrice * (1.0 + safeTpPct / 100.0)
-        } else {
-            entryPrice * (1.0 - safeTpPct / 100.0)
-        }
+        val (stopLossPrice, takeProfitPrice) = snapTargetsToTick(
+            anchorPrice = entryPrice,
+            side = safeSide,
+            slPct = safeSlPct,
+            tpPct = safeTpPct,
+            tickSize = rules.tickSize
+        )
+        val entryFeeUsd = notionalUsd * (DEFAULT_TAKER_FEE_RATE_PCT / 100.0)
 
         val entryThesis = EntryThesis(
             stage = currentRow.confirmedStage,
@@ -369,10 +420,15 @@ class PaperBotEngine(private val storageFile: File) {
             invalidationConfirmationScans = action.invalidationConfirmationScans.coerceAtLeast(1),
             entryCount = 1,
             maxDcaEntries = action.maxDcaEntries,
-            minDcaStepPct = action.minDcaStepPct
+            minDcaStepPct = action.minDcaStepPct,
+            takerFeeRatePct = DEFAULT_TAKER_FEE_RATE_PCT,
+            feesPaidUsd = entryFeeUsd,
+            fundingPaidUsd = 0.0,
+            lastFundingSettledAtMs = openedAt
         )
 
         _virtualEquityUsd.value = (availableFreeEquity - marginUsd).coerceAtLeast(0.0)
+        _lastSkipReason.value = null
         val updatedOpen = (listOf(position) + currentOpen).take(MAX_OPEN_POSITIONS)
         _openPositions.value = updatedOpen
         rebuildOpenSymbolIndex(updatedOpen)
@@ -455,7 +511,9 @@ class PaperBotEngine(private val storageFile: File) {
         historySnapshots: List<ScannerRowState> = listOf(row),
         rules: List<TelemetryRule> = emptyList(),
         ruleEvaluator: RuleEvaluator = RuleEvaluator(),
-        nowMs: Long = if (row.updatedAtMs > 0L) row.updatedAtMs else System.currentTimeMillis()
+        nowMs: Long = if (row.updatedAtMs > 0L) row.updatedAtMs else System.currentTimeMillis(),
+        lastFundingRate: Double? = null,
+        nextFundingTimeMs: Long? = null
     ): Int = synchronized(lock) {
         val currentOpen = _openPositions.value
         if (currentOpen.none { it.symbol == row.symbol && it.timeframe == row.timeframe }) {
@@ -476,76 +534,78 @@ class PaperBotEngine(private val storageFile: File) {
                 continue
             }
 
-            val ruleActions = rulesById[pos.ruleId]?.actions?.filterIsInstance<PaperBotAction>().orEmpty()
-            val matchingAction = ruleActions.firstOrNull { it.side == pos.side } ?: ruleActions.firstOrNull()
+            val (settledPos, fundingSettled) = settleFundingIfDue(
+                pos = pos,
+                nowMs = nowMs,
+                lastFundingRate = lastFundingRate,
+                nextFundingTimeMs = nextFundingTimeMs
+            )
+            if (fundingSettled) anyStateChanged = true
 
-            val exitConditions = matchingAction?.exitConditions ?: pos.exitConditions
-            val exitOnContradictoryFlags = matchingAction?.exitOnContradictoryFlags ?: pos.exitOnContradictoryFlags
-            val threshold = (matchingAction?.invalidationThreshold ?: pos.invalidationThreshold).coerceAtLeast(1)
-            val confirmationScans = (matchingAction?.invalidationConfirmationScans ?: pos.invalidationConfirmationScans)
+            val ruleActions = rulesById[settledPos.ruleId]?.actions?.filterIsInstance<PaperBotAction>().orEmpty()
+            val matchingAction = ruleActions.firstOrNull { it.side == settledPos.side } ?: ruleActions.firstOrNull()
+
+            val exitConditions = matchingAction?.exitConditions ?: settledPos.exitConditions
+            val exitOnContradictoryFlags = matchingAction?.exitOnContradictoryFlags ?: settledPos.exitOnContradictoryFlags
+            val threshold = (matchingAction?.invalidationThreshold ?: settledPos.invalidationThreshold).coerceAtLeast(1)
+            val confirmationScans = (matchingAction?.invalidationConfirmationScans ?: settledPos.invalidationConfirmationScans)
                 .coerceAtLeast(1)
 
             val exitPrice = row.livePrice.takeIf { it.isFinite() && it > 0.0 }
-                ?: pos.currentPrice.takeIf { it.isFinite() && it > 0.0 }
-                ?: pos.entryPrice
-            val (roePct, pnlUsd) = computeIsolatedPnl(pos, exitPrice)
-            val updatedMae = minOf(pos.maxAdverseExcursionPct, roePct)
-            val updatedMfe = maxOf(pos.maxFavorableExcursionPct, roePct)
+                ?: settledPos.currentPrice.takeIf { it.isFinite() && it > 0.0 }
+                ?: settledPos.entryPrice
+            val (roePct, pnlUsd) = computeIsolatedPnl(settledPos, exitPrice)
+            val updatedMae = minOf(settledPos.maxAdverseExcursionPct, roePct)
+            val updatedMfe = maxOf(settledPos.maxFavorableExcursionPct, roePct)
 
             val hasExitConditions = exitConditions != null &&
                 (exitConditions.all.isNotEmpty() || exitConditions.any.isNotEmpty())
 
             if (hasExitConditions && ruleEvaluator.evaluateConditions(exitConditions, effectiveHistory)) {
-                val closedPos = pos.copy(
-                    currentPrice = exitPrice,
-                    unrealizedPnlPct = roePct,
-                    unrealizedPnlUsd = pnlUsd,
-                    closedAtMs = nowMs,
+                val closedPos = buildClosedPosition(
+                    pos = settledPos,
                     exitPrice = exitPrice,
                     exitReason = REASON_RULE_EXIT,
-                    realizedPnlPct = roePct,
-                    realizedPnlUsd = pnlUsd,
-                    isOpen = false,
-                    maxAdverseExcursionPct = updatedMae,
-                    maxFavorableExcursionPct = updatedMfe
+                    closedAtMs = nowMs,
+                    grossRoePct = roePct,
+                    grossPnlUsd = pnlUsd,
+                    updatedMae = updatedMae,
+                    updatedMfe = updatedMfe
                 )
                 newlyClosed.add(closedPos)
-                equityDelta += (pos.marginUsd + pnlUsd).coerceAtLeast(0.0)
+                equityDelta += (settledPos.marginUsd + pnlUsd).coerceAtLeast(0.0)
                 anyStateChanged = true
             } else if (exitOnContradictoryFlags) {
-                val score = computeContradictionScore(pos, row)
-                val nextStreak = if (score >= threshold) pos.contradictionStreak + 1 else 0
+                val score = computeContradictionScore(settledPos, row)
+                val nextStreak = if (score >= threshold) settledPos.contradictionStreak + 1 else 0
 
                 if (nextStreak >= confirmationScans) {
-                    val closedPos = pos.copy(
-                        currentPrice = exitPrice,
-                        unrealizedPnlPct = roePct,
-                        unrealizedPnlUsd = pnlUsd,
-                        closedAtMs = nowMs,
+                    val closedPos = buildClosedPosition(
+                        pos = settledPos,
                         exitPrice = exitPrice,
                         exitReason = REASON_SIGNAL_INVALIDATED,
-                        realizedPnlPct = roePct,
-                        realizedPnlUsd = pnlUsd,
-                        isOpen = false,
+                        closedAtMs = nowMs,
+                        grossRoePct = roePct,
+                        grossPnlUsd = pnlUsd,
+                        updatedMae = updatedMae,
+                        updatedMfe = updatedMfe,
                         contradictionScore = score,
-                        contradictionStreak = nextStreak,
-                        maxAdverseExcursionPct = updatedMae,
-                        maxFavorableExcursionPct = updatedMfe
+                        contradictionStreak = nextStreak
                     )
                     newlyClosed.add(closedPos)
-                    equityDelta += (pos.marginUsd + pnlUsd).coerceAtLeast(0.0)
+                    equityDelta += (settledPos.marginUsd + pnlUsd).coerceAtLeast(0.0)
                     anyStateChanged = true
                 } else {
-                    if (pos.contradictionScore != score ||
-                        pos.contradictionStreak != nextStreak ||
-                        pos.currentPrice != exitPrice ||
-                        updatedMae != pos.maxAdverseExcursionPct ||
-                        updatedMfe != pos.maxFavorableExcursionPct
+                    if (settledPos.contradictionScore != score ||
+                        settledPos.contradictionStreak != nextStreak ||
+                        settledPos.currentPrice != exitPrice ||
+                        updatedMae != settledPos.maxAdverseExcursionPct ||
+                        updatedMfe != settledPos.maxFavorableExcursionPct
                     ) {
                         anyStateChanged = true
                     }
                     remainingOpen.add(
-                        pos.copy(
+                        settledPos.copy(
                             currentPrice = exitPrice,
                             unrealizedPnlPct = roePct,
                             unrealizedPnlUsd = pnlUsd,
@@ -557,16 +617,16 @@ class PaperBotEngine(private val storageFile: File) {
                     )
                 }
             } else {
-                if (pos.contradictionScore != 0 ||
-                    pos.contradictionStreak != 0 ||
-                    pos.currentPrice != exitPrice ||
-                    updatedMae != pos.maxAdverseExcursionPct ||
-                    updatedMfe != pos.maxFavorableExcursionPct
+                if (settledPos.contradictionScore != 0 ||
+                    settledPos.contradictionStreak != 0 ||
+                    settledPos.currentPrice != exitPrice ||
+                    updatedMae != settledPos.maxAdverseExcursionPct ||
+                    updatedMfe != settledPos.maxFavorableExcursionPct
                 ) {
                     anyStateChanged = true
                 }
                 remainingOpen.add(
-                    pos.copy(
+                    settledPos.copy(
                         currentPrice = exitPrice,
                         unrealizedPnlPct = roePct,
                         unrealizedPnlUsd = pnlUsd,
@@ -596,7 +656,9 @@ class PaperBotEngine(private val storageFile: File) {
     fun onLivePriceTick(
         symbol: String,
         livePrice: Double,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        lastFundingRate: Double? = null,
+        nextFundingTimeMs: Long? = null
     ): Int {
         if (!livePrice.isFinite() || livePrice <= 0.0 || !hasOpenPosition(symbol)) return 0
 
@@ -608,6 +670,7 @@ class PaperBotEngine(private val storageFile: File) {
             val newlyClosed = ArrayList<PaperBotPosition>()
             var equityDelta = 0.0
             var anyPriceChanged = false
+            var anyFundingChanged = false
 
             for (pos in currentOpen) {
                 if (pos.symbol != symbol) {
@@ -615,36 +678,41 @@ class PaperBotEngine(private val storageFile: File) {
                     continue
                 }
 
-                val (roePct, pnlUsd) = computeIsolatedPnl(pos, livePrice)
-                val updatedMae = minOf(pos.maxAdverseExcursionPct, roePct)
-                val updatedMfe = maxOf(pos.maxFavorableExcursionPct, roePct)
-                val triggerReason = evaluateTriggerReason(pos, livePrice)
+                val (settledPos, fundingSettled) = settleFundingIfDue(
+                    pos = pos,
+                    nowMs = nowMs,
+                    lastFundingRate = lastFundingRate,
+                    nextFundingTimeMs = nextFundingTimeMs
+                )
+                if (fundingSettled) anyFundingChanged = true
+
+                val (roePct, pnlUsd) = computeIsolatedPnl(settledPos, livePrice)
+                val updatedMae = minOf(settledPos.maxAdverseExcursionPct, roePct)
+                val updatedMfe = maxOf(settledPos.maxFavorableExcursionPct, roePct)
+                val triggerReason = evaluateTriggerReason(settledPos, livePrice)
                 if (triggerReason != null) {
-                    val closedPos = pos.copy(
-                        currentPrice = livePrice,
-                        unrealizedPnlPct = roePct,
-                        unrealizedPnlUsd = pnlUsd,
-                        closedAtMs = nowMs,
+                    val closedPos = buildClosedPosition(
+                        pos = settledPos,
                         exitPrice = livePrice,
                         exitReason = triggerReason,
-                        realizedPnlPct = roePct,
-                        realizedPnlUsd = pnlUsd,
-                        isOpen = false,
-                        maxAdverseExcursionPct = updatedMae,
-                        maxFavorableExcursionPct = updatedMfe
+                        closedAtMs = nowMs,
+                        grossRoePct = roePct,
+                        grossPnlUsd = pnlUsd,
+                        updatedMae = updatedMae,
+                        updatedMfe = updatedMfe
                     )
                     newlyClosed.add(closedPos)
-                    equityDelta += (pos.marginUsd + pnlUsd).coerceAtLeast(0.0)
+                    equityDelta += (settledPos.marginUsd + pnlUsd).coerceAtLeast(0.0)
                     anyPriceChanged = true
                 } else {
-                    if (pos.currentPrice != livePrice ||
-                        updatedMae != pos.maxAdverseExcursionPct ||
-                        updatedMfe != pos.maxFavorableExcursionPct
+                    if (settledPos.currentPrice != livePrice ||
+                        updatedMae != settledPos.maxAdverseExcursionPct ||
+                        updatedMfe != settledPos.maxFavorableExcursionPct
                     ) {
                         anyPriceChanged = true
                     }
                     remainingOpen.add(
-                        pos.copy(
+                        settledPos.copy(
                             currentPrice = livePrice,
                             unrealizedPnlPct = roePct,
                             unrealizedPnlUsd = pnlUsd,
@@ -661,6 +729,9 @@ class PaperBotEngine(private val storageFile: File) {
                 _closedPositions.value = (newlyClosed + _closedPositions.value).take(MAX_CLOSED_POSITIONS)
                 rebuildOpenSymbolIndex(remainingOpen)
                 persistAtomically()
+            } else if (anyFundingChanged) {
+                _openPositions.value = remainingOpen
+                persistAtomically()
             } else if (anyPriceChanged) {
                 _openPositions.value = remainingOpen
             }
@@ -671,31 +742,36 @@ class PaperBotEngine(private val storageFile: File) {
 
     fun closePositionManually(
         positionId: String,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        lastFundingRate: Double? = null,
+        nextFundingTimeMs: Long? = null
     ): PaperBotPosition? = synchronized(lock) {
         val currentOpen = _openPositions.value
         val target = currentOpen.firstOrNull { it.id == positionId } ?: return@synchronized null
 
-        val exitPrice = target.currentPrice.takeIf { it.isFinite() && it > 0.0 } ?: target.entryPrice
-        val (roePct, pnlUsd) = computeIsolatedPnl(target, exitPrice)
-        val updatedMae = minOf(target.maxAdverseExcursionPct, roePct)
-        val updatedMfe = maxOf(target.maxFavorableExcursionPct, roePct)
-        val closed = target.copy(
-            currentPrice = exitPrice,
-            unrealizedPnlPct = roePct,
-            unrealizedPnlUsd = pnlUsd,
-            closedAtMs = nowMs,
+        val (settledTarget, _) = settleFundingIfDue(
+            pos = target,
+            nowMs = nowMs,
+            lastFundingRate = lastFundingRate,
+            nextFundingTimeMs = nextFundingTimeMs
+        )
+        val exitPrice = settledTarget.currentPrice.takeIf { it.isFinite() && it > 0.0 } ?: settledTarget.entryPrice
+        val (roePct, pnlUsd) = computeIsolatedPnl(settledTarget, exitPrice)
+        val updatedMae = minOf(settledTarget.maxAdverseExcursionPct, roePct)
+        val updatedMfe = maxOf(settledTarget.maxFavorableExcursionPct, roePct)
+        val closed = buildClosedPosition(
+            pos = settledTarget,
             exitPrice = exitPrice,
             exitReason = REASON_MANUAL_CLOSE,
-            realizedPnlPct = roePct,
-            realizedPnlUsd = pnlUsd,
-            isOpen = false,
-            maxAdverseExcursionPct = updatedMae,
-            maxFavorableExcursionPct = updatedMfe
+            closedAtMs = nowMs,
+            grossRoePct = roePct,
+            grossPnlUsd = pnlUsd,
+            updatedMae = updatedMae,
+            updatedMfe = updatedMfe
         )
 
         val remainingOpen = currentOpen.filterNot { it.id == positionId }
-        _virtualEquityUsd.value = (_virtualEquityUsd.value + (target.marginUsd + pnlUsd).coerceAtLeast(0.0))
+        _virtualEquityUsd.value = (_virtualEquityUsd.value + (settledTarget.marginUsd + pnlUsd).coerceAtLeast(0.0))
             .coerceAtLeast(0.0)
         _openPositions.value = remainingOpen
         _closedPositions.value = (listOf(closed) + _closedPositions.value).take(MAX_CLOSED_POSITIONS)
@@ -710,9 +786,16 @@ class PaperBotEngine(private val storageFile: File) {
             "id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice," +
                 "exitReason,realizedPnlPct,realizedPnlUsd,maxAdverseExcursionPct,maxFavorableExcursionPct," +
                 "contradictionScore,contradictionStreak,invalidationThreshold,invalidationConfirmationScans," +
-                "openedAtMs,closedAtMs,entryCount"
+                "openedAtMs,closedAtMs,entryCount,feesPaidUsd,fundingPaidUsd,netRealizedPnlPct"
         )
         for (pos in _closedPositions.value) {
+            val computedNetPct = pos.netRealizedPnlPct ?: pos.realizedPnlUsd?.let { gross ->
+                if (pos.marginUsd > 0.0) {
+                    (((gross - pos.feesPaidUsd - pos.fundingPaidUsd).coerceAtLeast(-pos.marginUsd)) / pos.marginUsd) * 100.0
+                } else {
+                    0.0
+                }
+            }
             sb.append(csvCell(pos.id)).append(',')
             sb.append(csvCell(pos.ruleId)).append(',')
             sb.append(csvCell(pos.ruleName)).append(',')
@@ -734,7 +817,10 @@ class PaperBotEngine(private val storageFile: File) {
             sb.append(pos.invalidationConfirmationScans).append(',')
             sb.append(pos.openedAtMs).append(',')
             sb.append(pos.closedAtMs?.toString() ?: "").append(',')
-            sb.append(pos.entryCount)
+            sb.append(pos.entryCount).append(',')
+            sb.append("%.4f".format(Locale.US, pos.feesPaidUsd)).append(',')
+            sb.append("%.4f".format(Locale.US, pos.fundingPaidUsd)).append(',')
+            sb.append(computedNetPct?.let { "%.4f".format(Locale.US, it) } ?: "")
             sb.appendLine()
         }
         sb.toString()
@@ -744,8 +830,145 @@ class PaperBotEngine(private val storageFile: File) {
         _virtualEquityUsd.value = INITIAL_EQUITY_USD
         _openPositions.value = emptyList()
         _closedPositions.value = emptyList()
+        _lastSkipReason.value = null
         openSymbols.clear()
         persistAtomically()
+    }
+
+    private fun snapTargetsToTick(
+        anchorPrice: Double,
+        side: String,
+        slPct: Double,
+        tpPct: Double,
+        tickSize: Double
+    ): Pair<Double, Double> {
+        val rawSl = if (side == SIDE_LONG) {
+            anchorPrice * (1.0 - slPct / 100.0)
+        } else {
+            anchorPrice * (1.0 + slPct / 100.0)
+        }
+        val rawTp = if (side == SIDE_LONG) {
+            anchorPrice * (1.0 + tpPct / 100.0)
+        } else {
+            anchorPrice * (1.0 - tpPct / 100.0)
+        }
+        var sl = ExchangeInfoCache.roundPriceToTick(rawSl, tickSize)
+        var tp = ExchangeInfoCache.roundPriceToTick(rawTp, tickSize)
+        if (tickSize.isFinite() && tickSize > 0.0) {
+            val bdAnchor = BigDecimal.valueOf(anchorPrice)
+            val bdTick = BigDecimal.valueOf(tickSize)
+            if (side == SIDE_LONG) {
+                if (sl >= anchorPrice) {
+                    sl = bdAnchor.subtract(bdTick).toDouble().coerceAtLeast(tickSize)
+                }
+                if (tp <= anchorPrice) {
+                    tp = bdAnchor.add(bdTick).toDouble()
+                }
+            } else {
+                if (sl <= anchorPrice) {
+                    sl = bdAnchor.add(bdTick).toDouble()
+                }
+                if (tp >= anchorPrice) {
+                    tp = bdAnchor.subtract(bdTick).toDouble().coerceAtLeast(tickSize)
+                }
+            }
+        }
+        return sl to tp
+    }
+
+    private fun settleFundingIfDue(
+        pos: PaperBotPosition,
+        nowMs: Long,
+        lastFundingRate: Double?,
+        nextFundingTimeMs: Long?
+    ): Pair<PaperBotPosition, Boolean> {
+        if (lastFundingRate == null || !lastFundingRate.isFinite() || pos.notionalUsd <= 0.0) {
+            return pos to false
+        }
+        val lastSettled = pos.lastFundingSettledAtMs.coerceAtLeast(pos.openedAtMs)
+        val validNextFunding = nextFundingTimeMs?.takeIf { it > 0L }
+        val dueByNextTime = validNextFunding != null &&
+            nowMs >= validNextFunding &&
+            lastSettled < validNextFunding
+        val prevFundingTime = validNextFunding?.minus(FUNDING_INTERVAL_MS)
+        val dueByRolledInterval = prevFundingTime != null &&
+            prevFundingTime > 0L &&
+            nowMs >= prevFundingTime &&
+            lastSettled < prevFundingTime
+        val dueByClockBoundary = validNextFunding == null &&
+            (nowMs / FUNDING_INTERVAL_MS) > (lastSettled / FUNDING_INTERVAL_MS)
+
+        if (!dueByNextTime && !dueByRolledInterval && !dueByClockBoundary) {
+            return pos to false
+        }
+
+        // Positive funding rate -> LONGS pay, SHORTS receive rebate (negative cost)
+        val fundingDeltaUsd = if (pos.side == SIDE_LONG) {
+            pos.notionalUsd * lastFundingRate
+        } else {
+            -pos.notionalUsd * lastFundingRate
+        }
+        val settledMarker = if (dueByNextTime) {
+            maxOf(validNextFunding, nowMs)
+        } else {
+            nowMs
+        }
+        return pos.copy(
+            fundingPaidUsd = pos.fundingPaidUsd + fundingDeltaUsd,
+            lastFundingSettledAtMs = settledMarker
+        ) to true
+    }
+
+    private fun buildClosedPosition(
+        pos: PaperBotPosition,
+        exitPrice: Double,
+        exitReason: String,
+        closedAtMs: Long,
+        grossRoePct: Double,
+        grossPnlUsd: Double,
+        updatedMae: Double,
+        updatedMfe: Double,
+        contradictionScore: Int = pos.contradictionScore,
+        contradictionStreak: Int = pos.contradictionStreak
+    ): PaperBotPosition {
+        val rules = exchangeInfoCache.getRulesOrDefault(pos.symbol)
+        val exitNotionalUsd = pos.marginUsd * pos.leverage
+        val exitFeeUsd = exitNotionalUsd * (pos.takerFeeRatePct / 100.0)
+        val isLiquidated = grossRoePct <= -100.0 || exitReason == REASON_LIQUIDATION
+        val liquidationFeeUsd = if (isLiquidated) {
+            exitNotionalUsd * (rules.liquidationFeePct / 100.0)
+        } else {
+            0.0
+        }
+        val totalFeesPaidUsd = pos.feesPaidUsd + exitFeeUsd + liquidationFeeUsd
+        val netPnlUsd = if (pos.marginUsd > 0.0) {
+            (grossPnlUsd - totalFeesPaidUsd - pos.fundingPaidUsd).coerceAtLeast(-pos.marginUsd)
+        } else {
+            0.0
+        }
+        val netPnlPct = if (pos.marginUsd > 0.0) {
+            (netPnlUsd / pos.marginUsd) * 100.0
+        } else {
+            0.0
+        }
+        return pos.copy(
+            currentPrice = exitPrice,
+            unrealizedPnlPct = grossRoePct,
+            unrealizedPnlUsd = grossPnlUsd,
+            closedAtMs = closedAtMs,
+            exitPrice = exitPrice,
+            exitReason = exitReason,
+            realizedPnlPct = grossRoePct,
+            realizedPnlUsd = grossPnlUsd,
+            isOpen = false,
+            contradictionScore = contradictionScore,
+            contradictionStreak = contradictionStreak,
+            maxAdverseExcursionPct = updatedMae,
+            maxFavorableExcursionPct = updatedMfe,
+            feesPaidUsd = totalFeesPaidUsd,
+            netRealizedPnlUsd = netPnlUsd,
+            netRealizedPnlPct = netPnlPct
+        )
     }
 
     private fun evaluateTriggerReason(pos: PaperBotPosition, livePrice: Double): String? =
@@ -827,6 +1050,8 @@ class PaperBotEngine(private val storageFile: File) {
         const val MAX_SINGLE_MARGIN_FRACTION = 0.25
         const val MAX_OPEN_POSITIONS = 100
         const val MAX_CLOSED_POSITIONS = 1000
+        const val DEFAULT_TAKER_FEE_RATE_PCT = 0.05
+        const val FUNDING_INTERVAL_MS = 28_800_000L
 
         const val SIDE_LONG = "LONG"
         const val SIDE_SHORT = "SHORT"
@@ -835,6 +1060,7 @@ class PaperBotEngine(private val storageFile: File) {
         val REASON_MANUAL_CLOSE = ExitReason.MANUAL_CLOSE.name
         val REASON_SIGNAL_INVALIDATED = ExitReason.SIGNAL_INVALIDATED.name
         val REASON_RULE_EXIT = ExitReason.RULE_EXIT.name
+        val REASON_LIQUIDATION = ExitReason.LIQUIDATION.name
 
         private val BEAR_CONTRADICTION_STAGES = setOf(
             "EARLY / ESTABLISHED BEAR",

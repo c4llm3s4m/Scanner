@@ -161,7 +161,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val ruleEvaluator = RuleEvaluator()
     private val ruleStore = RuleStore(application)
     private val ruleEventRecorder = RuleEventRecorder(application)
-    private val paperBotEngine = PaperBotEngine(application)
+    private val paperBotEngine = PaperBotEngine(application, client.exchangeInfoCache)
     private val ruleCompiler = LiteRtRuleCompiler(application)
 
     private var scanJob: Job? = null
@@ -252,7 +252,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private fun applyLiveMarkPriceTicks(ticks: List<MarkPriceWsTick>) {
         val updatedSymbols = HashSet<String>()
         val dueOutcomePrices = ArrayList<Pair<String, Double>>()
-        val openBotPrices = ArrayList<Pair<String, Double>>()
+        val openBotUpdates = ArrayList<Triple<String, Double, MarkPriceWsTick>>()
         val nowMs = System.currentTimeMillis()
         for (tick in ticks) {
             val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
@@ -274,19 +274,25 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 dueOutcomePrices.add(tick.symbol to effectivePrice)
             }
             if (effectivePrice > 0.0 && hasOpenBot) {
-                openBotPrices.add(tick.symbol to effectivePrice)
+                openBotUpdates.add(Triple(tick.symbol, effectivePrice, tick))
             }
             if (updateCachedRowPrice(tick.symbol, effectivePrice)) {
                 updatedSymbols.add(tick.symbol)
             }
         }
-        if (dueOutcomePrices.isNotEmpty() || openBotPrices.isNotEmpty()) {
+        if (dueOutcomePrices.isNotEmpty() || openBotUpdates.isNotEmpty()) {
             viewModelScope.launch(Dispatchers.IO) {
                 for ((sym, price) in dueOutcomePrices) {
                     ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
                 }
-                for ((sym, price) in openBotPrices) {
-                    paperBotEngine.onLivePriceTick(sym, price, nowMs)
+                for ((sym, price, tick) in openBotUpdates) {
+                    paperBotEngine.onLivePriceTick(
+                        symbol = sym,
+                        livePrice = price,
+                        nowMs = nowMs,
+                        lastFundingRate = tick.lastFundingRate,
+                        nextFundingTimeMs = tick.nextFundingTimeMs
+                    )
                 }
             }
         }
@@ -333,13 +339,33 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     ruleEventRecorder.onLivePriceTick(sym, price, nowMs)
                 }
                 for ((sym, price) in openBotPrices) {
-                    paperBotEngine.onLivePriceTick(sym, price, nowMs)
+                    val (fundingRate, nextFundingTimeMs) = resolveFundingContext(sym)
+                    paperBotEngine.onLivePriceTick(
+                        symbol = sym,
+                        livePrice = price,
+                        nowMs = nowMs,
+                        lastFundingRate = fundingRate,
+                        nextFundingTimeMs = nextFundingTimeMs
+                    )
                 }
             }
         }
         if (updatedSymbols.isNotEmpty()) {
             emitInPlacePriceUpdates(updatedSymbols)
         }
+    }
+
+    private fun resolveFundingContext(symbol: String): Pair<Double?, Long?> {
+        val wsTick = latestWsTicks[symbol]
+        if (wsTick != null) {
+            return wsTick.lastFundingRate to wsTick.nextFundingTimeMs
+        }
+        val prem = sessions[symbol]?.premiumIndex
+        if (prem != null && prem.nextFundingTime > 0L) {
+            val rate = prem.lastFundingRate.toDoubleOrNull()?.takeIf { it.isFinite() }
+            return rate to prem.nextFundingTime
+        }
+        return null to null
     }
 
     private fun updateCachedRowPrice(
@@ -1183,7 +1209,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun closePaperPosition(positionId: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            paperBotEngine.closePositionManually(positionId)
+            val sym = paperBotEngine.openPositions.value.firstOrNull { it.id == positionId }?.symbol
+            val (fundingRate, nextFundingTimeMs) = if (sym != null) resolveFundingContext(sym) else (null to null)
+            paperBotEngine.closePositionManually(
+                positionId = positionId,
+                lastFundingRate = fundingRate,
+                nextFundingTimeMs = nextFundingTimeMs
+            )
         }
     }
 
@@ -1247,11 +1279,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             telemetryHistoryBuffer.record(row)
             val history = telemetryHistoryBuffer.history(row.symbol, row.timeframe)
 
+            val (fundingRate, nextFundingTimeMs) = resolveFundingContext(row.symbol)
             paperBotEngine.evaluateScanCycleForRow(
                 row = row,
                 historySnapshots = history,
                 rules = allRules,
-                ruleEvaluator = ruleEvaluator
+                ruleEvaluator = ruleEvaluator,
+                lastFundingRate = fundingRate,
+                nextFundingTimeMs = nextFundingTimeMs
             )
 
             if (enabledRules.isEmpty()) continue

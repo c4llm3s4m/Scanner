@@ -46,7 +46,7 @@ class BinanceFuturesClient(
     okHttpClient: OkHttpClient? = null
 ) {
     companion object {
-        private const val EXCHANGE_INFO_TTL_MS = 60 * 60 * 1_000L
+        private const val EXCHANGE_INFO_TTL_MS = ExchangeInfoCache.TTL_MS
 
         fun futuresDataPeriodFor(timeframe: String): String {
             val normalized = timeframe.trim().lowercase(Locale.US)
@@ -71,6 +71,12 @@ class BinanceFuturesClient(
         .callTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    val exchangeInfoCache: ExchangeInfoCache = ExchangeInfoCache(
+        rateLimiter = rateLimiter,
+        baseUrl = baseUrl,
+        okHttpClient = client
+    )
+
     @Volatile
     private var cachedPerpSymbols: List<ExchangeSymbolInfo> = emptyList()
 
@@ -80,12 +86,14 @@ class BinanceFuturesClient(
     suspend fun getPerpetualUsdtSymbols(forceRefresh: Boolean = false): List<ExchangeSymbolInfo> {
         val now = System.currentTimeMillis()
         if (!forceRefresh && cachedPerpSymbols.isNotEmpty() &&
-            (now - exchangeInfoFetchedAtMs) < EXCHANGE_INFO_TTL_MS
+            (now - exchangeInfoFetchedAtMs) < EXCHANGE_INFO_TTL_MS &&
+            exchangeInfoCache.hasCachedRules()
         ) {
             return cachedPerpSymbols
         }
 
         val body = executeGet("$baseUrl/fapi/v1/exchangeInfo")
+        exchangeInfoCache.updateFromJson(body, now)
         val decoded = json.decodeFromString<ExchangeInfoResponse>(body)
         val filtered = decoded.symbols.filter {
             it.contractType == "PERPETUAL" &&

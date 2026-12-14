@@ -23,6 +23,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 
@@ -31,7 +32,7 @@ private data class MarkPriceWsEventDto(
     val s: String = "",
     val p: String = "0",
     val i: String = "0",
-    val r: String = "0",
+    val r: String? = null,
     val T: Long = 0L,
     val E: Long = 0L,
     val st: Int? = null
@@ -61,8 +62,15 @@ data class MarkPriceWsTick(
     val eventTimeMs: Long,
     val rawMarkPrice: String,
     val rawIndexPrice: String,
-    val rawFundingRate: String
+    val rawFundingRate: String,
+    val hasFundingRate: Boolean = true
 ) {
+    val lastFundingRate: Double?
+        get() = if (hasFundingRate && fundingRate.isFinite()) fundingRate else null
+
+    val nextFundingTimeMs: Long?
+        get() = nextFundingTime.takeIf { it > 0L }
+
     fun toPremiumIndexResponse(): PremiumIndexResponse = PremiumIndexResponse(
         symbol = symbol,
         markPrice = rawMarkPrice,
@@ -108,16 +116,18 @@ class BinanceMarkPriceWsClient(
                 val sym = dto.s
                 val mark = dto.p.toDoubleOrNull() ?: 0.0
                 if (sym.isEmpty() || mark <= 0.0) return@mapNotNull null
+                val parsedFunding = dto.r?.toDoubleOrNull()
                 MarkPriceWsTick(
                     symbol = sym,
                     markPrice = mark,
                     indexPrice = dto.i.toDoubleOrNull() ?: 0.0,
-                    fundingRate = dto.r.toDoubleOrNull() ?: 0.0,
+                    fundingRate = parsedFunding ?: 0.0,
                     nextFundingTime = dto.T,
                     eventTimeMs = dto.E,
                     rawMarkPrice = dto.p,
                     rawIndexPrice = dto.i,
-                    rawFundingRate = dto.r
+                    rawFundingRate = dto.r ?: "0",
+                    hasFundingRate = parsedFunding != null && parsedFunding.isFinite()
                 )
             }
 
@@ -241,10 +251,17 @@ class BinanceMarkPriceWsClient(
     val marketBatchFlow: SharedFlow<MarketWsBatch> = _marketBatchFlow.asSharedFlow()
 
     private val lock = Any()
+    private val latestTicksBySymbol = ConcurrentHashMap<String, MarkPriceWsTick>()
     private var activeSocket: WebSocket? = null
     private var reconnectJob: Job? = null
     private var isStarted = false
     private var reconnectAttempt = 0
+
+    fun getLatestMarkPriceTick(symbol: String): MarkPriceWsTick? = latestTicksBySymbol[symbol]
+
+    fun getLastFundingRate(symbol: String): Double? = latestTicksBySymbol[symbol]?.lastFundingRate
+
+    fun getNextFundingTimeMs(symbol: String): Long? = latestTicksBySymbol[symbol]?.nextFundingTimeMs
 
     fun start() {
         synchronized(lock) {
@@ -295,10 +312,13 @@ class BinanceMarkPriceWsClient(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     if (!isStarted) return
                     val batch = parseMarketBatch(text) ?: return
-                    _marketBatchFlow.tryEmit(batch)
                     if (batch is MarketWsBatch.MarkPrices) {
+                        for (tick in batch.ticks) {
+                            latestTicksBySymbol[tick.symbol] = tick
+                        }
                         _markPriceFlow.tryEmit(batch.ticks)
                     }
+                    _marketBatchFlow.tryEmit(batch)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

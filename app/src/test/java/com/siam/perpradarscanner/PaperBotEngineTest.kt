@@ -10,6 +10,8 @@ import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.ValtVolatilityState
 import com.siam.perpradarscanner.data.model.WyckoffDebugState
 import com.siam.perpradarscanner.data.model.WarningFlag
+import com.siam.perpradarscanner.data.network.ExchangeInfoCache
+import com.siam.perpradarscanner.data.network.SymbolTradingRules
 import com.siam.perpradarscanner.data.rule.BooleanCondition
 import com.siam.perpradarscanner.data.rule.BooleanField
 import com.siam.perpradarscanner.data.rule.BooleanOp
@@ -705,6 +707,12 @@ class PaperBotEngineTest {
         assertEquals(1, pos.entryCount)
         assertEquals(2, pos.maxDcaEntries)
         assertEquals(0.8, pos.minDcaStepPct, 1e-9)
+        assertEquals(PaperBotEngine.DEFAULT_TAKER_FEE_RATE_PCT, pos.takerFeeRatePct, 1e-9)
+        assertEquals(0.0, pos.feesPaidUsd, 1e-9)
+        assertEquals(0.0, pos.fundingPaidUsd, 1e-9)
+        assertEquals(0L, pos.lastFundingSettledAtMs)
+        assertNull(pos.netRealizedPnlUsd)
+        assertNull(pos.netRealizedPnlPct)
     }
 
     @Test
@@ -786,11 +794,15 @@ class PaperBotEngineTest {
             "id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice," +
                 "exitReason,realizedPnlPct,realizedPnlUsd,maxAdverseExcursionPct,maxFavorableExcursionPct," +
                 "contradictionScore,contradictionStreak,invalidationThreshold,invalidationConfirmationScans," +
-                "openedAtMs,closedAtMs,entryCount",
+                "openedAtMs,closedAtMs,entryCount,feesPaidUsd,fundingPaidUsd,netRealizedPnlPct",
             lines[0]
         )
         assertTrue(lines[1].contains("\"MAE MFE, Bot\""))
-        assertTrue(lines[1].contains(",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000,1"))
+        assertTrue(
+            lines[1].contains(
+                ",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000,1,1.0000,0.0000,17.6000"
+            )
+        )
     }
 
     @Test
@@ -916,8 +928,16 @@ class PaperBotEngineTest {
         assertEquals(100.0 + expectedAddMargin, tranche2.marginUsd, 1e-6)
         assertEquals(expectedNewNotional, tranche2.notionalUsd, 1e-6)
         assertEquals(expectedAvgEntry, tranche2.entryPrice, 1e-6)
-        assertEquals(expectedAvgEntry * 0.95, tranche2.stopLossPrice, 1e-6)
-        assertEquals(expectedAvgEntry * 1.06, tranche2.takeProfitPrice, 1e-6)
+        assertEquals(
+            ExchangeInfoCache.roundPriceToTick(expectedAvgEntry * 0.95, SymbolTradingRules.DEFAULT_TICK_SIZE),
+            tranche2.stopLossPrice,
+            1e-6
+        )
+        assertEquals(
+            ExchangeInfoCache.roundPriceToTick(expectedAvgEntry * 1.06, SymbolTradingRules.DEFAULT_TICK_SIZE),
+            tranche2.takeProfitPrice,
+            1e-6
+        )
         assertEquals(900.0 - expectedAddMargin, engine.virtualEquityUsd.value, 1e-6)
 
         // 3rd tranche at 95.0 must be rejected since entryCount == maxDcaEntries (2)
@@ -929,7 +949,7 @@ class PaperBotEngineTest {
         assertEquals(2, closedLong.entryCount)
         val csvLines = engine.exportClosedPositionsCsv().trimEnd().lines()
         assertEquals(2, csvLines.size)
-        assertTrue(csvLines[1].endsWith(",1000000,1060000,2"))
+        assertTrue(csvLines[1].contains(",1000000,1060000,2,"))
 
         // Verify SHORT DCA weighted entry and stops as well
         val shortRule = longRule.copy(
@@ -946,8 +966,16 @@ class PaperBotEngineTest {
         requireNotNull(s2)
         assertEquals(2, s2.entryCount)
         assertTrue(s2.entryPrice > 100.0 && s2.entryPrice < 102.0)
-        assertEquals(s2.entryPrice * 1.05, s2.stopLossPrice, 1e-6)
-        assertEquals(s2.entryPrice * 0.94, s2.takeProfitPrice, 1e-6)
+        assertEquals(
+            ExchangeInfoCache.roundPriceToTick(s2.entryPrice * 1.05, SymbolTradingRules.DEFAULT_TICK_SIZE),
+            s2.stopLossPrice,
+            1e-6
+        )
+        assertEquals(
+            ExchangeInfoCache.roundPriceToTick(s2.entryPrice * 0.94, SymbolTradingRules.DEFAULT_TICK_SIZE),
+            s2.takeProfitPrice,
+            1e-6
+        )
     }
 
     @Test
@@ -1044,5 +1072,284 @@ class PaperBotEngineTest {
 
         // Tranche 4 at 94.5 rejected at maxDcaEntries == 3
         assertNull(engine.openPosition(rule, action, row.copy(livePrice = 94.5, updatedAtMs = 1_060_000L)))
+    }
+
+    @Test
+    fun exchangeFilterGate_rejectsBelowMinNotionalAndNonTradingStatus_withoutMutatingEquity() {
+        val file = File(tempFolder.root, "paper_bot_filter_gate.json")
+        val cache = ExchangeInfoCache()
+        cache.updateFromJson(
+            """
+            {
+              "symbols": [
+                {
+                  "symbol": "TINYUSDT",
+                  "contractType": "PERPETUAL",
+                  "status": "TRADING",
+                  "quoteAsset": "USDT",
+                  "liquidationFee": "0.015",
+                  "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"}
+                  ]
+                },
+                {
+                  "symbol": "HALTUSDT",
+                  "contractType": "PERPETUAL",
+                  "status": "SETTLING",
+                  "quoteAsset": "USDT",
+                  "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"}
+                  ]
+                }
+              ]
+            }
+            """.trimIndent(),
+            nowMs = 1_000_000L
+        )
+        val engine = PaperBotEngine(file, cache)
+
+        val smallRule = TelemetryRule(
+            id = "tiny_rule",
+            name = "Tiny Size Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                // $1,000 * 0.1% risk / 10% SL = $10 -> Wait: let's force $1.0 margin by using custom equity or 0.1% risk on $100?
+                // Wait: initial equity is $1,000 -> 0.1% / 10% = $10 -> at 1x or wait: even better, open a $900 position? No, single cap is 25%.
+                // Open 9 positions or test with HALTUSDT first, and for TINYUSDT set minNotional = 50.0 or leverage = 1 with $10 margin!
+                PaperBotAction(
+                    side = "SHORT",
+                    maxLeverage = 1,
+                    stopLossPct = 10.0,
+                    takeProfitPct = 10.0,
+                    positionRiskPct = 0.1,
+                    maxDcaEntries = 1
+                )
+            )
+        )
+        val smallAction = smallRule.actions.first() as PaperBotAction
+
+        // Non-TRADING contract rejected without mutating equity
+        assertNull(engine.openPosition(smallRule, smallAction, sampleRow(symbol = "HALTUSDT", livePrice = 100.0)))
+        assertEquals(PaperBotEngine.INITIAL_EQUITY_USD, engine.virtualEquityUsd.value, 1e-9)
+        assertTrue(engine.lastSkipReason.value?.contains("not TRADING") == true)
+
+        // Update TINYUSDT minNotional to 25.0 -> $10 margin * 1x = $10 notional < $25 -> rejected
+        cache.updateFromJson(
+            """
+            {
+              "symbols": [
+                {
+                  "symbol": "TINYUSDT",
+                  "contractType": "PERPETUAL",
+                  "status": "TRADING",
+                  "quoteAsset": "USDT",
+                  "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "25.0"}
+                  ]
+                }
+              ]
+            }
+            """.trimIndent(),
+            nowMs = 1_001_000L
+        )
+        assertNull(engine.openPosition(smallRule, smallAction, sampleRow(symbol = "TINYUSDT", livePrice = 100.0)))
+        assertEquals(PaperBotEngine.INITIAL_EQUITY_USD, engine.virtualEquityUsd.value, 1e-9)
+        assertTrue(engine.lastSkipReason.value?.contains("minNotional") == true)
+    }
+
+    @Test
+    fun takerFeesAndNetPnl_deductEntryAndExitFeesFromNetRealizedPnl() {
+        val file = File(tempFolder.root, "paper_bot_taker_fees.json")
+        val engine = PaperBotEngine(file)
+        // $1,000 * 0.1% risk / 10% SL = $10.00 margin; 3x leverage -> $30.00 notional
+        val rule = TelemetryRule(
+            id = "fee_rule",
+            name = "Fee Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "SHORT",
+                    maxLeverage = 3,
+                    stopLossPct = 10.0,
+                    takeProfitPct = 3.0,
+                    positionRiskPct = 0.1,
+                    maxDcaEntries = 1
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val opened = engine.openPosition(rule, action, sampleRow(symbol = "ETHUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))
+        assertNotNull(opened)
+        requireNotNull(opened)
+        assertEquals(10.0, opened.marginUsd, 1e-9)
+        assertEquals(30.0, opened.notionalUsd, 1e-9)
+        // Entry fee: $30 * 0.05% = $0.015
+        assertEquals(0.015, opened.feesPaidUsd, 1e-9)
+
+        // TP hit at 97.0 (+3% raw * 3x = +9.0% gross ROE = +$0.90)
+        assertEquals(1, engine.onLivePriceTick("ETHUSDT", 97.0, nowMs = 1_050_000L))
+        val closed = engine.closedPositions.value.single()
+        // Exit fee: $30 * 0.05% = $0.015 -> total feesPaidUsd = $0.030 (0.30% ROE drag)
+        assertEquals(0.030, closed.feesPaidUsd, 1e-9)
+        assertEquals(0.0, closed.fundingPaidUsd, 1e-9)
+        assertEquals(9.0, closed.realizedPnlPct ?: 0.0, 1e-6)
+        assertEquals(0.90, closed.realizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(0.87, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(8.70, closed.netRealizedPnlPct ?: 0.0, 1e-6)
+    }
+
+    @Test
+    fun fundingSettlement_appliesRebateToShort_isIdempotentInSameWindow_andSkipsWhenRateNull() {
+        val file = File(tempFolder.root, "paper_bot_funding.json")
+        val engine = PaperBotEngine(file)
+        val rule = TelemetryRule(
+            id = "funding_rule",
+            name = "Funding Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                PaperBotAction(
+                    side = "SHORT",
+                    maxLeverage = 3,
+                    stopLossPct = 10.0,
+                    takeProfitPct = 3.0,
+                    positionRiskPct = 0.1,
+                    maxDcaEntries = 1
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        // $10 margin, 3x -> $30 notional
+        val opened = engine.openPosition(rule, action, sampleRow(symbol = "BTCUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))
+        assertNotNull(opened)
+
+        // Tick at boundary with null funding rate -> skipped safely (fundingPaidUsd stays 0.0)
+        assertEquals(
+            0,
+            engine.onLivePriceTick(
+                symbol = "BTCUSDT",
+                livePrice = 99.5,
+                nowMs = 1_500_000L,
+                lastFundingRate = null,
+                nextFundingTimeMs = 1_500_000L
+            )
+        )
+        assertEquals(0.0, engine.openPositions.value.single().fundingPaidUsd, 1e-9)
+
+        // Tick settling window at nextFundingTimeMs = 1_500_000L with +0.0005 (+0.05%) funding rate -> SHORT receives -$0.015 rebate
+        assertEquals(
+            0,
+            engine.onLivePriceTick(
+                symbol = "BTCUSDT",
+                livePrice = 99.0,
+                nowMs = 1_500_000L,
+                lastFundingRate = 0.0005,
+                nextFundingTimeMs = 1_500_000L
+            )
+        )
+        assertEquals(-0.015, engine.openPositions.value.single().fundingPaidUsd, 1e-9)
+
+        // Follow-up ticks in same window (both unrolled and rolled nextFundingTimeMs) must NOT double settle
+        assertEquals(
+            0,
+            engine.onLivePriceTick(
+                symbol = "BTCUSDT",
+                livePrice = 98.8,
+                nowMs = 1_505_000L,
+                lastFundingRate = 0.0005,
+                nextFundingTimeMs = 1_500_000L
+            )
+        )
+        assertEquals(
+            0,
+            engine.onLivePriceTick(
+                symbol = "BTCUSDT",
+                livePrice = 98.5,
+                nowMs = 1_510_000L,
+                lastFundingRate = 0.0005,
+                nextFundingTimeMs = 1_500_000L + PaperBotEngine.FUNDING_INTERVAL_MS
+            )
+        )
+        assertEquals(-0.015, engine.openPositions.value.single().fundingPaidUsd, 1e-9)
+
+        // Close at TP 97.0 (+$0.90 gross - $0.030 fees - (-$0.015 rebate) = +$0.885 net = +8.85%)
+        assertEquals(1, engine.onLivePriceTick("BTCUSDT", 97.0, nowMs = 1_600_000L))
+        val closed = engine.closedPositions.value.single()
+        assertEquals(-0.015, closed.fundingPaidUsd, 1e-9)
+        assertEquals(0.885, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(8.85, closed.netRealizedPnlPct ?: 0.0, 1e-6)
+    }
+
+    @Test
+    fun liquidationFee_chargesExtraLiquidationFeeOn100PctLoss_whileClampingIsolatedLossFloor() {
+        val file = File(tempFolder.root, "paper_bot_liq_fee.json")
+        val cache = ExchangeInfoCache()
+        cache.updateFromJson(
+            """
+            {
+              "symbols": [
+                {
+                  "symbol": "AVAXUSDT",
+                  "contractType": "PERPETUAL",
+                  "status": "TRADING",
+                  "quoteAsset": "USDT",
+                  "liquidationFee": "0.015",
+                  "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"}
+                  ]
+                }
+              ]
+            }
+            """.trimIndent(),
+            nowMs = 1_000_000L
+        )
+        val engine = PaperBotEngine(file, cache)
+        val rule = TelemetryRule(
+            id = "liq_rule",
+            name = "Liq Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                // $1,000 * 1.0% risk / 5% SL = $200 margin; 5x leverage -> $1,000 notional
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 5,
+                    stopLossPct = 5.0,
+                    takeProfitPct = 10.0,
+                    positionRiskPct = 1.0,
+                    maxDcaEntries = 1
+                )
+            )
+        )
+        val action = rule.actions.first() as PaperBotAction
+        val opened = engine.openPosition(rule, action, sampleRow(symbol = "AVAXUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))
+        assertNotNull(opened)
+        assertEquals(200.0, opened!!.marginUsd, 1e-9)
+        assertEquals(1000.0, opened.notionalUsd, 1e-9)
+
+        // Gapped -25% drop at 5x (-125% raw -> clamped to -100% ROE liquidation)
+        assertEquals(1, engine.onLivePriceTick("AVAXUSDT", 75.0, nowMs = 1_200_000L))
+        val closed = engine.closedPositions.value.single()
+        // Fees = $0.50 open + $0.50 close + $15.00 (1.5% * $1,000 liquidation fee) = $16.00
+        assertEquals(16.0, closed.feesPaidUsd, 1e-6)
+        assertEquals(-100.0, closed.realizedPnlPct ?: 0.0, 1e-6)
+        assertEquals(-200.0, closed.realizedPnlUsd ?: 0.0, 1e-6)
+        // Net PnL cannot go below isolated margin (-$200 / -100%)
+        assertEquals(-200.0, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(-100.0, closed.netRealizedPnlPct ?: 0.0, 1e-6)
     }
 }

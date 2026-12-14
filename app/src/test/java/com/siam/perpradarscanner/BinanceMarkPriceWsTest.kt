@@ -186,6 +186,27 @@ class BinanceMarkPriceWsTest {
     }
 
     @Test
+    fun parseMarkPriceArray_setsNullLastFundingRateWhenROmittedOrNonNumeric() {
+        val payload = """
+            [
+              {
+                "e": "markPriceUpdate",
+                "E": 1733320000000,
+                "s": "NOFUNDUSDT",
+                "p": "12.34",
+                "i": "12.33",
+                "T": 1733328000000
+              }
+            ]
+        """.trimIndent()
+        val ticks = BinanceMarkPriceWsClient.parseMarkPriceArray(payload)
+        assertEquals(1, ticks.size)
+        assertEquals(false, ticks[0].hasFundingRate)
+        assertNull(ticks[0].lastFundingRate)
+        assertEquals(1733328000000L, ticks[0].nextFundingTimeMs)
+    }
+
+    @Test
     fun reconnectBackoff_scalesExponentiallyAndCapsAt30Seconds() {
         assertEquals(2_000L, BinanceMarkPriceWsClient.computeReconnectDelayMs(0))
         assertEquals(4_000L, BinanceMarkPriceWsClient.computeReconnectDelayMs(1))

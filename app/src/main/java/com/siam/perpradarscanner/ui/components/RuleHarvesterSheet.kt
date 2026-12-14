@@ -1956,11 +1956,44 @@ private fun ClosedPaperBotCard(position: PaperBotPosition) {
                     color = LightText
                 )
                 Text(
-                    text = "${TelemetryFormat.signedPct(realizedPct, 2)} (${formatSignedUsd(realizedUsd)})",
+                    text = "Gross ${TelemetryFormat.signedPct(realizedPct, 2)} (${formatSignedUsd(realizedUsd)})",
                     style = MaterialTheme.typography.bodyMedium.merge(TabularStyle),
                     color = pnlColor,
                     fontWeight = FontWeight.Bold
                 )
+            }
+
+            val netUsd = position.netRealizedPnlUsd
+            val netPct = position.netRealizedPnlPct
+            if (netUsd != null && netPct != null) {
+                val netColor = if (netUsd >= 0.0) GreenPositive else CoralNegative
+                val fundingSignText = when {
+                    position.fundingPaidUsd > 0.0 -> "-${formatUsd(position.fundingPaidUsd)}"
+                    position.fundingPaidUsd < 0.0 -> "+${formatUsd(abs(position.fundingPaidUsd))}"
+                    else -> "$0.00"
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    BotMetricChip(
+                        label = "Net",
+                        value = "${TelemetryFormat.signedPct(netPct, 2)} (${formatSignedUsd(netUsd)})",
+                        valueColor = netColor
+                    )
+                    BotMetricChip(
+                        label = "Fees",
+                        value = formatUsd(position.feesPaidUsd),
+                        valueColor = GrayText
+                    )
+                    BotMetricChip(
+                        label = "Fund",
+                        value = fundingSignText,
+                        valueColor = if (position.fundingPaidUsd < 0.0) GreenPositive else GrayText
+                    )
+                }
             }
 
             val closedTs = position.closedAtMs ?: position.openedAtMs
