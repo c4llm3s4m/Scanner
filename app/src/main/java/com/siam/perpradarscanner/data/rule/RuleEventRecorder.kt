@@ -269,7 +269,8 @@ class RuleEventRecorder(private val storageFile: File) {
             "id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes," +
                 "targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct," +
                 "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio," +
-                "volScale,change24hPct,confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct"
+                "volScale,change24hPct,confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct," +
+                "resolvedAtMs,exportSchemaVersion"
         )
         for (item in _trackedOutcomes.value) {
             val f = item.triggerFeatures
@@ -301,7 +302,9 @@ class RuleEventRecorder(private val storageFile: File) {
             sb.append(csvCell(f.oiRegime)).append(',')
             sb.append(csvCell(resolvedFlowRegime)).append(',')
             sb.append(csvCell(item.expectedSide ?: "")).append(',')
-            sb.append(item.effectiveReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "")
+            sb.append(item.effectiveReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "").append(',')
+            sb.append(item.resolvedAtMs?.toString() ?: "").append(',')
+            sb.append(OUTCOMES_CSV_SCHEMA_VERSION)
             sb.appendLine()
         }
         sb.toString()
@@ -378,5 +381,6 @@ class RuleEventRecorder(private val storageFile: File) {
         const val FILE_NAME = "rule_events.json"
         const val MAX_RECORDED_EVENTS = 1000
         const val MAX_TRACKED_OUTCOMES = 2500
+        const val OUTCOMES_CSV_SCHEMA_VERSION = "scanner_outcomes_v2"
     }
 }

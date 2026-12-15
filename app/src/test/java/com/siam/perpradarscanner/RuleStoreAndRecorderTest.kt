@@ -289,16 +289,16 @@ class RuleStoreAndRecorderTest {
         assertTrue(reloaded.trackedOutcomes.value.first().isResolved)
         assertNull(reloaded.onLivePriceTick("SOLUSDT", 110.0, nowMs = targetMs + 60_000L).let { if (it == 0) null else it })
 
-        // CSV export contains header, trigger features, entryPrice, resolvedPrice, forwardReturnPct, flowRegime, expectedSide, directionalReturnPct
+        // CSV export contains header, trigger features, entryPrice, resolvedPrice, forwardReturnPct, flowRegime, expectedSide, directionalReturnPct, resolvedAtMs, exportSchemaVersion
         val csv = reloaded.exportOutcomesCsv()
         val lines = csv.trim().lines()
         assertEquals(2, lines.size)
         assertTrue(lines[0].startsWith("id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes,targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct,struct,"))
-        assertTrue(lines[0].endsWith(",confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct"))
+        assertTrue(lines[0].endsWith(",confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct,resolvedAtMs,exportSchemaVersion"))
         assertTrue(lines[1].contains("SOLUSDT"))
         assertTrue(lines[1].contains(",100,105,5.0000,"))
         assertTrue(lines[1].contains(",84,76,78,24,86,"))
-        assertTrue(lines[1].endsWith(",EXPANSIVE BUYING,LONG,5.0000"))
+        assertTrue(lines[1].endsWith(",EXPANSIVE BUYING,LONG,5.0000,$targetMs,scanner_outcomes_v2"))
     }
 
     @Test
@@ -380,16 +380,16 @@ class RuleStoreAndRecorderTest {
         assertEquals(7, csvLines.size)
         val ethCsvLine = csvLines.first { it.contains("ETHUSDT") }
         assertTrue(ethCsvLine.contains(",100,105.69,5.6900,"))
-        assertTrue(ethCsvLine.endsWith(",ASK ABSORPTION,SHORT,-5.6900"))
+        assertTrue(ethCsvLine.endsWith(",ASK ABSORPTION,SHORT,-5.6900,$targetMs,scanner_outcomes_v2"))
 
         val solCsvLine = csvLines.first { it.contains("SOLUSDT") }
-        assertTrue(solCsvLine.endsWith(",EXPANSIVE BUYING,LONG,6.0000"))
+        assertTrue(solCsvLine.endsWith(",EXPANSIVE BUYING,LONG,6.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2"))
 
         val avaxCsvLine = csvLines.first { it.contains("AVAXUSDT") }
-        assertTrue(avaxCsvLine.endsWith(",EXPANSIVE BUYING,LONG,8.0000"))
+        assertTrue(avaxCsvLine.endsWith(",EXPANSIVE BUYING,LONG,8.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2"))
 
         val xrpCsvLine = csvLines.first { it.contains("XRPUSDT") }
-        assertTrue(xrpCsvLine.endsWith(",EXPANSIVE BUYING,,4.0000"))
+        assertTrue(xrpCsvLine.endsWith(",EXPANSIVE BUYING,,4.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2"))
 
         // 3) Legacy / mislabeled archive repair on loadFromDisk()
         val legacyJson = """
@@ -554,10 +554,10 @@ class RuleStoreAndRecorderTest {
         assertEquals(6.0, repairedFade.effectiveReturnPct ?: 0.0, 1e-6)
 
         val legacyCsvLines = legacyRecorder.exportOutcomesCsv().trim().lines()
-        assertTrue(legacyCsvLines.first { it.contains("DOGEUSDT") }.endsWith(",THIN-ASK DRIFT,,5.0000"))
-        assertTrue(legacyCsvLines.first { it.contains("ADAUSDT") }.endsWith(",SHORT TRAP,LONG,4.0000"))
-        assertTrue(legacyCsvLines.first { it.contains("SUIUSDT") }.endsWith(",EXPANSIVE BUYING,LONG,5.0000"))
-        assertTrue(legacyCsvLines.first { it.contains("PEPEUSDT") }.endsWith(",ASK ABSORPTION,SHORT,6.0000"))
+        assertTrue(legacyCsvLines.first { it.contains("DOGEUSDT") }.endsWith(",THIN-ASK DRIFT,,5.0000,2800000,scanner_outcomes_v2"))
+        assertTrue(legacyCsvLines.first { it.contains("ADAUSDT") }.endsWith(",SHORT TRAP,LONG,4.0000,2800000,scanner_outcomes_v2"))
+        assertTrue(legacyCsvLines.first { it.contains("SUIUSDT") }.endsWith(",EXPANSIVE BUYING,LONG,5.0000,2800000,scanner_outcomes_v2"))
+        assertTrue(legacyCsvLines.first { it.contains("PEPEUSDT") }.endsWith(",ASK ABSORPTION,SHORT,6.0000,2800000,scanner_outcomes_v2"))
     }
 
     @Test
@@ -702,5 +702,219 @@ class RuleStoreAndRecorderTest {
         }
         assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.IS_LEVERAGED_STANDOFF))
         assertTrue(TelemetryExtractor.readBoolean(standoffRow, BooleanField.HAS_SQUEEZE_RISK))
+    }
+
+    private fun parseRfc4180Csv(csvText: String): List<List<String>> {
+        val records = mutableListOf<List<String>>()
+        val currentRow = mutableListOf<String>()
+        val currentField = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < csvText.length) {
+            val ch = csvText[i]
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < csvText.length && csvText[i + 1] == '"') {
+                        currentField.append('"')
+                        i += 2
+                        continue
+                    }
+                    inQuotes = false
+                    i++
+                } else {
+                    currentField.append(ch)
+                    i++
+                }
+            } else {
+                when (ch) {
+                    '"' -> {
+                        inQuotes = true
+                        i++
+                    }
+                    ',' -> {
+                        currentRow += currentField.toString()
+                        currentField.clear()
+                        i++
+                    }
+                    '\r' -> {
+                        currentRow += currentField.toString()
+                        currentField.clear()
+                        if (currentRow.any { it.isNotEmpty() }) records += currentRow.toList()
+                        currentRow.clear()
+                        i += if (i + 1 < csvText.length && csvText[i + 1] == '\n') 2 else 1
+                    }
+                    '\n' -> {
+                        currentRow += currentField.toString()
+                        currentField.clear()
+                        if (currentRow.any { it.isNotEmpty() }) records += currentRow.toList()
+                        currentRow.clear()
+                        i++
+                    }
+                    else -> {
+                        currentField.append(ch)
+                        i++
+                    }
+                }
+            }
+        }
+        if (currentField.isNotEmpty() || currentRow.isNotEmpty()) {
+            currentRow += currentField.toString()
+            if (currentRow.any { it.isNotEmpty() }) records += currentRow.toList()
+        }
+        return records
+    }
+
+    @Test
+    fun exportOutcomesCsv_phase4A2A_completenessPreservesLegacyColumnsAppendsTimestampAndSchema() {
+        val eventsFile = File(tempFolder.root, "phase4a2a_outcomes.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        // T06 & T07: Multiple rule triggers + CSV quoting with commas and escaped quotes
+        val baseRule = RuleStore.defaultPresets().first { it.id == "preset_exhaustion_fade" }
+        val quotedRule = baseRule.copy(
+            id = "quoted_fade_rule",
+            name = "Fade, \"Alpha\" Rule"
+        )
+        val secondRule = baseRule.copy(
+            id = "second_fade_rule",
+            name = "Secondary Fade Rule"
+        )
+
+        val triggeredAtMs = 1_700_000_000_000L
+        val row1 = sampleRow(symbol = "BTCUSDT", timeframe = "5m", livePrice = 50_000.0, updatedAtMs = triggeredAtMs)
+        val row2 = sampleRow(symbol = "ETHUSDT", timeframe = "15m", livePrice = 2_500.0, updatedAtMs = triggeredAtMs + 5_000L)
+
+        // Resolved outcome with distinct resolvedAtMs != targetAtMs != triggeredAtMs
+        val targetAtMs1 = triggeredAtMs + 30 * 60_000L
+        val exactResolvedAtMs1 = targetAtMs1 + 17_432L
+        assertNotNull(recorder.registerOutcomeTag(quotedRule, TagEventAction("EXHAUSTION_FADE", 30), row1))
+        // Unresolved outcome (resolvedAtMs == null)
+        assertNotNull(recorder.registerOutcomeTag(secondRule, TagEventAction("EXHAUSTION_FADE", 45), row2))
+
+        assertEquals(1, recorder.onLivePriceTick("BTCUSDT", 49_000.0, nowMs = exactResolvedAtMs1))
+
+        val csvFirst = recorder.exportOutcomesCsv()
+        val csvSecond = recorder.exportOutcomesCsv()
+        // T09: Repeated export of unchanged records produces identical output
+        assertEquals(csvFirst, csvSecond)
+
+        // No comment lines, JSON preambles, or metadata-only rows: header must be first record
+        val records = parseRfc4180Csv(csvFirst)
+        assertEquals(3, records.size)
+
+        // T03 & T04: Exact 28 original headers at indices 0..27 + resolvedAtMs (28) + exportSchemaVersion (29)
+        val expectedHeaders = listOf(
+            "id", "ruleId", "ruleName", "tag", "symbol", "timeframe",
+            "triggeredAtMs", "trackOutcomeMinutes", "targetAtMs", "isResolved",
+            "entryPrice", "resolvedPrice", "forwardReturnPct",
+            "struct", "tact", "inv", "crowd", "trade",
+            "oiDeltaPct", "oi20bPct", "effortRatio", "volScale", "change24hPct",
+            "confirmedStage", "oiRegime", "flowRegime", "expectedSide", "directionalReturnPct",
+            "resolvedAtMs", "exportSchemaVersion"
+        )
+        assertEquals(expectedHeaders, records[0])
+        assertEquals("scanner_outcomes_v2", RuleEventRecorder.OUTCOMES_CSV_SCHEMA_VERSION)
+
+        // Unresolved row was inserted second, so sits at index 1 (head)
+        val unresolvedFields = records[1]
+        assertEquals(30, unresolvedFields.size)
+        // T05: Unresolved observation remains exported
+        assertEquals("second_fade_rule", unresolvedFields[1])
+        assertEquals("Secondary Fade Rule", unresolvedFields[2])
+        assertEquals("ETHUSDT", unresolvedFields[4])
+        assertEquals("false", unresolvedFields[9])
+        assertEquals("2500", unresolvedFields[10])
+        assertEquals("", unresolvedFields[11])
+        assertEquals("", unresolvedFields[12])
+        assertEquals("", unresolvedFields[27])
+        // T02 & T04: Null resolvedAtMs exports blank, schema identifier still written
+        assertEquals("", unresolvedFields[28])
+        assertEquals("scanner_outcomes_v2", unresolvedFields[29])
+
+        // Resolved row with quoted comma & quotes in ruleName sits at index 2
+        val resolvedFields = records[2]
+        assertEquals(30, resolvedFields.size)
+        assertEquals("quoted_fade_rule", resolvedFields[1])
+        // T07: Unescaped field aligns cleanly without shifting downstream indices
+        assertEquals("Fade, \"Alpha\" Rule", resolvedFields[2])
+        assertEquals("BTCUSDT", resolvedFields[4])
+        assertEquals(triggeredAtMs.toString(), resolvedFields[6])
+        assertEquals(targetAtMs1.toString(), resolvedFields[8])
+        assertEquals("true", resolvedFields[9])
+        // T08 & T10: Original numeric strings and forward/directional returns remain unchanged
+        assertEquals("50000", resolvedFields[10])
+        assertEquals("49000", resolvedFields[11])
+        assertEquals("-2.0000", resolvedFields[12])
+        assertEquals("1.2500", resolvedFields[18])
+        assertEquals("2.6000", resolvedFields[19])
+        assertEquals("1.5500", resolvedFields[20])
+        assertEquals("1.0000", resolvedFields[21])
+        assertEquals("21.5000", resolvedFields[22])
+        assertEquals("SHORT", resolvedFields[26])
+        assertEquals("2.0000", resolvedFields[27])
+        // T01 & T04: Exact epoch ms decimal integer (not targetAtMs or triggeredAtMs)
+        assertEquals(exactResolvedAtMs1.toString(), resolvedFields[28])
+        assertFalse(resolvedFields[28] == targetAtMs1.toString())
+        assertEquals("scanner_outcomes_v2", resolvedFields[29])
+    }
+
+    @Test
+    fun exportOutcomesCsv_phase4A2A_legacyJsonMissingResolvedAtMsExportsBlankWithoutInference() {
+        // T02 & T11: Legacy JSON lacking resolvedAtMs must export blank cell (not targetAtMs / triggeredAtMs / nowMs)
+        val legacyFile = File(tempFolder.root, "phase4a2a_legacy_null_ts.json")
+        legacyFile.writeText(
+            """
+            {
+              "recordedEvents": [],
+              "trackedOutcomes": [
+                {
+                  "id": "legacy_no_ts",
+                  "ruleId": "preset_exhaustion_fade",
+                  "ruleName": "Exhaustion Fade Alert",
+                  "tag": "EXHAUSTION_FADE",
+                  "symbol": "SOLUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 1700000000000,
+                  "entryPrice": 100.0,
+                  "trackOutcomeMinutes": 30,
+                  "targetAtMs": 1700001800000,
+                  "triggerFeatures": {
+                    "timestampMs": 1700000000000,
+                    "livePrice": 100.0,
+                    "struct": 40,
+                    "tact": 35,
+                    "inv": 38,
+                    "crowd": 60,
+                    "trade": 45,
+                    "oiDeltaPct": -0.5,
+                    "oi20bPct": -1.2,
+                    "effortRatio": 1.3,
+                    "volScale": 1.1,
+                    "change24hPct": 22.0,
+                    "confirmedStage": "DISTRIBUTION",
+                    "oiRegime": "LONG EXIT",
+                    "flowRegime": "EXPANSIVE SELLING"
+                  },
+                  "expectedSide": "SHORT",
+                  "flowRegime": "EXPANSIVE SELLING",
+                  "resolvedPrice": 97.0,
+                  "forwardReturnPct": -3.0,
+                  "isResolved": true
+                }
+              ]
+            }
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val recorder = RuleEventRecorder(legacyFile)
+        val records = parseRfc4180Csv(recorder.exportOutcomesCsv())
+        assertEquals(2, records.size)
+        assertEquals(30, records[1].size)
+        assertEquals("true", records[1][9])
+        assertEquals("-3.0000", records[1][12])
+        assertEquals("3.0000", records[1][27])
+        assertEquals("", records[1][28])
+        assertEquals("scanner_outcomes_v2", records[1][29])
     }
 }
