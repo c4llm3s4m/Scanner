@@ -65,6 +65,7 @@ fun ScannerScreen(
     val openPaperPositions by viewModel.openPaperPositions.collectAsState()
     val closedPaperPositions by viewModel.closedPaperPositions.collectAsState()
     val paperEquityUsd by viewModel.paperEquityUsd.collectAsState()
+    val paperAccountEpoch by viewModel.paperAccountEpoch.collectAsState()
     val compilerStatus by viewModel.compilerStatus.collectAsState()
     val compiledDraftRule by viewModel.compiledDraftRule.collectAsState()
     val compilerError by viewModel.compilerError.collectAsState()
@@ -289,6 +290,7 @@ fun ScannerScreen(
             openPositions = openPaperPositions,
             closedPositions = closedPaperPositions,
             virtualEquityUsd = paperEquityUsd,
+            accountEpoch = paperAccountEpoch,
             compilerStatus = compilerStatus,
             compiledDraftRule = compiledDraftRule,
             compilerError = compilerError,
@@ -296,6 +298,8 @@ fun ScannerScreen(
             onDeleteRule = viewModel::deleteRule,
             onResetDefaults = viewModel::resetDefaultRules,
             onExportCsv = viewModel::exportRuleOutcomesCsv,
+            onExportBotTradesCsv = viewModel::exportPaperBotTradesCsv,
+            onExportBotLedgerJsonl = viewModel::exportPaperBotLedgerJsonl,
             onClosePosition = viewModel::closePaperPosition,
             onResetPaperAccount = viewModel::resetPaperAccount,
             onCompilePrompt = viewModel::compileRuleFromPrompt,

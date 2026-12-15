@@ -37,6 +37,7 @@ import com.siam.perpradarscanner.data.pref.ScannerPreferences
 import com.siam.perpradarscanner.data.rule.AlertAction
 import com.siam.perpradarscanner.data.rule.CompilerBackendMode
 import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
+import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
@@ -173,6 +174,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     val openPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.openPositions
     val closedPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.closedPositions
     val paperEquityUsd: StateFlow<Double> = paperBotEngine.virtualEquityUsd
+    val paperAccountEpoch: StateFlow<PaperBotAccountEpoch> = paperBotEngine.accountEpoch
     val compilerStatus: StateFlow<RuleCompilerStatus> = ruleCompiler.status
 
     private val _compiledDraftRule = MutableStateFlow<RuleCompileResult.Success?>(null)
@@ -1207,6 +1209,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
 
+    fun exportPaperBotTradesCsv(): String = paperBotEngine.exportClosedPositionsCsv()
+
+    fun exportPaperBotLedgerJsonl(): String = paperBotEngine.exportAccountingLedgerJsonLines()
+
+    fun readTotalPaperClosedTradesCount(): Int = paperBotEngine.readClosedTradeCount()
+
     fun closePaperPosition(positionId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             val sym = paperBotEngine.openPositions.value.firstOrNull { it.id == positionId }?.symbol
@@ -1295,6 +1303,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 if (!result.matched || result.suppressedByCooldown) continue
 
                 val summaryText = result.matchedConditionsSummary.joinToString(" • ")
+                var triggerObservationId: String? = null
                 for (action in result.actionsToTrigger) {
                     when (action) {
                         is AlertAction -> {
@@ -1316,19 +1325,26 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             )
                         }
                         is TagEventAction -> {
-                            ruleEventRecorder.registerOutcomeTag(
+                            val tracked = ruleEventRecorder.registerOutcomeTag(
                                 rule = rule,
                                 action = action,
                                 currentRow = row
                             )
+                            if (tracked != null && triggerObservationId == null) {
+                                triggerObservationId = tracked.id
+                            }
                         }
-                        is PaperBotAction -> {
-                            paperBotEngine.openPosition(
-                                rule = rule,
-                                action = action,
-                                currentRow = row
-                            )
-                        }
+                        is PaperBotAction -> Unit
+                    }
+                }
+                for (action in result.actionsToTrigger) {
+                    if (action is PaperBotAction) {
+                        paperBotEngine.openPosition(
+                            rule = rule,
+                            action = action,
+                            currentRow = row,
+                            triggerObservationId = triggerObservationId
+                        )
                     }
                 }
             }

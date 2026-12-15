@@ -85,6 +85,7 @@ import com.siam.perpradarscanner.data.rule.EnumCondition
 import com.siam.perpradarscanner.data.rule.EnumOp
 import com.siam.perpradarscanner.data.rule.NumericCondition
 import com.siam.perpradarscanner.data.rule.NumericOp
+import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
@@ -134,6 +135,7 @@ fun RuleHarvesterSheet(
     openPositions: List<PaperBotPosition>,
     closedPositions: List<PaperBotPosition>,
     virtualEquityUsd: Double,
+    accountEpoch: PaperBotAccountEpoch,
     compilerStatus: RuleCompilerStatus,
     compiledDraftRule: RuleCompileResult.Success?,
     compilerError: String?,
@@ -141,6 +143,8 @@ fun RuleHarvesterSheet(
     onDeleteRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
     onExportCsv: () -> String,
+    onExportBotTradesCsv: () -> String,
+    onExportBotLedgerJsonl: () -> String,
     onClosePosition: (String) -> Unit,
     onResetPaperAccount: () -> Unit,
     onCompilePrompt: (String) -> Unit,
@@ -330,6 +334,9 @@ fun RuleHarvesterSheet(
                     openPositions = openPositions,
                     closedPositions = closedPositions,
                     virtualEquityUsd = virtualEquityUsd,
+                    accountEpoch = accountEpoch,
+                    onExportBotTradesCsv = onExportBotTradesCsv,
+                    onExportBotLedgerJsonl = onExportBotLedgerJsonl,
                     onClosePosition = onClosePosition,
                     onResetPaperAccount = onResetPaperAccount,
                     modifier = Modifier.weight(1f, fill = false)
@@ -1612,16 +1619,23 @@ private fun BotsTabContent(
     openPositions: List<PaperBotPosition>,
     closedPositions: List<PaperBotPosition>,
     virtualEquityUsd: Double,
+    accountEpoch: PaperBotAccountEpoch,
+    onExportBotTradesCsv: () -> String,
+    onExportBotLedgerJsonl: () -> String,
     onClosePosition: (String) -> Unit,
     onResetPaperAccount: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboardManager = LocalClipboardManager.current
+
     val openMarginAndUnrealized = remember(openPositions) {
         openPositions.sumOf { (it.marginUsd + it.unrealizedPnlUsd).coerceAtLeast(0.0) }
     }
     val totalEquityUsd = virtualEquityUsd + openMarginAndUnrealized
     val winCount = remember(closedPositions) {
-        closedPositions.count { (it.realizedPnlUsd ?: 0.0) > 0.0 }
+        closedPositions.count { (it.netRealizedPnlUsd ?: it.realizedPnlUsd ?: 0.0) > 0.0 }
     }
     val winRatePct = if (closedPositions.isNotEmpty()) {
         (winCount.toDouble() / closedPositions.size.toDouble()) * 100.0
@@ -1633,77 +1647,199 @@ private fun BotsTabContent(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // Account Summary Strip
+        // Account Summary & Export Strip
         Surface(
             color = CardBackground,
             shape = RoundedCornerShape(10.dp),
             border = BorderStroke(1.dp, ElevatedBorder),
             modifier = Modifier.fillMaxWidth()
         ) {
-            FlowRow(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(12.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                itemVerticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     itemVerticalAlignment = Alignment.CenterVertically
                 ) {
-                    OutcomeStatItem(
-                        label = "VIRTUAL EQUITY",
-                        value = formatUsd(totalEquityUsd),
-                        valueColor = when {
-                            totalEquityUsd > PaperBotEngine.INITIAL_EQUITY_USD -> GreenPositive
-                            totalEquityUsd < PaperBotEngine.INITIAL_EQUITY_USD -> CoralNegative
-                            else -> LightText
-                        }
-                    )
-                    OutcomeStatItem(
-                        label = "FREE",
-                        value = formatUsd(virtualEquityUsd),
-                        valueColor = GrayText
-                    )
-                    OutcomeStatItem(
-                        label = "OPEN",
-                        value = "${openPositions.size}",
-                        valueColor = if (openPositions.isNotEmpty()) EmeraldBull else LightText
-                    )
-                    OutcomeStatItem(
-                        label = "CLOSED",
-                        value = "${closedPositions.size}",
-                        valueColor = AccentBlue
-                    )
-                    OutcomeStatItem(
-                        label = "WIN RATE",
-                        value = winRatePct?.let { "%.1f%%".format(Locale.US, it) } ?: "--",
-                        valueColor = when {
-                            winRatePct == null -> GrayText
-                            winRatePct >= 50.0 -> GreenPositive
-                            else -> CoralNegative
-                        }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        itemVerticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutcomeStatItem(
+                            label = "VIRTUAL EQUITY",
+                            value = formatUsd(totalEquityUsd),
+                            valueColor = when {
+                                totalEquityUsd > accountEpoch.openingBalanceUsd -> GreenPositive
+                                totalEquityUsd < accountEpoch.openingBalanceUsd -> CoralNegative
+                                else -> LightText
+                            }
+                        )
+                        OutcomeStatItem(
+                            label = "FREE",
+                            value = formatUsd(virtualEquityUsd),
+                            valueColor = GrayText
+                        )
+                        OutcomeStatItem(
+                            label = "OPEN",
+                            value = "${openPositions.size}",
+                            valueColor = if (openPositions.isNotEmpty()) EmeraldBull else LightText
+                        )
+                        OutcomeStatItem(
+                            label = "CLOSED",
+                            value = "${closedPositions.size}",
+                            valueColor = AccentBlue
+                        )
+                        OutcomeStatItem(
+                            label = "WIN RATE",
+                            value = winRatePct?.let { "%.1f%%".format(Locale.US, it) } ?: "--",
+                            valueColor = when {
+                                winRatePct == null -> GrayText
+                                winRatePct >= 50.0 -> GreenPositive
+                                else -> CoralNegative
+                            }
+                        )
+                    }
+
+                    SheetSummaryPill(
+                        text = "${accountEpoch.accountingMethodologyVersion} • ${accountEpoch.epochId.take(18)}",
+                        accent = CyanAbsorption
                     )
                 }
 
-                OutlinedButton(
-                    onClick = onResetPaperAccount,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, CoralNegative.copy(alpha = 0.6f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = DebugPanelBg,
-                        contentColor = CoralNegative
-                    ),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(30.dp)
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Reset Account",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    OutlinedButton(
+                        onClick = {
+                            val csv = onExportBotTradesCsv()
+                            clipboardManager.setText(AnnotatedString(csv))
+                            val rows = (csv.lineSequence().count { it.isNotBlank() } - 1).coerceAtLeast(0)
+                            Toast.makeText(
+                                context,
+                                "Copied $rows PaperBot trade rows as CSV",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = AccentBlue
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "Copy Bot CSV",
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Copy CSV",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val csv = onExportBotTradesCsv()
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/csv"
+                                putExtra(Intent.EXTRA_SUBJECT, "PerpRadar PaperBot Trades CSV (${accountEpoch.epochId})")
+                                putExtra(Intent.EXTRA_TEXT, csv)
+                            }
+                            runCatching {
+                                context.startActivity(
+                                    Intent.createChooser(sendIntent, "Share PaperBot Trades CSV")
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = CyanAbsorption
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "Share Bot CSV",
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Share CSV",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val ledger = onExportBotLedgerJsonl()
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "PerpRadar PaperBot Accounting Ledger (${accountEpoch.epochId})")
+                                putExtra(Intent.EXTRA_TEXT, ledger)
+                            }
+                            runCatching {
+                                context.startActivity(
+                                    Intent.createChooser(sendIntent, "Share PaperBot Accounting Ledger")
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, ElevatedBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = LightText
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Share,
+                            contentDescription = "Share Ledger",
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Share Ledger",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onResetPaperAccount,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, CoralNegative.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = CoralNegative
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Text(
+                            text = "Reset Account",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
         }

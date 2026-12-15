@@ -218,7 +218,7 @@ class PaperBotEngineTest {
         assertEquals(10.0, liveOpen.unrealizedPnlPct, 1e-6)
         assertEquals(25.0, liveOpen.unrealizedPnlUsd, 1e-6)
 
-        // Gapped TP fill at 106.0 (+6% * 4x = +24% ROE = +$60 PnL)
+        // Gapped TP fill at 106.0 (+6% * 4x = +24% ROE = +$60 gross PnL, -$1.00 fees = +$59.00 net)
         assertEquals(1, engine.onLivePriceTick("ADAUSDT", 106.0, nowMs = 3_000_000L))
         assertTrue(engine.openPositions.value.isEmpty())
         assertEquals(1, engine.closedPositions.value.size)
@@ -227,19 +227,21 @@ class PaperBotEngineTest {
         assertEquals(106.0, closedTp.exitPrice ?: 0.0, 1e-9)
         assertEquals(24.0, closedTp.realizedPnlPct ?: 0.0, 1e-6)
         assertEquals(60.0, closedTp.realizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(1060.0, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(59.0, closedTp.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(1059.0, engine.virtualEquityUsd.value, 1e-6)
 
         // Open second LONG and hit gapped SL beyond liquidation (-30% drop at 4x -> clamped to -100% isolated floor)
         val opened2 = engine.openPosition(rule, action, sampleRow(symbol = "AVAXUSDT", livePrice = 100.0))
         assertNotNull(opened2)
-        // margin = 1060 * 0.25 = 265, remaining free equity = 795
-        assertEquals(795.0, engine.virtualEquityUsd.value, 1e-6)
+        // margin = 1059 * 0.25 = 264.75, remaining free equity = 794.25
+        assertEquals(794.25, engine.virtualEquityUsd.value, 1e-6)
         assertEquals(1, engine.onLivePriceTick("AVAXUSDT", 70.0, nowMs = 4_000_000L))
         val closedSl = engine.closedPositions.value.first()
         assertEquals(PaperBotEngine.REASON_STOP_LOSS, closedSl.exitReason)
         assertEquals(-100.0, closedSl.realizedPnlPct ?: 0.0, 1e-6)
-        assertEquals(-265.0, closedSl.realizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(795.0, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(-264.75, closedSl.realizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(-264.75, closedSl.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(794.25, engine.virtualEquityUsd.value, 1e-6)
     }
 
     @Test
@@ -258,19 +260,19 @@ class PaperBotEngineTest {
         assertEquals(102.0, p1.stopLossPrice, 1e-9)
         assertEquals(97.0, p1.takeProfitPrice, 1e-9)
 
-        // Hit TP at 97.0 (+3% * 3x = +9% ROE = +$11.25)
+        // Hit TP at 97.0 (+3% * 3x = +9% gross ROE = +$11.25, -$0.375 fees = +$10.875 net)
         assertEquals(1, engine.onLivePriceTick("DOGEUSDT", 97.0, nowMs = 5_000_000L))
-        assertEquals(1011.25, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(1010.875, engine.virtualEquityUsd.value, 1e-6)
         assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, engine.closedPositions.value.first().exitReason)
 
-        // Open second SHORT and hit SL at 102.0 (-2% * 3x = -6% ROE)
+        // Open second SHORT and hit SL at 102.0 (-2% * 3x = -6% gross ROE - 0.30% fees ROE = -6.30% net)
         val p2 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "XRPUSDT", livePrice = 100.0))
         assertNotNull(p2)
         requireNotNull(p2)
-        val p2Margin = p2.marginUsd // 1011.25 * 0.125 = 126.40625
+        val p2Margin = p2.marginUsd // 1010.875 * 0.125 = 126.359375
         assertEquals(1, engine.onLivePriceTick("XRPUSDT", 102.0, nowMs = 6_000_000L))
         assertEquals(PaperBotEngine.REASON_STOP_LOSS, engine.closedPositions.value.first().exitReason)
-        val expectedAfterSl = 1011.25 - p2Margin * 0.06
+        val expectedAfterSl = 1010.875 - p2Margin * 0.063
         assertEquals(expectedAfterSl, engine.virtualEquityUsd.value, 1e-6)
 
         // Open third SHORT, tick to 99.0 (+3% ROE), then manual close & reload from disk
@@ -785,7 +787,7 @@ class PaperBotEngineTest {
         assertEquals(-8.0, closed.maxAdverseExcursionPct, 1e-6)
         assertEquals(18.0, closed.maxFavorableExcursionPct, 1e-6)
 
-        // Verify persistence and CSV export
+        // Verify persistence and 37-column paperbot_trades_v2 CSV export
         val reloaded = PaperBotEngine(file)
         val csv = reloaded.exportClosedPositionsCsv()
         val lines = csv.trimEnd().lines()
@@ -794,15 +796,19 @@ class PaperBotEngineTest {
             "id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice," +
                 "exitReason,realizedPnlPct,realizedPnlUsd,maxAdverseExcursionPct,maxFavorableExcursionPct," +
                 "contradictionScore,contradictionStreak,invalidationThreshold,invalidationConfirmationScans," +
-                "openedAtMs,closedAtMs,entryCount,feesPaidUsd,fundingPaidUsd,netRealizedPnlPct",
+                "openedAtMs,closedAtMs,entryCount,feesPaidUsd,fundingPaidUsd,netRealizedPnlPct," +
+                "finalNotionalUsd,netRealizedPnlUsd,dcaEventsJson,accountingMethodologyVersion," +
+                "accountEpochId,triggerObservationId,signalTimestampMs,triggerStage," +
+                "triggerOiRegime,triggerFlowRegime,paperBotConfigVersion,exportSchemaVersion",
             lines[0]
         )
         assertTrue(lines[1].contains("\"MAE MFE, Bot\""))
         assertTrue(
             lines[1].contains(
-                ",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000,1,1.0000,0.0000,17.6000"
+                ",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000,1,1.0000,0.0000,17.6000,1000.0000,44.0000,,paperbot_net_v2,"
             )
         )
+        assertTrue(lines[1].endsWith(",1000000,EARLY BULL,LONG EXIT,EXPANSIVE BUYING,paperbot_cfg_v2,paperbot_trades_v2"))
     }
 
     @Test
