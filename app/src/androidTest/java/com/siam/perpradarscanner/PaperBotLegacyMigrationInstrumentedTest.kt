@@ -1,6 +1,7 @@
 package com.siam.perpradarscanner
 
 import android.content.Context
+import android.os.Build
 import androidx.core.net.toUri
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -17,22 +18,27 @@ import com.siam.perpradarscanner.data.rule.ConditionGroup
 import com.siam.perpradarscanner.data.rule.EnumCondition
 import com.siam.perpradarscanner.data.rule.EnumField
 import com.siam.perpradarscanner.data.rule.EnumOp
+import com.siam.perpradarscanner.data.rule.LedgerAppendResult
 import com.siam.perpradarscanner.data.rule.MigrationSimulatedCrashException
 import com.siam.perpradarscanner.data.rule.MigrationTestingHooks
 import com.siam.perpradarscanner.data.rule.OpenPositionReviewStatus
+import com.siam.perpradarscanner.data.rule.PaperBotAccountingLedger
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
+import com.siam.perpradarscanner.data.rule.PaperBotLedgerEventType
 import com.siam.perpradarscanner.data.rule.PaperBotLegacyBackupStore
 import com.siam.perpradarscanner.data.rule.PaperBotLegacyIntegrityVerifier
 import com.siam.perpradarscanner.data.rule.PaperBotMigrationCoordinator
 import com.siam.perpradarscanner.data.rule.PaperBotMigrationManifestStore
 import com.siam.perpradarscanner.data.rule.PaperBotMigrationState
+import com.siam.perpradarscanner.data.rule.PaperBotPersistenceStatus
 import com.siam.perpradarscanner.data.rule.RestoreTargetPolicy
 import com.siam.perpradarscanner.data.rule.TelemetryRule
 import com.siam.perpradarscanner.telemetry.TelemetryProvider
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -536,5 +542,107 @@ class PaperBotLegacyMigrationInstrumentedTest {
         assertTrue(lines[1].contains("out_inst_1"))
         assertTrue(lines[1].contains(",paperbot_net_v2,"))
         assertTrue(lines[1].endsWith(",paperbot_cfg_v2,paperbot_trades_v2"))
+    }
+
+    @Test
+    fun t32_realFilesystemPersistenceFailureAndPartialLedgerRollback_recoversCleanlyOnEmulator() {
+        // Confirm test execution never runs on protected physical tablet 23043RP34G
+        assertNotEquals("23043RP34G", Build.MODEL)
+
+        // 1. Archive write failure preserves WAL, blocks mutations, and recovers cleanly on restart
+        val walDir = File(testRoot, "phase4a3b_wal").apply { mkdirs() }
+        val walFile = File(walDir, PaperBotEngine.FILE_NAME)
+        val engine = PaperBotEngine(walFile)
+        val rule = TelemetryRule(
+            id = "v2_inst_fail_rule",
+            name = "V2 Fail Test Rule",
+            enabled = true,
+            conditions = ConditionGroup(
+                all = listOf(EnumCondition(field = EnumField.CONFIRMED_STAGE, op = EnumOp.EQ, value = "DISTRIBUTION"))
+            ),
+            actions = listOf(
+                PaperBotAction(side = "SHORT", maxLeverage = 4, stopLossPct = 2.0, takeProfitPct = 5.0, positionRiskPct = 1.0, maxDcaEntries = 1)
+            )
+        )
+        val action = rule.actions.single() as PaperBotAction
+        assertNotNull(engine.openPosition(rule, action, sampleRow("ETHUSDT", 100.0, 1_700_020_000_000L)))
+
+        engine.archiveWriteFailureHookForTesting = {
+            throw java.io.IOException("Simulated Android filesystem ENOSPC")
+        }
+        assertEquals(0, engine.onLivePriceTick("ETHUSDT", 95.0, nowMs = 1_700_020_060_000L))
+        assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, engine.persistenceStatus.value)
+        assertTrue(File(walDir, "paper_bot_positions_pending_settlement.json").exists())
+        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(1, engine.openPositions.value.size)
+
+        engine.archiveWriteFailureHookForTesting = null
+        assertFalse(engine.resetPaperAccount(nowMs = 1_700_020_100_000L))
+
+        val recovered = PaperBotEngine(walFile)
+        assertEquals(PaperBotPersistenceStatus.HEALTHY, recovered.persistenceStatus.value)
+        assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-6)
+        assertTrue(recovered.openPositions.value.isEmpty())
+        assertEquals(1, recovered.closedPositions.value.size)
+        assertFalse(File(walDir, "paper_bot_positions_pending_settlement.json").exists())
+        val report = recovered.verifyAccountingIntegrity()
+        assertTrue(report.ledgerChainValid)
+        assertEquals(0.0, report.equityDriftUsd, 1e-6)
+
+        // 2. Partial ledger write failure on real Android filesystem rolls back partial bytes & preserves chain
+        val ledgerDir = File(testRoot, "phase4a3b_ledger").apply { mkdirs() }
+        val ledger = PaperBotAccountingLedger(File(ledgerDir, PaperBotEngine.FILE_NAME))
+        assertTrue(
+            ledger.appendEvents(
+                listOf(
+                    PaperBotAccountingLedger.DraftLedgerEvent(
+                        eventId = "inst_evt_1",
+                        epochId = "ep_inst",
+                        eventType = PaperBotLedgerEventType.ACCOUNT_OPENED,
+                        timestampMs = 1_700_020_000_000L,
+                        amountUsd = 1000.0,
+                        equityDeltaUsd = 1000.0,
+                        sourceEventRef = "inst:open"
+                    )
+                )
+            ) is LedgerAppendResult.Success
+        )
+        val beforeLen = ledger.ledgerFile.length()
+        val beforeHash = ledger.readLastHash()
+        ledger.writeFailureHookForTesting = { phase, _ ->
+            if (phase == PaperBotAccountingLedger.LedgerWriteFailurePhase.MID_CHUNK_PARTIAL_WRITE) {
+                throw java.io.IOException("Simulated partial write on Android cache")
+            }
+        }
+        val candDraft = PaperBotAccountingLedger.DraftLedgerEvent(
+            eventId = "inst_evt_2",
+            epochId = "ep_inst",
+            eventType = PaperBotLedgerEventType.MARGIN_RESERVED,
+            positionId = "pos_inst",
+            symbol = "ETHUSDT",
+            timestampMs = 1_700_020_010_000L,
+            amountUsd = 200.0,
+            equityDeltaUsd = -200.0,
+            sourceEventRef = "inst:reserve"
+        )
+        assertTrue(ledger.appendEvents(listOf(candDraft)) is LedgerAppendResult.Failure)
+        assertEquals(beforeLen, ledger.ledgerFile.length())
+        assertEquals(beforeHash, ledger.readLastHash())
+        assertFalse(ledger.hasEventId("inst_evt_2"))
+
+        ledger.writeFailureHookForTesting = null
+        assertTrue(ledger.appendEvents(listOf(candDraft)) is LedgerAppendResult.Success)
+        assertTrue(ledger.verifyChainIntegrity())
+
+        // 3. Corrupt main archive triggers fail-closed LOAD_FAILED_UNCERTAIN without overwriting bytes
+        val corruptFile = File(testRoot, "phase4a3b_corrupt/${PaperBotEngine.FILE_NAME}").apply {
+            parentFile?.mkdirs()
+        }
+        val corruptBytes = "{ broken json".toByteArray(Charsets.UTF_8)
+        corruptFile.writeBytes(corruptBytes)
+        val corruptEngine = PaperBotEngine(corruptFile)
+        assertEquals(PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN, corruptEngine.persistenceStatus.value)
+        assertFalse(corruptEngine.resetPaperAccount())
+        assertTrue(corruptBytes.contentEquals(corruptFile.readBytes()))
     }
 }

@@ -11,8 +11,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
 import java.math.BigDecimal
+import java.nio.ByteBuffer
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Locale
@@ -154,6 +157,21 @@ class PaperBotEngine(
     }
 
     internal var settlementCrashHookForTesting: ((SettlementCrashPhase) -> Unit)? = null
+    internal var archiveWriteFailureHookForTesting: ((File) -> Unit)? = null
+
+    internal fun setLedgerWriteFailureHookForTesting(
+        hook: ((PaperBotAccountingLedger.LedgerWriteFailurePhase, File) -> Unit)?
+    ) {
+        ledger.writeFailureHookForTesting = hook
+    }
+
+    internal fun setWalWriteFailureHookForTesting(hook: ((File) -> Unit)?) {
+        ledger.walWriteFailureHookForTesting = hook
+    }
+
+    internal fun setClosedHistoryWriteFailureHookForTesting(hook: ((File) -> Unit)?) {
+        ledger.closedHistoryWriteFailureHookForTesting = hook
+    }
 
     private val lock = Any()
     private val idCounter = AtomicLong(1L)
@@ -171,6 +189,12 @@ class PaperBotEngine(
 
     private val _lastSkipReason = MutableStateFlow<String?>(null)
     val lastSkipReason: StateFlow<String?> = _lastSkipReason.asStateFlow()
+
+    private val _persistenceStatus = MutableStateFlow(PaperBotPersistenceStatus.HEALTHY)
+    val persistenceStatus: StateFlow<PaperBotPersistenceStatus> = _persistenceStatus.asStateFlow()
+
+    private val _lastPersistenceFailure = MutableStateFlow<PaperBotPersistenceFailure?>(null)
+    val lastPersistenceFailure: StateFlow<PaperBotPersistenceFailure?> = _lastPersistenceFailure.asStateFlow()
 
     private val _accountEpoch = MutableStateFlow(
         PaperBotAccountEpoch(
@@ -193,9 +217,73 @@ class PaperBotEngine(
         loadFromDisk()
     }
 
+    private fun enterUncertainStateLocked(
+        status: PaperBotPersistenceStatus,
+        operation: String,
+        message: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        _persistenceStatus.value = status
+        _lastPersistenceFailure.value = PaperBotPersistenceFailure(
+            operation = operation,
+            message = message,
+            timestampMs = nowMs,
+            recoverableWalPresent = ledger.pendingSettlementFile.exists()
+        )
+        _lastSkipReason.value = "Accounting persistence halted ($status): $message"
+    }
+
+    private fun ensureMutationsAllowedLocked(): Boolean {
+        val currentStatus = _persistenceStatus.value
+        if (currentStatus == PaperBotPersistenceStatus.HEALTHY) return true
+        val reason = _lastPersistenceFailure.value?.message ?: "persistence state uncertain"
+        _lastSkipReason.value = "Blocked mutation ($currentStatus): $reason"
+        return false
+    }
+
     private fun loadFromDisk() = synchronized(lock) {
         val nowMs = System.currentTimeMillis()
         if (!storageFile.exists()) {
+            if (readOnly) {
+                val ledgerLoad = ledger.ensureLoaded()
+                if (ledgerLoad is PersistenceWriteResult.Failure) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                        operation = ledgerLoad.operation,
+                        message = ledgerLoad.message,
+                        nowMs = nowMs
+                    )
+                }
+                _openPositions.value = emptyList()
+                _closedPositions.value = emptyList()
+                openSymbols.clear()
+                return@synchronized
+            }
+
+            if (ledger.hasAnyAuxiliaryEvidenceFiles()) {
+                _openPositions.value = emptyList()
+                _closedPositions.value = emptyList()
+                openSymbols.clear()
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                    operation = "load_archive",
+                    message = "Account archive '${storageFile.name}' is missing while existing ledger/WAL evidence exists on disk",
+                    nowMs = nowMs
+                )
+                return@synchronized
+            }
+
+            val ledgerLoad = ledger.ensureLoaded()
+            if (ledgerLoad is PersistenceWriteResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                    operation = ledgerLoad.operation,
+                    message = ledgerLoad.message,
+                    nowMs = nowMs
+                )
+                return@synchronized
+            }
+
             val freshEpoch = PaperBotAccountEpoch(
                 epochId = "epoch_${nowMs}_${idCounter.getAndIncrement()}",
                 openingBalanceUsd = INITIAL_EQUITY_USD,
@@ -204,54 +292,157 @@ class PaperBotEngine(
                 configVersion = PAPERBOT_CONFIG_VERSION,
                 reason = "FRESH_BASELINE"
             )
+            val appendRes = ledger.appendEvents(
+                listOf(
+                    PaperBotAccountingLedger.DraftLedgerEvent(
+                        eventId = "evt_open_${freshEpoch.epochId}",
+                        epochId = freshEpoch.epochId,
+                        eventType = PaperBotLedgerEventType.ACCOUNT_OPENED,
+                        timestampMs = nowMs,
+                        amountUsd = INITIAL_EQUITY_USD,
+                        equityDeltaUsd = INITIAL_EQUITY_USD,
+                        accountingMethodologyVersion = ACCOUNTING_METHODOLOGY_NET_V2,
+                        sourceEventRef = "baseline:fresh_1000"
+                    )
+                )
+            )
+            if (appendRes is LedgerAppendResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = appendRes.operation,
+                    message = appendRes.message,
+                    nowMs = nowMs
+                )
+                return@synchronized
+            }
+
+            val persistRes = persistArchiveSnapshotLocked(
+                virtualEquityUsd = INITIAL_EQUITY_USD,
+                openPositions = emptyList(),
+                closedPositions = emptyList(),
+                accountEpoch = freshEpoch,
+                previousEpochs = emptyList()
+            )
+            if (persistRes is PersistenceWriteResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = persistRes.operation,
+                    message = persistRes.message,
+                    nowMs = nowMs
+                )
+                return@synchronized
+            }
+
             _accountEpoch.value = freshEpoch
             previousEpochs = emptyList()
             _virtualEquityUsd.value = INITIAL_EQUITY_USD
             _openPositions.value = emptyList()
             _closedPositions.value = emptyList()
             openSymbols.clear()
-
-            if (!readOnly) {
-                ledger.appendEvents(
-                    listOf(
-                        PaperBotAccountingLedger.DraftLedgerEvent(
-                            eventId = "evt_open_${freshEpoch.epochId}",
-                            epochId = freshEpoch.epochId,
-                            eventType = PaperBotLedgerEventType.ACCOUNT_OPENED,
-                            timestampMs = nowMs,
-                            amountUsd = INITIAL_EQUITY_USD,
-                            equityDeltaUsd = INITIAL_EQUITY_USD,
-                            accountingMethodologyVersion = ACCOUNTING_METHODOLOGY_NET_V2,
-                            sourceEventRef = "baseline:fresh_1000"
-                        )
-                    )
-                )
-                persistAtomically()
-            }
+            _persistenceStatus.value = PaperBotPersistenceStatus.HEALTHY
+            _lastPersistenceFailure.value = null
             return@synchronized
         }
 
-        val rawText = runCatching { storageFile.readText(Charsets.UTF_8) }.getOrNull() ?: return@synchronized
-        if (rawText.isBlank()) return@synchronized
-        val archive = runCatching {
-            RuleJson.json.decodeFromString<PaperBotArchive>(rawText)
-        }.getOrNull() ?: return@synchronized
+        val rawText = try {
+            storageFile.readText(Charsets.UTF_8)
+        } catch (t: Throwable) {
+            _openPositions.value = emptyList()
+            _closedPositions.value = emptyList()
+            openSymbols.clear()
+            enterUncertainStateLocked(
+                status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                operation = "load_archive",
+                message = "Failed reading '${storageFile.name}': ${t.message ?: t::class.simpleName}",
+                nowMs = nowMs
+            )
+            return@synchronized
+        }
 
-        var safeEquity = archive.virtualEquityUsd.takeIf { it.isFinite() && it >= 0.0 } ?: INITIAL_EQUITY_USD
+        if (rawText.isBlank()) {
+            _openPositions.value = emptyList()
+            _closedPositions.value = emptyList()
+            openSymbols.clear()
+            enterUncertainStateLocked(
+                status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                operation = "load_archive",
+                message = "Account archive '${storageFile.name}' is blank or truncated",
+                nowMs = nowMs
+            )
+            return@synchronized
+        }
+
+        val archive = try {
+            RuleJson.json.decodeFromString<PaperBotArchive>(rawText)
+        } catch (t: Throwable) {
+            _openPositions.value = emptyList()
+            _closedPositions.value = emptyList()
+            openSymbols.clear()
+            enterUncertainStateLocked(
+                status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                operation = "load_archive",
+                message = "Failed decoding '${storageFile.name}': ${t.message ?: t::class.simpleName}",
+                nowMs = nowMs
+            )
+            return@synchronized
+        }
+
+        if (!archive.virtualEquityUsd.isFinite() || archive.virtualEquityUsd < 0.0) {
+            _openPositions.value = emptyList()
+            _closedPositions.value = emptyList()
+            openSymbols.clear()
+            enterUncertainStateLocked(
+                status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                operation = "load_archive",
+                message = "Account archive '${storageFile.name}' contains invalid virtualEquityUsd (${archive.virtualEquityUsd})",
+                nowMs = nowMs
+            )
+            return@synchronized
+        }
+
+        val ledgerLoad = ledger.ensureLoaded()
+        if (ledgerLoad is PersistenceWriteResult.Failure) {
+            _openPositions.value = emptyList()
+            _closedPositions.value = emptyList()
+            openSymbols.clear()
+            enterUncertainStateLocked(
+                status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                operation = ledgerLoad.operation,
+                message = ledgerLoad.message,
+                nowMs = nowMs
+            )
+            return@synchronized
+        }
+
+        var safeEquity = archive.virtualEquityUsd
         var safeOpen = archive.openPositions
             .take(MAX_OPEN_POSITIONS)
             .map { pos -> sanitizePosition(pos, isOpenFlag = true) }
         var safeClosed = archive.closedPositions
             .take(MAX_CLOSED_POSITIONS)
             .map { pos -> sanitizePosition(pos, isOpenFlag = false) }
-        previousEpochs = archive.previousEpochs
+        val loadedPreviousEpochs = archive.previousEpochs
 
         val openMargins = safeOpen.sumOf { it.marginUsd }
         val expectedOpeningBalance = safeEquity + openMargins
         val resolvedEpoch = archive.accountEpoch ?: run {
             val sourceSha = PaperBotAccountingLedger.sha256Hex(rawText.toByteArray(Charsets.UTF_8))
             if (!readOnly) {
-                preUpgradeBackupMetadata = ledger.ensurePreUpgradeBackupIfNeeded(storageFile, nowMs)
+                when (val backupRes = ledger.ensurePreUpgradeBackupIfNeeded(storageFile, nowMs)) {
+                    is PaperBotAccountingLedger.PreUpgradeBackupResult.Success -> {
+                        preUpgradeBackupMetadata = backupRes.metadata
+                    }
+                    is PaperBotAccountingLedger.PreUpgradeBackupResult.Failure -> {
+                        enterUncertainStateLocked(
+                            status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                            operation = "pre_upgrade_backup",
+                            message = backupRes.message,
+                            nowMs = nowMs
+                        )
+                        return@synchronized
+                    }
+                    PaperBotAccountingLedger.PreUpgradeBackupResult.NotApplicable -> Unit
+                }
             }
             val epochCreatedAtMs = preUpgradeBackupMetadata?.backedUpAtMs ?: nowMs
             PaperBotAccountEpoch(
@@ -263,10 +454,9 @@ class PaperBotEngine(
                 reason = "UPGRADE_PRESERVE_EXISTING"
             )
         }
-        _accountEpoch.value = resolvedEpoch
 
         if (!readOnly && archive.accountEpoch == null) {
-            ledger.appendEvents(
+            val upgradeAppendRes = ledger.appendEvents(
                 listOf(
                     PaperBotAccountingLedger.DraftLedgerEvent(
                         eventId = "evt_open_${resolvedEpoch.epochId}",
@@ -280,60 +470,133 @@ class PaperBotEngine(
                     )
                 )
             )
+            if (upgradeAppendRes is LedgerAppendResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = upgradeAppendRes.operation,
+                    message = upgradeAppendRes.message,
+                    nowMs = nowMs
+                )
+                return@synchronized
+            }
         }
 
         // Recover any interrupted settlement batch atomically and idempotently
-        val pendingBatch = ledger.readPendingSettlement()
-        if (pendingBatch != null && !readOnly) {
-            val pendingIds = pendingBatch.entries.map { it.positionId }.toSet()
-            val pendingStillOpen = safeOpen.any { it.id in pendingIds }
-            val pendingMissingInClosed = pendingBatch.entries.any { entry ->
-                safeClosed.none { it.id == entry.positionId }
-            }
-
-            // Ensure ledger & permanent closed history received every settled entry idempotently
-            val recoveryEvents = ArrayList<PaperBotAccountingLedger.DraftLedgerEvent>()
-            for (entry in pendingBatch.entries) {
-                val closedPos = entry.closedPosition
-                recoveryEvents.addAll(
-                    buildSettlementLedgerDrafts(
-                        epochId = pendingBatch.epochId,
-                        closedPos = closedPos,
-                        exitFeeUsd = entry.exitFeeUsd,
-                        liquidationFeeUsd = entry.liquidationFeeUsd,
-                        creditUsd = entry.creditUsd,
-                        timestampMs = closedPos.closedAtMs ?: pendingBatch.createdAtMs
+        when (val pendingRead = ledger.readPendingSettlementResult()) {
+            is PendingSettlementReadResult.CorruptOrUnreadable -> {
+                if (!readOnly) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN,
+                        operation = "load_pending_settlement",
+                        message = pendingRead.message,
+                        nowMs = nowMs
                     )
-                )
-                ledger.appendClosedPosition(closedPos)
+                    return@synchronized
+                }
             }
-            ledger.appendEvents(recoveryEvents)
+            is PendingSettlementReadResult.Present -> if (!readOnly) {
+                val pendingBatch = pendingRead.record
+                val pendingIds = pendingBatch.entries.map { it.positionId }.toSet()
+                val pendingStillOpen = safeOpen.any { it.id in pendingIds }
+                val pendingMissingInClosed = pendingBatch.entries.any { entry ->
+                    safeClosed.none { it.id == entry.positionId }
+                }
 
-            if (pendingStillOpen || pendingMissingInClosed) {
-                safeEquity = pendingBatch.expectedPostCreditFreeEquityUsd.coerceAtLeast(0.0)
-                safeOpen = safeOpen.filterNot { it.id in pendingIds }
-                val recoveredClosed = pendingBatch.entries.map { it.closedPosition }
-                safeClosed = (recoveredClosed + safeClosed.filterNot { it.id in pendingIds })
-                    .take(MAX_CLOSED_POSITIONS)
+                // Ensure ledger & permanent closed history received every settled entry idempotently
+                val recoveryEvents = ArrayList<PaperBotAccountingLedger.DraftLedgerEvent>()
+                val recoveryPositions = ArrayList<PaperBotPosition>(pendingBatch.entries.size)
+                for (entry in pendingBatch.entries) {
+                    val closedPos = entry.closedPosition
+                    recoveryPositions.add(closedPos)
+                    recoveryEvents.addAll(
+                        buildSettlementLedgerDrafts(
+                            epochId = pendingBatch.epochId,
+                            closedPos = closedPos,
+                            exitFeeUsd = entry.exitFeeUsd,
+                            liquidationFeeUsd = entry.liquidationFeeUsd,
+                            creditUsd = entry.creditUsd,
+                            timestampMs = closedPos.closedAtMs ?: pendingBatch.createdAtMs
+                        )
+                    )
+                }
+                val closedHistRes = ledger.appendClosedPositions(recoveryPositions)
+                if (closedHistRes is PersistenceWriteResult.Failure) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                        operation = closedHistRes.operation,
+                        message = closedHistRes.message,
+                        nowMs = nowMs
+                    )
+                    return@synchronized
+                }
+                val ledgerRes = ledger.appendEvents(recoveryEvents)
+                if (ledgerRes is LedgerAppendResult.Failure) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                        operation = ledgerRes.operation,
+                        message = ledgerRes.message,
+                        nowMs = nowMs
+                    )
+                    return@synchronized
+                }
+
+                if (pendingStillOpen || pendingMissingInClosed) {
+                    safeEquity = pendingBatch.expectedPostCreditFreeEquityUsd.coerceAtLeast(0.0)
+                    safeOpen = safeOpen.filterNot { it.id in pendingIds }
+                    val recoveredClosed = pendingBatch.entries.map { it.closedPosition }
+                    safeClosed = (recoveredClosed + safeClosed.filterNot { it.id in pendingIds })
+                        .take(MAX_CLOSED_POSITIONS)
+                    val persistRes = persistArchiveSnapshotLocked(
+                        virtualEquityUsd = safeEquity,
+                        openPositions = safeOpen,
+                        closedPositions = safeClosed,
+                        accountEpoch = resolvedEpoch,
+                        previousEpochs = loadedPreviousEpochs
+                    )
+                    if (persistRes is PersistenceWriteResult.Failure) {
+                        // Preserve pending WAL and fail closed; do not publish uncommitted archive recovery
+                        enterUncertainStateLocked(
+                            status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                            operation = persistRes.operation,
+                            message = persistRes.message,
+                            nowMs = nowMs
+                        )
+                        return@synchronized
+                    }
+                }
+
+                _accountEpoch.value = resolvedEpoch
+                previousEpochs = loadedPreviousEpochs
                 _virtualEquityUsd.value = safeEquity
                 _openPositions.value = safeOpen
                 _closedPositions.value = safeClosed
                 rebuildOpenSymbolIndex(safeOpen)
-                persistAtomically()
-            } else {
-                _virtualEquityUsd.value = safeEquity
-                _openPositions.value = safeOpen
-                _closedPositions.value = safeClosed
-                rebuildOpenSymbolIndex(safeOpen)
+
+                val clearRes = ledger.clearPendingSettlement()
+                if (clearRes is PersistenceWriteResult.Failure) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                        operation = clearRes.operation,
+                        message = clearRes.message,
+                        nowMs = nowMs
+                    )
+                    return@synchronized
+                }
+                _persistenceStatus.value = PaperBotPersistenceStatus.HEALTHY
+                _lastPersistenceFailure.value = null
+                return@synchronized
             }
-            ledger.clearPendingSettlement()
-            return@synchronized
+            PendingSettlementReadResult.Absent -> Unit
         }
 
+        _accountEpoch.value = resolvedEpoch
+        previousEpochs = loadedPreviousEpochs
         _virtualEquityUsd.value = safeEquity
         _openPositions.value = safeOpen
         _closedPositions.value = safeClosed
         rebuildOpenSymbolIndex(safeOpen)
+        _persistenceStatus.value = PaperBotPersistenceStatus.HEALTHY
+        _lastPersistenceFailure.value = null
     }
 
     private fun sanitizePosition(pos: PaperBotPosition, isOpenFlag: Boolean): PaperBotPosition {
@@ -394,6 +657,8 @@ class PaperBotEngine(
         currentRow: ScannerRowState,
         triggerObservationId: String? = null
     ): PaperBotPosition? = synchronized(lock) {
+        if (!ensureMutationsAllowedLocked()) return@synchronized null
+
         val rawEntryPrice = currentRow.livePrice
         if (!rawEntryPrice.isFinite() || rawEntryPrice <= 0.0) return@synchronized null
 
@@ -517,6 +782,9 @@ class PaperBotEngine(
                 maxFavorableExcursionPct = maxOf(existing.maxFavorableExcursionPct, roePct)
             )
 
+            val nextFreeEquity = (availableFreeEquity - addMarginUsd).coerceAtLeast(0.0)
+            val updatedOpen = currentOpen.map { if (it.id == existing.id) mergedPosition else it }
+
             if (!readOnly) {
                 val epochForEvent = existing.accountEpochId ?: activeEpoch.epochId
                 val drafts = mutableListOf(
@@ -549,17 +817,38 @@ class PaperBotEngine(
                         )
                     )
                 }
-                ledger.appendEvents(drafts)
+                val appendRes = ledger.appendEvents(drafts)
+                if (appendRes is LedgerAppendResult.Failure) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                        operation = appendRes.operation,
+                        message = appendRes.message,
+                        nowMs = dcaTs
+                    )
+                    return@synchronized null
+                }
+                val archiveRes = persistArchiveSnapshotLocked(
+                    virtualEquityUsd = nextFreeEquity,
+                    openPositions = updatedOpen,
+                    closedPositions = _closedPositions.value,
+                    accountEpoch = activeEpoch,
+                    previousEpochs = previousEpochs
+                )
+                if (archiveRes is PersistenceWriteResult.Failure) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                        operation = archiveRes.operation,
+                        message = archiveRes.message,
+                        nowMs = dcaTs
+                    )
+                    return@synchronized null
+                }
             }
 
-            _virtualEquityUsd.value = (availableFreeEquity - addMarginUsd).coerceAtLeast(0.0)
+            _virtualEquityUsd.value = nextFreeEquity
             _lastSkipReason.value = null
-            val updatedOpen = currentOpen.map { if (it.id == existing.id) mergedPosition else it }
             _openPositions.value = updatedOpen
             rebuildOpenSymbolIndex(updatedOpen)
-            if (!readOnly) {
-                persistAtomically()
-            }
             return@synchronized mergedPosition
         }
 
@@ -681,6 +970,9 @@ class PaperBotEngine(
             dcaEvents = emptyList()
         )
 
+        val nextFreeEquity = (availableFreeEquity - marginUsd).coerceAtLeast(0.0)
+        val updatedOpen = (listOf(position) + currentOpen).take(MAX_OPEN_POSITIONS)
+
         if (!readOnly) {
             val drafts = mutableListOf(
                 PaperBotAccountingLedger.DraftLedgerEvent(
@@ -712,17 +1004,38 @@ class PaperBotEngine(
                     )
                 )
             }
-            ledger.appendEvents(drafts)
+            val appendRes = ledger.appendEvents(drafts)
+            if (appendRes is LedgerAppendResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = appendRes.operation,
+                    message = appendRes.message,
+                    nowMs = openedAt
+                )
+                return@synchronized null
+            }
+            val archiveRes = persistArchiveSnapshotLocked(
+                virtualEquityUsd = nextFreeEquity,
+                openPositions = updatedOpen,
+                closedPositions = _closedPositions.value,
+                accountEpoch = activeEpoch,
+                previousEpochs = previousEpochs
+            )
+            if (archiveRes is PersistenceWriteResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = archiveRes.operation,
+                    message = archiveRes.message,
+                    nowMs = openedAt
+                )
+                return@synchronized null
+            }
         }
 
-        _virtualEquityUsd.value = (availableFreeEquity - marginUsd).coerceAtLeast(0.0)
+        _virtualEquityUsd.value = nextFreeEquity
         _lastSkipReason.value = null
-        val updatedOpen = (listOf(position) + currentOpen).take(MAX_OPEN_POSITIONS)
         _openPositions.value = updatedOpen
         rebuildOpenSymbolIndex(updatedOpen)
-        if (!readOnly) {
-            persistAtomically()
-        }
         position
     }
 
@@ -798,6 +1111,8 @@ class PaperBotEngine(
         lastFundingRate: Double? = null,
         nextFundingTimeMs: Long? = null
     ): Int = synchronized(lock) {
+        if (!ensureMutationsAllowedLocked()) return@synchronized 0
+
         val currentOpen = _openPositions.value
         if (currentOpen.none { it.symbol == row.symbol && it.timeframe == row.timeframe }) {
             return@synchronized 0
@@ -816,13 +1131,23 @@ class PaperBotEngine(
                 continue
             }
 
-            val (settledPos, fundingSettled) = settleFundingIfDue(
+            val fundingOutcome = settleFundingIfDue(
                 pos = pos,
                 nowMs = nowMs,
                 lastFundingRate = lastFundingRate,
                 nextFundingTimeMs = nextFundingTimeMs
             )
-            if (fundingSettled) anyStateChanged = true
+            if (fundingOutcome.failure != null) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = fundingOutcome.failure.operation,
+                    message = fundingOutcome.failure.message,
+                    nowMs = nowMs
+                )
+                return@synchronized 0
+            }
+            val settledPos = fundingOutcome.position
+            if (fundingOutcome.fundingSettled) anyStateChanged = true
 
             val ruleActions = rulesById[settledPos.ruleId]?.actions?.filterIsInstance<PaperBotAction>().orEmpty()
             val matchingAction = ruleActions.firstOrNull { it.side == settledPos.side } ?: ruleActions.firstOrNull()
@@ -922,19 +1247,35 @@ class PaperBotEngine(
         }
 
         if (settlementOutcomes.isNotEmpty()) {
-            commitSettlementBatch(
+            val committed = commitSettlementBatch(
                 outcomes = settlementOutcomes,
                 remainingOpen = remainingOpen,
                 nowMs = nowMs
             )
+            return@synchronized if (committed) settlementOutcomes.size else 0
         } else if (anyStateChanged) {
-            _openPositions.value = remainingOpen
             if (!readOnly) {
-                persistAtomically()
+                val archiveRes = persistArchiveSnapshotLocked(
+                    virtualEquityUsd = _virtualEquityUsd.value,
+                    openPositions = remainingOpen,
+                    closedPositions = _closedPositions.value,
+                    accountEpoch = _accountEpoch.value,
+                    previousEpochs = previousEpochs
+                )
+                if (archiveRes is PersistenceWriteResult.Failure) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                        operation = archiveRes.operation,
+                        message = archiveRes.message,
+                        nowMs = nowMs
+                    )
+                    return@synchronized 0
+                }
             }
+            _openPositions.value = remainingOpen
         }
 
-        settlementOutcomes.size
+        0
     }
 
     fun onLivePriceTick(
@@ -947,6 +1288,7 @@ class PaperBotEngine(
         if (!livePrice.isFinite() || livePrice <= 0.0 || !hasOpenPosition(symbol)) return 0
 
         return synchronized(lock) {
+            if (!ensureMutationsAllowedLocked()) return@synchronized 0
             if (!hasOpenPosition(symbol)) return@synchronized 0
 
             val currentOpen = _openPositions.value
@@ -961,13 +1303,23 @@ class PaperBotEngine(
                     continue
                 }
 
-                val (settledPos, fundingSettled) = settleFundingIfDue(
+                val fundingOutcome = settleFundingIfDue(
                     pos = pos,
                     nowMs = nowMs,
                     lastFundingRate = lastFundingRate,
                     nextFundingTimeMs = nextFundingTimeMs
                 )
-                if (fundingSettled) anyFundingChanged = true
+                if (fundingOutcome.failure != null) {
+                    enterUncertainStateLocked(
+                        status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                        operation = fundingOutcome.failure.operation,
+                        message = fundingOutcome.failure.message,
+                        nowMs = nowMs
+                    )
+                    return@synchronized 0
+                }
+                val settledPos = fundingOutcome.position
+                if (fundingOutcome.fundingSettled) anyFundingChanged = true
 
                 val (roePct, pnlUsd) = computeIsolatedPnl(settledPos, livePrice)
                 val updatedMae = minOf(settledPos.maxAdverseExcursionPct, roePct)
@@ -1007,21 +1359,37 @@ class PaperBotEngine(
             }
 
             if (settlementOutcomes.isNotEmpty()) {
-                commitSettlementBatch(
+                val committed = commitSettlementBatch(
                     outcomes = settlementOutcomes,
                     remainingOpen = remainingOpen,
                     nowMs = nowMs
                 )
+                return@synchronized if (committed) settlementOutcomes.size else 0
             } else if (anyFundingChanged) {
-                _openPositions.value = remainingOpen
                 if (!readOnly) {
-                    persistAtomically()
+                    val archiveRes = persistArchiveSnapshotLocked(
+                        virtualEquityUsd = _virtualEquityUsd.value,
+                        openPositions = remainingOpen,
+                        closedPositions = _closedPositions.value,
+                        accountEpoch = _accountEpoch.value,
+                        previousEpochs = previousEpochs
+                    )
+                    if (archiveRes is PersistenceWriteResult.Failure) {
+                        enterUncertainStateLocked(
+                            status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                            operation = archiveRes.operation,
+                            message = archiveRes.message,
+                            nowMs = nowMs
+                        )
+                        return@synchronized 0
+                    }
                 }
+                _openPositions.value = remainingOpen
             } else if (anyPriceChanged) {
                 _openPositions.value = remainingOpen
             }
 
-            settlementOutcomes.size
+            0
         }
     }
 
@@ -1031,15 +1399,27 @@ class PaperBotEngine(
         lastFundingRate: Double? = null,
         nextFundingTimeMs: Long? = null
     ): PaperBotPosition? = synchronized(lock) {
+        if (!ensureMutationsAllowedLocked()) return@synchronized null
+
         val currentOpen = _openPositions.value
         val target = currentOpen.firstOrNull { it.id == positionId } ?: return@synchronized null
 
-        val (settledTarget, _) = settleFundingIfDue(
+        val fundingOutcome = settleFundingIfDue(
             pos = target,
             nowMs = nowMs,
             lastFundingRate = lastFundingRate,
             nextFundingTimeMs = nextFundingTimeMs
         )
+        if (fundingOutcome.failure != null) {
+            enterUncertainStateLocked(
+                status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                operation = fundingOutcome.failure.operation,
+                message = fundingOutcome.failure.message,
+                nowMs = nowMs
+            )
+            return@synchronized null
+        }
+        val settledTarget = fundingOutcome.position
         val exitPrice = settledTarget.currentPrice.takeIf { it.isFinite() && it > 0.0 } ?: settledTarget.entryPrice
         val (roePct, pnlUsd) = computeIsolatedPnl(settledTarget, exitPrice)
         val updatedMae = minOf(settledTarget.maxAdverseExcursionPct, roePct)
@@ -1056,12 +1436,12 @@ class PaperBotEngine(
         )
 
         val remainingOpen = currentOpen.filterNot { it.id == positionId }
-        commitSettlementBatch(
+        val committed = commitSettlementBatch(
             outcomes = listOf(outcome),
             remainingOpen = remainingOpen,
             nowMs = nowMs
         )
-        outcome.closedPosition
+        if (committed) outcome.closedPosition else null
     }
 
     fun exportClosedPositionsCsv(includeAllEpochs: Boolean = false): String = synchronized(lock) {
@@ -1170,7 +1550,9 @@ class PaperBotEngine(
         )
     }
 
-    fun resetPaperAccount(nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+    fun resetPaperAccount(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        if (!ensureMutationsAllowedLocked()) return@synchronized false
+
         val prevEpoch = _accountEpoch.value
         val existingEpochIds = (previousEpochs.map { it.epochId } + prevEpoch.epochId).toSet()
         var candidateId = "epoch_${nowMs}_${idCounter.getAndIncrement()}"
@@ -1185,11 +1567,10 @@ class PaperBotEngine(
             configVersion = PAPERBOT_CONFIG_VERSION,
             reason = "ACCOUNT_RESET"
         )
-        previousEpochs = previousEpochs + prevEpoch
-        _accountEpoch.value = newEpoch
+        val nextPreviousEpochs = previousEpochs + prevEpoch
 
         if (!readOnly) {
-            ledger.appendEvents(
+            val appendRes = ledger.appendEvents(
                 listOf(
                     PaperBotAccountingLedger.DraftLedgerEvent(
                         eventId = "evt_reset_${newEpoch.epochId}",
@@ -1203,16 +1584,42 @@ class PaperBotEngine(
                     )
                 )
             )
+            if (appendRes is LedgerAppendResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = appendRes.operation,
+                    message = appendRes.message,
+                    nowMs = nowMs
+                )
+                return@synchronized false
+            }
+
+            val archiveRes = persistArchiveSnapshotLocked(
+                virtualEquityUsd = INITIAL_EQUITY_USD,
+                openPositions = emptyList(),
+                closedPositions = emptyList(),
+                accountEpoch = newEpoch,
+                previousEpochs = nextPreviousEpochs
+            )
+            if (archiveRes is PersistenceWriteResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = archiveRes.operation,
+                    message = archiveRes.message,
+                    nowMs = nowMs
+                )
+                return@synchronized false
+            }
         }
 
+        previousEpochs = nextPreviousEpochs
+        _accountEpoch.value = newEpoch
         _virtualEquityUsd.value = INITIAL_EQUITY_USD
         _openPositions.value = emptyList()
         _closedPositions.value = emptyList()
         _lastSkipReason.value = null
         openSymbols.clear()
-        if (!readOnly) {
-            persistAtomically()
-        }
+        true
     }
 
     private fun readAllClosedPositionsInternal(includeAllEpochs: Boolean): List<PaperBotPosition> {
@@ -1280,14 +1687,20 @@ class PaperBotEngine(
         return sl to tp
     }
 
+    private data class FundingSettlementOutcome(
+        val position: PaperBotPosition,
+        val fundingSettled: Boolean,
+        val failure: LedgerAppendResult.Failure? = null
+    )
+
     private fun settleFundingIfDue(
         pos: PaperBotPosition,
         nowMs: Long,
         lastFundingRate: Double?,
         nextFundingTimeMs: Long?
-    ): Pair<PaperBotPosition, Boolean> {
+    ): FundingSettlementOutcome {
         if (lastFundingRate == null || !lastFundingRate.isFinite() || pos.notionalUsd <= 0.0) {
-            return pos to false
+            return FundingSettlementOutcome(pos, fundingSettled = false)
         }
         val lastSettled = pos.lastFundingSettledAtMs.coerceAtLeast(pos.openedAtMs)
         val validNextFunding = nextFundingTimeMs?.takeIf { it > 0L }
@@ -1303,7 +1716,7 @@ class PaperBotEngine(
             (nowMs / FUNDING_INTERVAL_MS) > (lastSettled / FUNDING_INTERVAL_MS)
 
         if (!dueByNextTime && !dueByRolledInterval && !dueByClockBoundary) {
-            return pos to false
+            return FundingSettlementOutcome(pos, fundingSettled = false)
         }
 
         // Positive funding rate -> LONGS pay, SHORTS receive rebate (negative cost)
@@ -1325,7 +1738,7 @@ class PaperBotEngine(
 
         if (!readOnly) {
             val epochForEvent = pos.accountEpochId ?: _accountEpoch.value.epochId
-            ledger.appendEvents(
+            val appendRes = ledger.appendEvents(
                 listOf(
                     PaperBotAccountingLedger.DraftLedgerEvent(
                         eventId = "evt_fund_${pos.id}_$settledMarker",
@@ -1341,9 +1754,12 @@ class PaperBotEngine(
                     )
                 )
             )
+            if (appendRes is LedgerAppendResult.Failure) {
+                return FundingSettlementOutcome(pos, fundingSettled = false, failure = appendRes)
+            }
         }
 
-        return updatedPos to true
+        return FundingSettlementOutcome(updatedPos, fundingSettled = true)
     }
 
     private data class SettlementOutcome(
@@ -1420,11 +1836,13 @@ class PaperBotEngine(
         outcomes: List<SettlementOutcome>,
         remainingOpen: List<PaperBotPosition>,
         nowMs: Long
-    ) {
+    ): Boolean {
         val activeEpoch = _accountEpoch.value
         val preCreditFreeEquity = _virtualEquityUsd.value
         val totalCredit = outcomes.sumOf { it.equityCreditUsd }
         val postCreditFreeEquity = (preCreditFreeEquity + totalCredit).coerceAtLeast(0.0)
+        val closedToPrepend = outcomes.map { it.closedPosition }
+        val updatedClosed = (closedToPrepend + _closedPositions.value).take(MAX_CLOSED_POSITIONS)
 
         if (!readOnly) {
             val walRecord = PendingSettlementBatchRecord(
@@ -1444,12 +1862,23 @@ class PaperBotEngine(
                 },
                 createdAtMs = nowMs
             )
-            ledger.writePendingSettlement(walRecord)
+            val walWriteRes = ledger.writePendingSettlement(walRecord)
+            if (walWriteRes is PersistenceWriteResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = walWriteRes.operation,
+                    message = walWriteRes.message,
+                    nowMs = nowMs
+                )
+                return false
+            }
             settlementCrashHookForTesting?.invoke(SettlementCrashPhase.AFTER_WAL_BEFORE_LEDGER)
 
             val drafts = ArrayList<PaperBotAccountingLedger.DraftLedgerEvent>()
+            val closedList = ArrayList<PaperBotPosition>(outcomes.size)
             for (outcome in outcomes) {
                 val closedPos = outcome.closedPosition
+                closedList.add(closedPos)
                 drafts.addAll(
                     buildSettlementLedgerDrafts(
                         epochId = closedPos.accountEpochId ?: activeEpoch.epochId,
@@ -1460,23 +1889,67 @@ class PaperBotEngine(
                         timestampMs = closedPos.closedAtMs ?: nowMs
                     )
                 )
-                ledger.appendClosedPosition(closedPos)
             }
-            ledger.appendEvents(drafts)
+            val closedHistRes = ledger.appendClosedPositions(closedList)
+            if (closedHistRes is PersistenceWriteResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = closedHistRes.operation,
+                    message = closedHistRes.message,
+                    nowMs = nowMs
+                )
+                return false
+            }
+            val ledgerRes = ledger.appendEvents(drafts)
+            if (ledgerRes is LedgerAppendResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = ledgerRes.operation,
+                    message = ledgerRes.message,
+                    nowMs = nowMs
+                )
+                return false
+            }
             settlementCrashHookForTesting?.invoke(SettlementCrashPhase.AFTER_LEDGER_BEFORE_ARCHIVE)
+
+            val archiveRes = persistArchiveSnapshotLocked(
+                virtualEquityUsd = postCreditFreeEquity,
+                openPositions = remainingOpen,
+                closedPositions = updatedClosed,
+                accountEpoch = activeEpoch,
+                previousEpochs = previousEpochs
+            )
+            if (archiveRes is PersistenceWriteResult.Failure) {
+                // CRITICAL: Never acknowledge settlement as durable and never clear WAL after failed archive write
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = archiveRes.operation,
+                    message = archiveRes.message,
+                    nowMs = nowMs
+                )
+                return false
+            }
         }
 
         _virtualEquityUsd.value = postCreditFreeEquity
         _openPositions.value = remainingOpen
-        val closedToPrepend = outcomes.map { it.closedPosition }
-        _closedPositions.value = (closedToPrepend + _closedPositions.value).take(MAX_CLOSED_POSITIONS)
+        _closedPositions.value = updatedClosed
         rebuildOpenSymbolIndex(remainingOpen)
 
         if (!readOnly) {
-            persistAtomically()
             settlementCrashHookForTesting?.invoke(SettlementCrashPhase.AFTER_ARCHIVE_BEFORE_WAL_CLEAR)
-            ledger.clearPendingSettlement()
+            val clearRes = ledger.clearPendingSettlement()
+            if (clearRes is PersistenceWriteResult.Failure) {
+                enterUncertainStateLocked(
+                    status = PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN,
+                    operation = clearRes.operation,
+                    message = clearRes.message,
+                    nowMs = nowMs
+                )
+                return false
+            }
         }
+        return true
     }
 
     private fun buildSettlementLedgerDrafts(
@@ -1570,27 +2043,43 @@ class PaperBotEngine(
         return roePct to pnlUsd
     }
 
-    private fun persistAtomically() {
-        runCatching {
+    private fun persistArchiveSnapshotLocked(
+        virtualEquityUsd: Double,
+        openPositions: List<PaperBotPosition>,
+        closedPositions: List<PaperBotPosition>,
+        accountEpoch: PaperBotAccountEpoch,
+        previousEpochs: List<PaperBotAccountEpoch>
+    ): PersistenceWriteResult {
+        return try {
             val parent = storageFile.parentFile
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs()
+            if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+                throw IOException("Failed creating storage directory '${parent.absolutePath}'")
             }
             val payload = RuleJson.json.encodeToString(
                 PaperBotArchive(
-                    virtualEquityUsd = _virtualEquityUsd.value,
-                    openPositions = _openPositions.value,
-                    closedPositions = _closedPositions.value,
-                    accountEpoch = _accountEpoch.value,
+                    virtualEquityUsd = virtualEquityUsd,
+                    openPositions = openPositions,
+                    closedPositions = closedPositions,
+                    accountEpoch = accountEpoch,
                     previousEpochs = previousEpochs,
                     accountingSchemaVersion = ACCOUNTING_METHODOLOGY_NET_V2
                 )
             )
-            val tmpFile = File(parent, "${storageFile.name}.tmp")
-            FileOutputStream(tmpFile).use { fos ->
-                fos.write(payload.toByteArray(Charsets.UTF_8))
-                fos.flush()
-                runCatching { fos.fd.sync() }
+            val payloadBytes = payload.toByteArray(Charsets.UTF_8)
+            val tmpFile = File(parent ?: File("."), "${storageFile.name}.tmp")
+            RandomAccessFile(tmpFile, "rw").use { raf ->
+                val channel = raf.channel
+                channel.truncate(0L)
+                channel.position(0L)
+                val buf = ByteBuffer.wrap(payloadBytes)
+                while (buf.hasRemaining()) {
+                    val written = channel.write(buf)
+                    if (written <= 0) {
+                        throw IOException("FileChannel wrote $written bytes while writing '${tmpFile.name}'")
+                    }
+                }
+                archiveWriteFailureHookForTesting?.invoke(storageFile)
+                channel.force(true)
             }
             try {
                 Files.move(
@@ -1599,13 +2088,20 @@ class PaperBotEngine(
                     StandardCopyOption.REPLACE_EXISTING,
                     StandardCopyOption.ATOMIC_MOVE
                 )
-            } catch (_: Throwable) {
+            } catch (_: AtomicMoveNotSupportedException) {
                 Files.move(
                     tmpFile.toPath(),
                     storageFile.toPath(),
                     StandardCopyOption.REPLACE_EXISTING
                 )
             }
+            PersistenceWriteResult.Success
+        } catch (t: Throwable) {
+            PersistenceWriteResult.Failure(
+                operation = "persist_archive",
+                message = t.message ?: t::class.simpleName ?: "Archive persistence failed",
+                cause = t
+            )
         }
     }
 

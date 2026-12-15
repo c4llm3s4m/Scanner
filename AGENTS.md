@@ -29,8 +29,23 @@
    - Do NOT introduce extra REST polling or per-symbol history fetches when data is already cached in `SymbolSession` (e.g., `MinimalCandleChart` reuses the cached 50 `klines`).
    - Respect `BinanceRateLimiter` weight budgets. Live prices and `TF Δ%` update in-place via the 1s combined WebSocket stream without triggering full table re-sorts on every tick.
 
+## Mandatory Device Safety (Protected Physical Tablet: `23043RP34G`)
+- **PROTECTED PHYSICAL DEVICE:** `23043RP34G` (`pipa_global` / `pipa`).
+- **AUTOMATED TEST TARGET:** Android Emulator ONLY (Gradle Managed Device `emulatorApi37` or a positively verified `emulator-*` AVD).
+- **ABSOLUTE RESTRICTIONS:**
+  - NEVER run instrumented tests on `23043RP34G`.
+  - NEVER install or uninstall APKs on `23043RP34G`.
+  - NEVER clear application data on `23043RP34G`.
+  - NEVER use `23043RP34G` as an emulator fallback or automatically select a connected device.
+  - NEVER invoke `studio_deploy`, `studio_adb_shell_input`, `studio_ui_state`, or `studio_take_screenshot` against `23043RP34G` (fail closed whenever `23043RP34G` could be selected).
+- **Tooling-Level Enforcement (`app/build.gradle.kts`):**
+  - Unrestricted `connected*`, `install*`, `uninstall*`, `deviceAndroidTest`, and `deviceCheck` tasks fail closed unless `-PallowEmulatorDeviceTarget=true`, `-PapprovedEmulatorSerial=<emulator-serial>`, and matching `ANDROID_SERIAL=<emulator-serial>` are explicitly supplied and verified via `adb` (`ro.kernel.qemu=1`, non-`23043RP34G`/`pipa`).
+  - Before any emulator ADB operation: inspect `adb devices -l`, positively identify an approved `emulator-*` target, verify `ro.kernel.qemu=1` and `ro.product.model != 23043RP34G`, and fail closed if ambiguous.
+
 ## Mandatory Verification Workflow
 For every code change, complete all three steps in order before finishing:
 1. **Static Inspection:** Run `studio_analyze_file` on every modified/created Kotlin file and resolve all errors.
 2. **Unit Tests:** Run `:app:testDebugUnitTest` via `studio_gradle_build` and ensure 100% pass rate (0 failures, 0 skipped regressions).
-3. **Device Install / Build:** Run `:app:installDebug` via `studio_gradle_build` (and if no device/emulator is connected, verify `:app:assembleDebug` and report the device status explicitly).
+3. **Emulator-Only Build & Instrumented Verification:**
+   - Run `:app:assembleDebug` to verify clean APK packaging without touching any physical device.
+   - Run automated instrumented tests ONLY on the Gradle Managed Virtual Device (`:app:emulatorApi37DebugAndroidTest`) or on a positively verified `emulator-*` target with explicit `-PallowEmulatorDeviceTarget=true -PapprovedEmulatorSerial=<emulator-serial>` and matching `ANDROID_SERIAL=<emulator-serial>`. NEVER run unrestricted `:app:installDebug` or `:app:connectedDebugAndroidTest`.

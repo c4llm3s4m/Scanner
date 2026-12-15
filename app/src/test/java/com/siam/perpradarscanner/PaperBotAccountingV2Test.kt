@@ -18,11 +18,13 @@ import com.siam.perpradarscanner.data.rule.ConditionGroup
 import com.siam.perpradarscanner.data.rule.EnumCondition
 import com.siam.perpradarscanner.data.rule.EnumField
 import com.siam.perpradarscanner.data.rule.EnumOp
+import com.siam.perpradarscanner.data.rule.LedgerAppendResult
 import com.siam.perpradarscanner.data.rule.PaperBotAccountingLedger
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotDcaEvent
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotLedgerEventType
+import com.siam.perpradarscanner.data.rule.PaperBotPersistenceStatus
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
 import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.TelemetryRule
@@ -37,6 +39,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
 
 class PaperBotAccountingV2Test {
 
@@ -528,16 +531,16 @@ class PaperBotAccountingV2Test {
             equityDeltaUsd = 10.0,
             sourceEventRef = "dup_test"
         )
-        val first = ledger.appendEvents(listOf(draft))
-        val second = ledger.appendEvents(listOf(draft))
-        assertEquals(1, first.size)
-        assertEquals(0, second.size)
+        val first = ledger.appendEvents(listOf(draft)) as LedgerAppendResult.Success
+        val second = ledger.appendEvents(listOf(draft)) as LedgerAppendResult.Success
+        assertEquals(1, first.appendedEvents.size)
+        assertEquals(0, second.appendedEvents.size)
 
         // Fresh ledger instance from disk must also reject the already-persisted eventId
         val freshLedger = PaperBotAccountingLedger(file)
         assertTrue(freshLedger.hasEventId("dup_evt_1"))
-        val third = freshLedger.appendEvents(listOf(draft))
-        assertEquals(0, third.size)
+        val third = freshLedger.appendEvents(listOf(draft)) as LedgerAppendResult.Success
+        assertEquals(0, third.appendedEvents.size)
         assertTrue(freshLedger.verifyChainIntegrity())
         assertEquals(1010.0, freshLedger.computeEpochEquityDeltaSum(epochId), 1e-9)
     }
@@ -751,5 +754,319 @@ class PaperBotAccountingV2Test {
             timeframe = bullRow.timeframe
         )
         assertTrue(bullChecklist.isClean)
+    }
+
+    // 21. Failed load handling (no silent replacement $1,000 account; fail-closed mutation block)
+    @Test
+    fun t21_failedLoad_blocksMutationsWithoutSilent1000Replacement() {
+        // Case A: corrupt JSON archive
+        val corruptDir = File(tempFolder.root, "corrupt_json").apply { mkdirs() }
+        val corruptFile = File(corruptDir, "paper_bot_positions.json")
+        val corruptBytes = "{ not valid json".toByteArray(Charsets.UTF_8)
+        corruptFile.writeBytes(corruptBytes)
+
+        val engineCorrupt = PaperBotEngine(corruptFile)
+        assertEquals(PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN, engineCorrupt.persistenceStatus.value)
+        assertNotNull(engineCorrupt.lastPersistenceFailure.value)
+        assertTrue(corruptBytes.contentEquals(corruptFile.readBytes()))
+
+        val rule = simpleRule(side = "LONG", leverage = 4, slPct = 2.0, tpPct = 5.0, maxDca = 1)
+        val action = rule.actions.single() as PaperBotAction
+        assertNull(engineCorrupt.openPosition(rule, action, sampleRow(livePrice = 100.0)))
+        assertFalse(engineCorrupt.resetPaperAccount(nowMs = 2_000_000L))
+        assertTrue(engineCorrupt.lastSkipReason.value?.contains("Blocked mutation") == true)
+        assertTrue(corruptBytes.contentEquals(corruptFile.readBytes()))
+
+        // Case B: blank archive file
+        val blankDir = File(tempFolder.root, "blank_json").apply { mkdirs() }
+        val blankFile = File(blankDir, "paper_bot_positions.json").apply { writeText("   ") }
+        val engineBlank = PaperBotEngine(blankFile)
+        assertEquals(PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN, engineBlank.persistenceStatus.value)
+        assertNull(engineBlank.openPosition(rule, action, sampleRow(livePrice = 100.0)))
+        assertFalse(engineBlank.resetPaperAccount(nowMs = 2_000_000L))
+
+        // Case C: main archive missing while auxiliary ledger/WAL exists
+        val orphanDir = File(tempFolder.root, "orphan_aux").apply { mkdirs() }
+        val orphanFile = File(orphanDir, "paper_bot_positions.json")
+        File(orphanDir, "paper_bot_positions_accounting_ledger.jsonl").writeText("")
+        val engineOrphan = PaperBotEngine(orphanFile)
+        assertEquals(PaperBotPersistenceStatus.LOAD_FAILED_UNCERTAIN, engineOrphan.persistenceStatus.value)
+        assertFalse(orphanFile.exists())
+        assertNull(engineOrphan.openPosition(rule, action, sampleRow(livePrice = 100.0)))
+        assertFalse(engineOrphan.resetPaperAccount(nowMs = 2_000_000L))
+    }
+
+    // 22. Failed archive write during settlement preserves WAL, does not acknowledge settlement, blocks mutations, recovers
+    @Test
+    fun t22_failedArchiveWriteDuringSettlement_preservesWalBlocksMutationsAndRecoversOnRestart() {
+        val dir = File(tempFolder.root, "wal_preserve_on_archive_fail").apply { mkdirs() }
+        val file = File(dir, "paper_bot_positions.json")
+        val engine = PaperBotEngine(file)
+        val rule = simpleRule(side = "LONG", leverage = 4, slPct = 2.0, tpPct = 5.0, maxDca = 1)
+        val action = rule.actions.single() as PaperBotAction
+        val pos = engine.openPosition(rule, action, sampleRow("ETHUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))!!
+        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-9)
+
+        // Inject archive write failure during settlement
+        engine.archiveWriteFailureHookForTesting = {
+            throw IOException("Simulated disk full during archive write")
+        }
+        val settledCount = engine.onLivePriceTick("ETHUSDT", 105.0, nowMs = 2_000_000L)
+        assertEquals(0, settledCount)
+
+        // Settlement MUST NOT be acknowledged in memory, and WAL MUST remain on disk
+        assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, engine.persistenceStatus.value)
+        val failure = engine.lastPersistenceFailure.value
+        assertNotNull(failure)
+        assertTrue(failure!!.recoverableWalPresent)
+        assertTrue(File(dir, "paper_bot_positions_pending_settlement.json").exists())
+        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(1, engine.openPositions.value.size)
+        assertTrue(engine.closedPositions.value.isEmpty())
+
+        // Subsequent conflicting mutations MUST be blocked while uncertain
+        engine.archiveWriteFailureHookForTesting = null
+        assertNull(engine.openPosition(rule, action, sampleRow("BTCUSDT", livePrice = 100.0)))
+        assertNull(engine.closePositionManually(pos.id, nowMs = 2_100_000L))
+        assertFalse(engine.resetPaperAccount(nowMs = 2_200_000L))
+        assertEquals(0, engine.onLivePriceTick("ETHUSDT", 105.0, nowMs = 2_300_000L))
+
+        // Restart recovers deterministically from preserved WAL
+        val recovered = PaperBotEngine(file)
+        assertEquals(PaperBotPersistenceStatus.HEALTHY, recovered.persistenceStatus.value)
+        assertTrue(recovered.openPositions.value.isEmpty())
+        assertEquals(1, recovered.closedPositions.value.size)
+        assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-9)
+        assertFalse(File(dir, "paper_bot_positions_pending_settlement.json").exists())
+        val report = recovered.verifyAccountingIntegrity()
+        assertTrue(report.ledgerChainValid)
+        assertEquals(0.0, report.equityDriftUsd, 1e-9)
+    }
+
+    // 23. Failed archive write on entry, DCA, and reset blocks mutations without false commit
+    @Test
+    fun t23_failedArchiveWriteOnEntryDcaAndReset_blocksMutationsWithoutFalseCommit() {
+        val rule = simpleRule(side = "LONG", leverage = 2, slPct = 5.0, tpPct = 10.0, maxDca = 2, minDcaStepPct = 1.0, dcaRiskPct = 0.5)
+        val action = rule.actions.single() as PaperBotAction
+
+        // Entry failure
+        val entryFile = File(tempFolder.root, "entry_fail/paper_bot_positions.json")
+        val entryEngine = PaperBotEngine(entryFile)
+        entryEngine.archiveWriteFailureHookForTesting = { throw IOException("Simulated entry write error") }
+        assertNull(entryEngine.openPosition(rule, action, sampleRow("SOLUSDT", livePrice = 100.0)))
+        assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, entryEngine.persistenceStatus.value)
+        assertEquals(1000.0, entryEngine.virtualEquityUsd.value, 1e-9)
+        assertTrue(entryEngine.openPositions.value.isEmpty())
+        entryEngine.archiveWriteFailureHookForTesting = null
+        assertNull(entryEngine.openPosition(rule, action, sampleRow("BTCUSDT", livePrice = 100.0)))
+
+        // DCA failure
+        val dcaFile = File(tempFolder.root, "dca_fail/paper_bot_positions.json")
+        val dcaEngine = PaperBotEngine(dcaFile)
+        val initialPos = dcaEngine.openPosition(rule, action, sampleRow("SOLUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))!!
+        assertEquals(900.0, dcaEngine.virtualEquityUsd.value, 1e-9)
+        dcaEngine.archiveWriteFailureHookForTesting = { throw IOException("Simulated DCA write error") }
+        assertNull(dcaEngine.openPosition(rule, action, sampleRow("SOLUSDT", livePrice = 98.0, updatedAtMs = 1_030_000L)))
+        assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, dcaEngine.persistenceStatus.value)
+        assertEquals(900.0, dcaEngine.virtualEquityUsd.value, 1e-9)
+        assertEquals(1, dcaEngine.openPositions.value.single().entryCount)
+        dcaEngine.archiveWriteFailureHookForTesting = null
+        assertNull(dcaEngine.closePositionManually(initialPos.id))
+
+        // Reset failure
+        val resetFile = File(tempFolder.root, "reset_fail/paper_bot_positions.json")
+        val resetEngine = PaperBotEngine(resetFile)
+        resetEngine.openPosition(rule, action, sampleRow("ADAUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))!!
+        assertEquals(1, resetEngine.onLivePriceTick("ADAUSDT", 110.0, nowMs = 1_050_000L))
+        val eqBeforeReset = resetEngine.virtualEquityUsd.value
+        val epochBeforeReset = resetEngine.accountEpoch.value.epochId
+        resetEngine.archiveWriteFailureHookForTesting = { throw IOException("Simulated reset write error") }
+        assertFalse(resetEngine.resetPaperAccount(nowMs = 2_000_000L))
+        assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, resetEngine.persistenceStatus.value)
+        assertEquals(eqBeforeReset, resetEngine.virtualEquityUsd.value, 1e-9)
+        assertEquals(epochBeforeReset, resetEngine.accountEpoch.value.epochId)
+        assertEquals(1, resetEngine.closedPositions.value.size)
+    }
+
+    // 24. Partial ledger append failures preserve in-memory sequence, hash head, seenEventIds, and roll back disk bytes
+    @Test
+    fun t24_ledgerPartialAppendFailure_doesNotAdvanceInMemoryStateAndRollsBackPartialBytes() {
+        for (phase in PaperBotAccountingLedger.LedgerWriteFailurePhase.entries) {
+            val dir = File(tempFolder.root, "ledger_fail_${phase.name}").apply { mkdirs() }
+            val file = File(dir, "paper_bot_positions.json")
+            val ledger = PaperBotAccountingLedger(file)
+
+            val initialDraft = PaperBotAccountingLedger.DraftLedgerEvent(
+                eventId = "evt_init",
+                epochId = "epoch_1",
+                eventType = PaperBotLedgerEventType.ACCOUNT_OPENED,
+                timestampMs = 1_000_000L,
+                amountUsd = 1000.0,
+                equityDeltaUsd = 1000.0,
+                sourceEventRef = "baseline:test"
+            )
+            val initRes = ledger.appendEvents(listOf(initialDraft))
+            assertTrue(initRes is LedgerAppendResult.Success)
+            val bytesBefore = ledger.ledgerFile.length()
+            val seqBefore = ledger.readLastSequence()
+            val hashBefore = ledger.readLastHash()
+
+            val d1 = PaperBotAccountingLedger.DraftLedgerEvent(
+                eventId = "evt_cand_1",
+                epochId = "epoch_1",
+                eventType = PaperBotLedgerEventType.MARGIN_RESERVED,
+                positionId = "pos_1",
+                symbol = "ETHUSDT",
+                timestampMs = 1_001_000L,
+                amountUsd = 250.0,
+                equityDeltaUsd = -250.0,
+                sourceEventRef = "test:1"
+            )
+            val d2 = PaperBotAccountingLedger.DraftLedgerEvent(
+                eventId = "evt_cand_2",
+                epochId = "epoch_1",
+                eventType = PaperBotLedgerEventType.FEE_CHARGED,
+                positionId = "pos_1",
+                symbol = "ETHUSDT",
+                timestampMs = 1_001_000L,
+                amountUsd = 0.50,
+                equityDeltaUsd = 0.0,
+                sourceEventRef = "test:fee"
+            )
+
+            ledger.writeFailureHookForTesting = { hitPhase, _ ->
+                if (hitPhase == phase) {
+                    throw IOException("Simulated ledger failure at $phase")
+                }
+            }
+            val failRes = ledger.appendEvents(listOf(d1, d2))
+            assertTrue("Expected failure at $phase", failRes is LedgerAppendResult.Failure)
+
+            // Authoritative in-memory state & disk length must remain completely untouched
+            assertEquals(seqBefore, ledger.readLastSequence())
+            assertEquals(hashBefore, ledger.readLastHash())
+            assertFalse(ledger.hasEventId("evt_cand_1"))
+            assertFalse(ledger.hasEventId("evt_cand_2"))
+            assertEquals(1, ledger.readLedgerEvents().size)
+            assertEquals(bytesBefore, ledger.ledgerFile.length())
+            assertTrue(ledger.verifyChainIntegrity())
+
+            // Subsequent valid append with same eventIds succeeds cleanly without sequence gap or hash break
+            ledger.writeFailureHookForTesting = null
+            val retryRes = ledger.appendEvents(listOf(d1, d2))
+            assertTrue(retryRes is LedgerAppendResult.Success)
+            val appended = (retryRes as LedgerAppendResult.Success).appendedEvents
+            assertEquals(2, appended.size)
+            assertEquals(2L, appended[0].sequence)
+            assertEquals(hashBefore, appended[0].prevHash)
+            assertEquals(3L, appended[1].sequence)
+            assertEquals(appended[0].integrityHash, appended[1].prevHash)
+            assertTrue(ledger.verifyChainIntegrity())
+
+            val reloaded = PaperBotAccountingLedger(file)
+            assertEquals(3, reloaded.readLedgerEvents().size)
+            assertTrue(reloaded.verifyChainIntegrity())
+        }
+    }
+
+    // 25. Incomplete trailing fragment from un-truncated crash is trimmed cleanly before next append
+    @Test
+    fun t25_incompleteTrailingFragmentFromExternalCrash_isCleanedBeforeNextAppend() {
+        val file = File(tempFolder.root, "trailing_frag/paper_bot_positions.json")
+        val ledger1 = PaperBotAccountingLedger(file)
+        val e1 = PaperBotAccountingLedger.DraftLedgerEvent(
+            eventId = "evt_1",
+            epochId = "epoch_1",
+            eventType = PaperBotLedgerEventType.ACCOUNT_OPENED,
+            timestampMs = 1_000_000L,
+            amountUsd = 1000.0,
+            equityDeltaUsd = 1000.0,
+            sourceEventRef = "baseline:1"
+        )
+        assertTrue(ledger1.appendEvents(listOf(e1)) is LedgerAppendResult.Success)
+        // Simulate abrupt OS crash leaving partial line without newline
+        ledger1.ledgerFile.appendText("{\"eventId\":\"truncated_partial", Charsets.UTF_8)
+
+        val ledger2 = PaperBotAccountingLedger(file)
+        assertEquals(1, ledger2.readLedgerEvents().size)
+        assertTrue(ledger2.verifyChainIntegrity())
+
+        val e2 = PaperBotAccountingLedger.DraftLedgerEvent(
+            eventId = "evt_2",
+            epochId = "epoch_1",
+            eventType = PaperBotLedgerEventType.MARGIN_RESERVED,
+            positionId = "pos_1",
+            symbol = "BTCUSDT",
+            timestampMs = 1_001_000L,
+            amountUsd = 200.0,
+            equityDeltaUsd = -200.0,
+            sourceEventRef = "reserve:1"
+        )
+        assertTrue(ledger2.appendEvents(listOf(e2)) is LedgerAppendResult.Success)
+
+        val ledger3 = PaperBotAccountingLedger(file)
+        assertEquals(2, ledger3.readLedgerEvents().size)
+        assertTrue(ledger3.verifyChainIntegrity())
+        assertEquals(800.0, ledger3.computeEpochEquityDeltaSum("epoch_1"), 1e-9)
+    }
+
+    // 26. Engine ledger append failure during settlement halts safely, preserves WAL, and recovers on restart
+    @Test
+    fun t26_engineLedgerAppendFailureDuringSettlement_preservesWalAndRecovers() {
+        val dir = File(tempFolder.root, "engine_ledger_fail").apply { mkdirs() }
+        val file = File(dir, "paper_bot_positions.json")
+        val engine = PaperBotEngine(file)
+        val rule = simpleRule(side = "LONG", leverage = 4, slPct = 2.0, tpPct = 5.0, maxDca = 1)
+        engine.openPosition(rule, rule.actions.single() as PaperBotAction, sampleRow("ETHUSDT", livePrice = 100.0))!!
+
+        engine.setLedgerWriteFailureHookForTesting { phase, _ ->
+            if (phase == PaperBotAccountingLedger.LedgerWriteFailurePhase.MID_CHUNK_PARTIAL_WRITE) {
+                throw IOException("Simulated ledger partial write during settlement")
+            }
+        }
+        assertEquals(0, engine.onLivePriceTick("ETHUSDT", 105.0, nowMs = 2_000_000L))
+        assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, engine.persistenceStatus.value)
+        assertTrue(File(dir, "paper_bot_positions_pending_settlement.json").exists())
+        assertEquals(1, engine.openPositions.value.size)
+        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-9)
+
+        val recovered = PaperBotEngine(file)
+        assertEquals(PaperBotPersistenceStatus.HEALTHY, recovered.persistenceStatus.value)
+        assertTrue(recovered.openPositions.value.isEmpty())
+        assertEquals(1, recovered.closedPositions.value.size)
+        assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-9)
+        val report = recovered.verifyAccountingIntegrity()
+        assertTrue(report.ledgerChainValid)
+        assertEquals(0.0, report.equityDriftUsd, 1e-9)
+    }
+
+    // 27. Funding ledger append failure halts cycle without mutating fundingPaidUsd
+    @Test
+    fun t27_fundingLedgerAppendFailure_doesNotMutatePositionAndBlocksMutations() {
+        val dir = File(tempFolder.root, "funding_ledger_fail").apply { mkdirs() }
+        val file = File(dir, "paper_bot_positions.json")
+        val engine = PaperBotEngine(file)
+        val rule = simpleRule(side = "LONG", leverage = 4, slPct = 2.0, tpPct = 5.0, maxDca = 1)
+        engine.openPosition(rule, rule.actions.single() as PaperBotAction, sampleRow("BTCUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))!!
+
+        engine.setLedgerWriteFailureHookForTesting { phase, _ ->
+            if (phase == PaperBotAccountingLedger.LedgerWriteFailurePhase.BEFORE_FORCE_SYNC) {
+                throw IOException("Simulated funding ledger sync failure")
+            }
+        }
+        assertEquals(
+            0,
+            engine.onLivePriceTick(
+                symbol = "BTCUSDT",
+                livePrice = 100.0,
+                nowMs = 1_500_000L,
+                lastFundingRate = 0.001,
+                nextFundingTimeMs = 1_500_000L
+            )
+        )
+        assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, engine.persistenceStatus.value)
+        assertEquals(0.0, engine.openPositions.value.single().fundingPaidUsd, 1e-9)
+        engine.setLedgerWriteFailureHookForTesting(null)
+        assertNull(engine.openPosition(rule, rule.actions.single() as PaperBotAction, sampleRow("ETHUSDT", livePrice = 100.0)))
     }
 }

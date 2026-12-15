@@ -2,7 +2,11 @@ package com.siam.perpradarscanner.data.rule
 
 import kotlinx.serialization.Serializable
 import java.io.File
-import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
@@ -102,9 +106,59 @@ data class PreUpgradeBackupMetadata(
     val backedUpAtMs: Long
 )
 
+enum class PaperBotPersistenceStatus {
+    HEALTHY,
+    LOAD_FAILED_UNCERTAIN,
+    PERSISTENCE_FAILED_UNCERTAIN
+}
+
+data class PaperBotPersistenceFailure(
+    val operation: String,
+    val message: String,
+    val timestampMs: Long,
+    val recoverableWalPresent: Boolean = false
+)
+
+sealed class PersistenceWriteResult {
+    data object Success : PersistenceWriteResult()
+    data class Failure(
+        val operation: String,
+        val message: String,
+        val cause: Throwable? = null
+    ) : PersistenceWriteResult()
+}
+
+sealed class LedgerAppendResult {
+    data class Success(val appendedEvents: List<PaperBotLedgerEvent>) : LedgerAppendResult()
+    data class Failure(
+        val operation: String,
+        val message: String,
+        val cause: Throwable? = null
+    ) : LedgerAppendResult()
+}
+
+sealed class PendingSettlementReadResult {
+    data object Absent : PendingSettlementReadResult()
+    data class Present(val record: PendingSettlementBatchRecord) : PendingSettlementReadResult()
+    data class CorruptOrUnreadable(
+        val message: String,
+        val cause: Throwable? = null
+    ) : PendingSettlementReadResult()
+}
+
 internal class PaperBotAccountingLedger(
     private val storageFile: File
 ) {
+    internal enum class LedgerWriteFailurePhase {
+        MID_CHUNK_PARTIAL_WRITE,
+        BEFORE_FORCE_SYNC,
+        AFTER_WRITE_FORCE_FAILURE
+    }
+
+    internal var writeFailureHookForTesting: ((LedgerWriteFailurePhase, File) -> Unit)? = null
+    internal var closedHistoryWriteFailureHookForTesting: ((File) -> Unit)? = null
+    internal var walWriteFailureHookForTesting: ((File) -> Unit)? = null
+
     private val baseName: String = storageFile.nameWithoutExtension.ifBlank { "paper_bot_positions" }
     private val parentDir: File = storageFile.parentFile ?: File(".")
 
@@ -114,6 +168,10 @@ internal class PaperBotAccountingLedger(
 
     private val lock = Any()
     private var loaded = false
+    private var loadFailure: PersistenceWriteResult.Failure? = null
+    private var committedLedgerByteLength: Long = 0L
+    private var committedClosedByteLength: Long = 0L
+
     private val seenEventIds = HashSet<String>()
     private val ledgerEventsCache = ArrayList<PaperBotLedgerEvent>()
     private val seenClosedPositionIds = HashSet<String>()
@@ -121,64 +179,206 @@ internal class PaperBotAccountingLedger(
     private var lastSequence = 0L
     private var lastHash = GENESIS_HASH
 
-    private fun ensureLoadedLocked() {
-        if (loaded) return
-        loaded = true
+    fun ensureLoaded(): PersistenceWriteResult = synchronized(lock) {
+        ensureLoadedLocked()
+    }
+
+    fun hasAnyAuxiliaryEvidenceFiles(): Boolean = synchronized(lock) {
+        ledgerFile.exists() || closedHistoryFile.exists() || pendingSettlementFile.exists()
+    }
+
+    private fun ensureLoadedLocked(): PersistenceWriteResult {
+        if (loaded) {
+            return loadFailure ?: PersistenceWriteResult.Success
+        }
+
+        val parsedSeenEventIds = HashSet<String>()
+        val parsedEvents = ArrayList<PaperBotLedgerEvent>()
+        var parsedLastSequence = 0L
+        var parsedLastHash = GENESIS_HASH
+        var parsedLedgerByteLen = 0L
 
         if (ledgerFile.exists()) {
-            val rawLines = runCatching { ledgerFile.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
-            // Ignore a truncated trailing line without newline if a crash occurred mid-append
-            val normalizedLines = if (rawLines.endsWith("\n")) {
-                rawLines.lineSequence()
-            } else {
-                val idx = rawLines.lastIndexOf('\n')
-                if (idx >= 0) rawLines.substring(0, idx).lineSequence() else emptySequence()
+            val rawBytes = try {
+                ledgerFile.readBytes()
+            } catch (t: Throwable) {
+                val failure = PersistenceWriteResult.Failure(
+                    operation = "load_ledger",
+                    message = "Failed reading ledger file '${ledgerFile.name}': ${t.message ?: t::class.simpleName}",
+                    cause = t
+                )
+                loaded = true
+                loadFailure = failure
+                return failure
             }
-            for (line in normalizedLines) {
-                val trimmed = line.trim()
-                if (trimmed.isEmpty()) continue
-                val event = runCatching {
-                    RuleJson.json.decodeFromString<PaperBotLedgerEvent>(trimmed)
-                }.getOrNull() ?: continue
-                if (seenEventIds.add(event.eventId)) {
-                    ledgerEventsCache.add(event)
-                    if (event.sequence > lastSequence) {
-                        lastSequence = event.sequence
+
+            if (rawBytes.isNotEmpty()) {
+                val lastNewlineIdx = rawBytes.indexOfLast { it == '\n'.code.toByte() }
+                parsedLedgerByteLen = if (lastNewlineIdx >= 0) (lastNewlineIdx + 1).toLong() else 0L
+                val completeText = if (parsedLedgerByteLen > 0L) {
+                    String(rawBytes, 0, parsedLedgerByteLen.toInt(), Charsets.UTF_8)
+                } else {
+                    ""
+                }
+
+                var expectedPrev = GENESIS_HASH
+                var expectedSeq = 0L
+                for ((lineIdx, line) in completeText.lineSequence().withIndex()) {
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
+                    val event = try {
+                        RuleJson.json.decodeFromString<PaperBotLedgerEvent>(trimmed)
+                    } catch (t: Throwable) {
+                        val failure = PersistenceWriteResult.Failure(
+                            operation = "load_ledger",
+                            message = "Corrupt ledger record at line ${lineIdx + 1} in '${ledgerFile.name}': ${t.message ?: t::class.simpleName}",
+                            cause = t
+                        )
+                        loaded = true
+                        loadFailure = failure
+                        return failure
                     }
-                    lastHash = event.integrityHash
+                    expectedSeq++
+                    if (event.sequence != expectedSeq || event.prevHash != expectedPrev) {
+                        val failure = PersistenceWriteResult.Failure(
+                            operation = "load_ledger",
+                            message = "Ledger sequence/prevHash mismatch at sequence ${event.sequence} (expected $expectedSeq)",
+                            cause = null
+                        )
+                        loaded = true
+                        loadFailure = failure
+                        return failure
+                    }
+                    val recomputed = computeEventHash(
+                        sequence = event.sequence,
+                        prevHash = event.prevHash,
+                        draft = DraftLedgerEvent(
+                            eventId = event.eventId,
+                            epochId = event.epochId,
+                            eventType = event.eventType,
+                            positionId = event.positionId,
+                            symbol = event.symbol,
+                            timestampMs = event.timestampMs,
+                            amountUsd = event.amountUsd,
+                            equityDeltaUsd = event.equityDeltaUsd,
+                            accountingMethodologyVersion = event.accountingMethodologyVersion,
+                            sourceEventRef = event.sourceEventRef
+                        )
+                    )
+                    if (recomputed != event.integrityHash) {
+                        val failure = PersistenceWriteResult.Failure(
+                            operation = "load_ledger",
+                            message = "Ledger integrity hash mismatch at sequence ${event.sequence}",
+                            cause = null
+                        )
+                        loaded = true
+                        loadFailure = failure
+                        return failure
+                    }
+                    if (!parsedSeenEventIds.add(event.eventId)) {
+                        val failure = PersistenceWriteResult.Failure(
+                            operation = "load_ledger",
+                            message = "Duplicate eventId '${event.eventId}' detected in committed ledger",
+                            cause = null
+                        )
+                        loaded = true
+                        loadFailure = failure
+                        return failure
+                    }
+                    parsedEvents.add(event)
+                    parsedLastSequence = event.sequence
+                    parsedLastHash = event.integrityHash
+                    expectedPrev = event.integrityHash
                 }
             }
         }
 
+        val parsedClosedSeenIds = HashSet<String>()
+        val parsedClosedList = ArrayList<PaperBotPosition>()
+        var parsedClosedByteLen = 0L
+
         if (closedHistoryFile.exists()) {
-            val rawLines = runCatching { closedHistoryFile.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
-            val normalizedLines = if (rawLines.endsWith("\n")) {
-                rawLines.lineSequence()
-            } else {
-                val idx = rawLines.lastIndexOf('\n')
-                if (idx >= 0) rawLines.substring(0, idx).lineSequence() else emptySequence()
+            val rawBytes = try {
+                closedHistoryFile.readBytes()
+            } catch (t: Throwable) {
+                val failure = PersistenceWriteResult.Failure(
+                    operation = "load_closed_history",
+                    message = "Failed reading closed history file '${closedHistoryFile.name}': ${t.message ?: t::class.simpleName}",
+                    cause = t
+                )
+                loaded = true
+                loadFailure = failure
+                return failure
             }
-            for (line in normalizedLines) {
-                val trimmed = line.trim()
-                if (trimmed.isEmpty()) continue
-                val pos = runCatching {
-                    RuleJson.json.decodeFromString<PaperBotPosition>(trimmed)
-                }.getOrNull() ?: continue
-                if (seenClosedPositionIds.add(pos.id)) {
-                    closedHistoryCache.add(pos)
+
+            if (rawBytes.isNotEmpty()) {
+                val lastNewlineIdx = rawBytes.indexOfLast { it == '\n'.code.toByte() }
+                parsedClosedByteLen = if (lastNewlineIdx >= 0) (lastNewlineIdx + 1).toLong() else 0L
+                val completeText = if (parsedClosedByteLen > 0L) {
+                    String(rawBytes, 0, parsedClosedByteLen.toInt(), Charsets.UTF_8)
+                } else {
+                    ""
+                }
+
+                for ((lineIdx, line) in completeText.lineSequence().withIndex()) {
+                    val trimmed = line.trim()
+                    if (trimmed.isEmpty()) continue
+                    val pos = try {
+                        RuleJson.json.decodeFromString<PaperBotPosition>(trimmed)
+                    } catch (t: Throwable) {
+                        val failure = PersistenceWriteResult.Failure(
+                            operation = "load_closed_history",
+                            message = "Corrupt closed-history record at line ${lineIdx + 1}: ${t.message ?: t::class.simpleName}",
+                            cause = t
+                        )
+                        loaded = true
+                        loadFailure = failure
+                        return failure
+                    }
+                    if (parsedClosedSeenIds.add(pos.id)) {
+                        parsedClosedList.add(pos)
+                    }
                 }
             }
         }
+
+        seenEventIds.clear()
+        seenEventIds.addAll(parsedSeenEventIds)
+        ledgerEventsCache.clear()
+        ledgerEventsCache.addAll(parsedEvents)
+        lastSequence = parsedLastSequence
+        lastHash = parsedLastHash
+        committedLedgerByteLength = parsedLedgerByteLen
+
+        seenClosedPositionIds.clear()
+        seenClosedPositionIds.addAll(parsedClosedSeenIds)
+        closedHistoryCache.clear()
+        closedHistoryCache.addAll(parsedClosedList)
+        committedClosedByteLength = parsedClosedByteLen
+
+        loadFailure = null
+        loaded = true
+        return PersistenceWriteResult.Success
     }
 
     fun hasEventId(eventId: String): Boolean = synchronized(lock) {
-        ensureLoadedLocked()
+        if (ensureLoadedLocked() is PersistenceWriteResult.Failure) return@synchronized false
         eventId in seenEventIds
     }
 
     fun hasClosedPositionId(positionId: String): Boolean = synchronized(lock) {
-        ensureLoadedLocked()
+        if (ensureLoadedLocked() is PersistenceWriteResult.Failure) return@synchronized false
         positionId in seenClosedPositionIds
+    }
+
+    fun readLastSequence(): Long = synchronized(lock) {
+        ensureLoadedLocked()
+        lastSequence
+    }
+
+    fun readLastHash(): String = synchronized(lock) {
+        ensureLoadedLocked()
+        lastHash
     }
 
     fun readLedgerEvents(): List<PaperBotLedgerEvent> = synchronized(lock) {
@@ -199,23 +399,52 @@ internal class PaperBotAccountingLedger(
 
     fun appendEvents(
         drafts: List<DraftLedgerEvent>
-    ): List<PaperBotLedgerEvent> = synchronized(lock) {
-        ensureLoadedLocked()
-        if (drafts.isEmpty()) return@synchronized emptyList()
+    ): LedgerAppendResult = synchronized(lock) {
+        val loadStatus = ensureLoadedLocked()
+        if (loadStatus is PersistenceWriteResult.Failure) {
+            return@synchronized LedgerAppendResult.Failure(
+                operation = loadStatus.operation,
+                message = loadStatus.message,
+                cause = loadStatus.cause
+            )
+        }
+        if (drafts.isEmpty()) return@synchronized LedgerAppendResult.Success(emptyList())
 
-        val toAppend = ArrayList<PaperBotLedgerEvent>(drafts.size)
+        // 1. Prepare and validate candidates strictly using local variables (zero authoritative mutation)
+        var candidateSeq = lastSequence
+        var candidatePrevHash = lastHash
+        val candidateSeenIds = HashSet<String>(drafts.size)
+        val candidateEvents = ArrayList<PaperBotLedgerEvent>(drafts.size)
+        val encodedLines = StringBuilder()
+
         for (draft in drafts) {
-            if (draft.eventId in seenEventIds) continue
-            val seq = ++lastSequence
-            val prev = lastHash
+            val validationError = validateDraft(draft)
+            if (validationError != null) {
+                return@synchronized LedgerAppendResult.Failure(
+                    operation = "validate_ledger_draft",
+                    message = validationError
+                )
+            }
+            if (draft.eventId in seenEventIds) {
+                // Already durably committed in an earlier batch (idempotent recovery)
+                continue
+            }
+            if (!candidateSeenIds.add(draft.eventId)) {
+                return@synchronized LedgerAppendResult.Failure(
+                    operation = "validate_ledger_draft",
+                    message = "Duplicate eventId '${draft.eventId}' within single append batch"
+                )
+            }
+
+            val nextSeq = candidateSeq + 1L
             val hash = computeEventHash(
-                sequence = seq,
-                prevHash = prev,
+                sequence = nextSeq,
+                prevHash = candidatePrevHash,
                 draft = draft
             )
             val event = PaperBotLedgerEvent(
                 eventId = draft.eventId,
-                sequence = seq,
+                sequence = nextSeq,
                 epochId = draft.epochId,
                 eventType = draft.eventType,
                 positionId = draft.positionId,
@@ -226,117 +455,306 @@ internal class PaperBotAccountingLedger(
                 currency = "USD",
                 accountingMethodologyVersion = draft.accountingMethodologyVersion,
                 sourceEventRef = draft.sourceEventRef,
-                prevHash = prev,
+                prevHash = candidatePrevHash,
                 integrityHash = hash
             )
-            seenEventIds.add(event.eventId)
-            ledgerEventsCache.add(event)
-            lastHash = hash
-            toAppend.add(event)
+            if (event.sequence != candidateSeq + 1L ||
+                event.prevHash != candidatePrevHash ||
+                computeEventHash(event.sequence, event.prevHash, draft) != event.integrityHash
+            ) {
+                return@synchronized LedgerAppendResult.Failure(
+                    operation = "validate_ledger_event",
+                    message = "Candidate event failed sequence/hash validation for '${event.eventId}'"
+                )
+            }
+
+            val encodedLine = try {
+                RuleJson.json.encodeToString(event)
+            } catch (t: Throwable) {
+                return@synchronized LedgerAppendResult.Failure(
+                    operation = "encode_ledger_event",
+                    message = "Failed serializing event '${event.eventId}': ${t.message ?: t::class.simpleName}",
+                    cause = t
+                )
+            }
+            if (encodedLine.contains('\n') || encodedLine.contains('\r')) {
+                return@synchronized LedgerAppendResult.Failure(
+                    operation = "encode_ledger_event",
+                    message = "Serialized event '${event.eventId}' contains forbidden newline characters"
+                )
+            }
+            encodedLines.append(encodedLine).append('\n')
+            candidateEvents.add(event)
+            candidateSeq = nextSeq
+            candidatePrevHash = hash
         }
 
-        if (toAppend.isNotEmpty()) {
+        if (candidateEvents.isEmpty()) {
+            return@synchronized LedgerAppendResult.Success(emptyList())
+        }
+
+        // 2. Crash-consistent file append with explicit durability confirmation and rollback on partial failure
+        val chunkBytes = encodedLines.toString().toByteArray(Charsets.UTF_8)
+        val rollbackLength = committedLedgerByteLength
+        try {
             ensureParentDirLocked()
-            val chunk = buildString {
-                for (event in toAppend) {
-                    append(RuleJson.json.encodeToString(event))
-                    append('\n')
+            RandomAccessFile(ledgerFile, "rw").use { raf ->
+                val channel = raf.channel
+                val currentFileSize = channel.size()
+                if (rollbackLength > currentFileSize) {
+                    throw IOException("Committed ledger byte length ($rollbackLength) exceeds actual file size ($currentFileSize)")
+                }
+                if (currentFileSize != rollbackLength) {
+                    // Remove any incomplete trailing fragment left by a prior mid-append crash
+                    channel.truncate(rollbackLength)
+                }
+                channel.position(rollbackLength)
+
+                try {
+                    val splitIndex = (chunkBytes.size / 2).coerceAtLeast(1)
+                    if (writeFailureHookForTesting != null && chunkBytes.size > 1) {
+                        writeAllBytes(channel, chunkBytes, 0, splitIndex)
+                        writeFailureHookForTesting?.invoke(LedgerWriteFailurePhase.MID_CHUNK_PARTIAL_WRITE, ledgerFile)
+                        writeAllBytes(channel, chunkBytes, splitIndex, chunkBytes.size - splitIndex)
+                    } else {
+                        writeAllBytes(channel, chunkBytes, 0, chunkBytes.size)
+                    }
+                    writeFailureHookForTesting?.invoke(LedgerWriteFailurePhase.BEFORE_FORCE_SYNC, ledgerFile)
+                    channel.force(true)
+                    writeFailureHookForTesting?.invoke(LedgerWriteFailurePhase.AFTER_WRITE_FORCE_FAILURE, ledgerFile)
+                } catch (writeErr: Throwable) {
+                    val rollbackErr = runCatching {
+                        channel.truncate(rollbackLength)
+                        channel.force(true)
+                    }.exceptionOrNull()
+                    if (rollbackErr != null) {
+                        writeErr.addSuppressed(rollbackErr)
+                    }
+                    throw writeErr
                 }
             }
-            FileOutputStream(ledgerFile, true).use { fos ->
-                fos.write(chunk.toByteArray(Charsets.UTF_8))
-                fos.flush()
-                runCatching { fos.fd.sync() }
+        } catch (t: Throwable) {
+            return@synchronized LedgerAppendResult.Failure(
+                operation = "append_ledger_events",
+                message = t.message ?: t::class.simpleName ?: "Ledger append failed",
+                cause = t
+            )
+        }
+
+        // 3. Publish committed events to authoritative in-memory state ONLY after durability succeeds
+        committedLedgerByteLength = rollbackLength + chunkBytes.size.toLong()
+        lastSequence = candidateSeq
+        lastHash = candidatePrevHash
+        for (event in candidateEvents) {
+            seenEventIds.add(event.eventId)
+            ledgerEventsCache.add(event)
+        }
+
+        LedgerAppendResult.Success(candidateEvents)
+    }
+
+    fun appendClosedPosition(position: PaperBotPosition): PersistenceWriteResult =
+        appendClosedPositions(listOf(position))
+
+    fun appendClosedPositions(positions: List<PaperBotPosition>): PersistenceWriteResult = synchronized(lock) {
+        val loadStatus = ensureLoadedLocked()
+        if (loadStatus is PersistenceWriteResult.Failure) return@synchronized loadStatus
+        if (positions.isEmpty()) return@synchronized PersistenceWriteResult.Success
+
+        val candidateSeen = HashSet<String>(positions.size)
+        val candidatePositions = ArrayList<PaperBotPosition>(positions.size)
+        val encodedLines = StringBuilder()
+
+        for (pos in positions) {
+            if (pos.id in seenClosedPositionIds || !candidateSeen.add(pos.id)) {
+                continue
             }
+            val encoded = try {
+                RuleJson.json.encodeToString(pos)
+            } catch (t: Throwable) {
+                return@synchronized PersistenceWriteResult.Failure(
+                    operation = "encode_closed_history",
+                    message = "Failed serializing closed position '${pos.id}': ${t.message ?: t::class.simpleName}",
+                    cause = t
+                )
+            }
+            if (encoded.contains('\n') || encoded.contains('\r')) {
+                return@synchronized PersistenceWriteResult.Failure(
+                    operation = "encode_closed_history",
+                    message = "Serialized closed position '${pos.id}' contains newline characters"
+                )
+            }
+            encodedLines.append(encoded).append('\n')
+            candidatePositions.add(pos)
         }
-        toAppend
+
+        if (candidatePositions.isEmpty()) {
+            return@synchronized PersistenceWriteResult.Success
+        }
+
+        val chunkBytes = encodedLines.toString().toByteArray(Charsets.UTF_8)
+        val rollbackLength = committedClosedByteLength
+        try {
+            ensureParentDirLocked()
+            RandomAccessFile(closedHistoryFile, "rw").use { raf ->
+                val channel = raf.channel
+                val currentSize = channel.size()
+                if (rollbackLength > currentSize) {
+                    throw IOException("Committed closed-history byte length ($rollbackLength) exceeds file size ($currentSize)")
+                }
+                if (currentSize != rollbackLength) {
+                    channel.truncate(rollbackLength)
+                }
+                channel.position(rollbackLength)
+                try {
+                    writeAllBytes(channel, chunkBytes, 0, chunkBytes.size)
+                    closedHistoryWriteFailureHookForTesting?.invoke(closedHistoryFile)
+                    channel.force(true)
+                } catch (writeErr: Throwable) {
+                    val rollbackErr = runCatching {
+                        channel.truncate(rollbackLength)
+                        channel.force(true)
+                    }.exceptionOrNull()
+                    if (rollbackErr != null) {
+                        writeErr.addSuppressed(rollbackErr)
+                    }
+                    throw writeErr
+                }
+            }
+        } catch (t: Throwable) {
+            return@synchronized PersistenceWriteResult.Failure(
+                operation = "append_closed_history",
+                message = t.message ?: t::class.simpleName ?: "Closed history append failed",
+                cause = t
+            )
+        }
+
+        committedClosedByteLength = rollbackLength + chunkBytes.size.toLong()
+        for (pos in candidatePositions) {
+            seenClosedPositionIds.add(pos.id)
+            closedHistoryCache.add(pos)
+        }
+        PersistenceWriteResult.Success
     }
 
-    fun appendClosedPosition(position: PaperBotPosition): Boolean = synchronized(lock) {
-        ensureLoadedLocked()
-        if (position.id in seenClosedPositionIds) return@synchronized false
-
-        ensureParentDirLocked()
-        val line = RuleJson.json.encodeToString(position) + "\n"
-        FileOutputStream(closedHistoryFile, true).use { fos ->
-            fos.write(line.toByteArray(Charsets.UTF_8))
-            fos.flush()
-            runCatching { fos.fd.sync() }
+    fun writePendingSettlement(record: PendingSettlementBatchRecord): PersistenceWriteResult = synchronized(lock) {
+        try {
+            ensureParentDirLocked()
+            val bytes = RuleJson.json.encodeToString(record).toByteArray(Charsets.UTF_8)
+            val tmp = File(parentDir, "${pendingSettlementFile.name}.tmp")
+            writeFileDurably(tmp, bytes)
+            walWriteFailureHookForTesting?.invoke(pendingSettlementFile)
+            moveAtomicOrReplace(tmp, pendingSettlementFile)
+            PersistenceWriteResult.Success
+        } catch (t: Throwable) {
+            PersistenceWriteResult.Failure(
+                operation = "write_pending_settlement",
+                message = t.message ?: t::class.simpleName ?: "Failed writing settlement WAL",
+                cause = t
+            )
         }
-        seenClosedPositionIds.add(position.id)
-        closedHistoryCache.add(position)
-        true
     }
 
-    fun writePendingSettlement(record: PendingSettlementBatchRecord) = synchronized(lock) {
-        ensureParentDirLocked()
-        val tmp = File(parentDir, "${pendingSettlementFile.name}.tmp")
-        val bytes = RuleJson.json.encodeToString(record).toByteArray(Charsets.UTF_8)
-        FileOutputStream(tmp).use { fos ->
-            fos.write(bytes)
-            fos.flush()
-            runCatching { fos.fd.sync() }
-        }
-        moveAtomicOrReplace(tmp, pendingSettlementFile)
-    }
-
-    fun readPendingSettlement(): PendingSettlementBatchRecord? = synchronized(lock) {
-        if (!pendingSettlementFile.exists()) return@synchronized null
-        runCatching {
+    fun readPendingSettlementResult(): PendingSettlementReadResult = synchronized(lock) {
+        if (!pendingSettlementFile.exists()) return@synchronized PendingSettlementReadResult.Absent
+        try {
             val raw = pendingSettlementFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) null else RuleJson.json.decodeFromString<PendingSettlementBatchRecord>(raw)
-        }.getOrNull()
-    }
-
-    fun clearPendingSettlement() = synchronized(lock) {
-        if (pendingSettlementFile.exists()) {
-            pendingSettlementFile.delete()
+            if (raw.isBlank()) {
+                return@synchronized PendingSettlementReadResult.CorruptOrUnreadable(
+                    message = "Pending settlement WAL file '${pendingSettlementFile.name}' is blank"
+                )
+            }
+            val record = RuleJson.json.decodeFromString<PendingSettlementBatchRecord>(raw)
+            PendingSettlementReadResult.Present(record)
+        } catch (t: Throwable) {
+            PendingSettlementReadResult.CorruptOrUnreadable(
+                message = "Failed reading pending settlement WAL '${pendingSettlementFile.name}': ${t.message ?: t::class.simpleName}",
+                cause = t
+            )
         }
     }
 
-    fun ensurePreUpgradeBackupIfNeeded(sourceFile: File, nowMs: Long): PreUpgradeBackupMetadata? = synchronized(lock) {
-        if (!sourceFile.exists() || !sourceFile.isFile) return@synchronized null
-        val bytes = runCatching { sourceFile.readBytes() }.getOrNull() ?: return@synchronized null
-        if (bytes.isEmpty()) return@synchronized null
-        val sha = sha256Hex(bytes)
-        val backupFile = File(parentDir, "${baseName}.pre_net_v2_${sha.take(12)}.bak")
-        val metaFile = File(parentDir, "${baseName}.pre_net_v2_${sha.take(12)}.meta.json")
-        if (backupFile.exists() && metaFile.exists()) {
-            return@synchronized runCatching {
-                RuleJson.json.decodeFromString<PreUpgradeBackupMetadata>(metaFile.readText(Charsets.UTF_8))
-            }.getOrNull()
-        }
+    fun readPendingSettlement(): PendingSettlementBatchRecord? =
+        (readPendingSettlementResult() as? PendingSettlementReadResult.Present)?.record
 
-        ensureParentDirLocked()
-        val tmpBackup = File(parentDir, "${backupFile.name}.tmp")
-        FileOutputStream(tmpBackup).use { fos ->
-            fos.write(bytes)
-            fos.flush()
-            runCatching { fos.fd.sync() }
+    fun clearPendingSettlement(): PersistenceWriteResult = synchronized(lock) {
+        if (!pendingSettlementFile.exists()) return@synchronized PersistenceWriteResult.Success
+        try {
+            if (!pendingSettlementFile.delete() && pendingSettlementFile.exists()) {
+                return@synchronized PersistenceWriteResult.Failure(
+                    operation = "clear_pending_settlement",
+                    message = "Failed deleting pending settlement WAL '${pendingSettlementFile.name}'"
+                )
+            }
+            PersistenceWriteResult.Success
+        } catch (t: Throwable) {
+            PersistenceWriteResult.Failure(
+                operation = "clear_pending_settlement",
+                message = t.message ?: t::class.simpleName ?: "Failed deleting pending settlement WAL",
+                cause = t
+            )
         }
-        moveAtomicOrReplace(tmpBackup, backupFile)
+    }
 
-        // Independently verify written backup hash & readability
-        val verifiedBytes = backupFile.readBytes()
-        if (sha256Hex(verifiedBytes) != sha) {
-            return@synchronized null
+    fun ensurePreUpgradeBackupIfNeeded(sourceFile: File, nowMs: Long): PreUpgradeBackupResult = synchronized(lock) {
+        if (!sourceFile.exists() || !sourceFile.isFile) return@synchronized PreUpgradeBackupResult.NotApplicable
+        try {
+            val bytes = sourceFile.readBytes()
+            if (bytes.isEmpty()) {
+                return@synchronized PreUpgradeBackupResult.Failure(
+                    "Legacy source file '${sourceFile.name}' is empty"
+                )
+            }
+            val sha = sha256Hex(bytes)
+            val backupFile = File(parentDir, "${baseName}.pre_net_v2_${sha.take(12)}.bak")
+            val metaFile = File(parentDir, "${baseName}.pre_net_v2_${sha.take(12)}.meta.json")
+            if (backupFile.exists() && metaFile.exists()) {
+                val existingMeta = RuleJson.json.decodeFromString<PreUpgradeBackupMetadata>(
+                    metaFile.readText(Charsets.UTF_8)
+                )
+                return@synchronized PreUpgradeBackupResult.Success(existingMeta)
+            }
+
+            ensureParentDirLocked()
+            val tmpBackup = File(parentDir, "${backupFile.name}.tmp")
+            writeFileDurably(tmpBackup, bytes)
+            moveAtomicOrReplace(tmpBackup, backupFile)
+
+            // Independently verify written backup hash & readability
+            val verifiedBytes = backupFile.readBytes()
+            if (sha256Hex(verifiedBytes) != sha) {
+                return@synchronized PreUpgradeBackupResult.Failure(
+                    "Pre-upgrade backup checksum verification failed for '${backupFile.name}'"
+                )
+            }
+
+            val metadata = PreUpgradeBackupMetadata(
+                sourceFilename = sourceFile.name,
+                sourceByteLength = bytes.size.toLong(),
+                sourceSha256 = sha,
+                backupFilename = backupFile.name,
+                backedUpAtMs = nowMs
+            )
+            val tmpMeta = File(parentDir, "${metaFile.name}.tmp")
+            writeFileDurably(tmpMeta, RuleJson.json.encodeToString(metadata).toByteArray(Charsets.UTF_8))
+            moveAtomicOrReplace(tmpMeta, metaFile)
+            PreUpgradeBackupResult.Success(metadata)
+        } catch (t: Throwable) {
+            PreUpgradeBackupResult.Failure(
+                message = t.message ?: t::class.simpleName ?: "Pre-upgrade backup failed",
+                cause = t
+            )
         }
+    }
 
-        val metadata = PreUpgradeBackupMetadata(
-            sourceFilename = sourceFile.name,
-            sourceByteLength = bytes.size.toLong(),
-            sourceSha256 = sha,
-            backupFilename = backupFile.name,
-            backedUpAtMs = nowMs
-        )
-        val tmpMeta = File(parentDir, "${metaFile.name}.tmp")
-        tmpMeta.writeText(RuleJson.json.encodeToString(metadata), Charsets.UTF_8)
-        moveAtomicOrReplace(tmpMeta, metaFile)
-        metadata
+    sealed class PreUpgradeBackupResult {
+        data object NotApplicable : PreUpgradeBackupResult()
+        data class Success(val metadata: PreUpgradeBackupMetadata) : PreUpgradeBackupResult()
+        data class Failure(val message: String, val cause: Throwable? = null) : PreUpgradeBackupResult()
     }
 
     fun verifyChainIntegrity(): Boolean = synchronized(lock) {
-        ensureLoadedLocked()
+        if (ensureLoadedLocked() is PersistenceWriteResult.Failure) return@synchronized false
         var expectedPrev = GENESIS_HASH
         var expectedSeq = 0L
         for (event in ledgerEventsCache) {
@@ -366,15 +784,62 @@ internal class PaperBotAccountingLedger(
     }
 
     fun computeEpochEquityDeltaSum(epochId: String): Double = synchronized(lock) {
-        ensureLoadedLocked()
+        if (ensureLoadedLocked() is PersistenceWriteResult.Failure) return@synchronized 0.0
         ledgerEventsCache
             .filter { it.epochId == epochId }
             .sumOf { it.equityDeltaUsd }
     }
 
+    private fun validateDraft(draft: DraftLedgerEvent): String? {
+        if (draft.eventId.isBlank() || draft.eventId.contains('\n') || draft.eventId.contains('\r')) {
+            return "Invalid ledger draft eventId '${draft.eventId}'"
+        }
+        if (draft.epochId.isBlank() || draft.epochId.contains('\n') || draft.epochId.contains('\r')) {
+            return "Invalid ledger draft epochId '${draft.epochId}'"
+        }
+        if (draft.sourceEventRef.isBlank() || draft.sourceEventRef.contains('\n') || draft.sourceEventRef.contains('\r')) {
+            return "Invalid ledger draft sourceEventRef '${draft.sourceEventRef}'"
+        }
+        if (draft.accountingMethodologyVersion.isBlank()) {
+            return "Blank accountingMethodologyVersion on draft '${draft.eventId}'"
+        }
+        if (!draft.amountUsd.isFinite() || !draft.equityDeltaUsd.isFinite()) {
+            return "Non-finite amount on draft '${draft.eventId}'"
+        }
+        if (draft.timestampMs < 0L) {
+            return "Negative timestampMs on draft '${draft.eventId}'"
+        }
+        return null
+    }
+
     private fun ensureParentDirLocked() {
-        if (!parentDir.exists()) {
-            parentDir.mkdirs()
+        if (!parentDir.exists() && !parentDir.mkdirs() && !parentDir.exists()) {
+            throw IOException("Failed to create ledger parent directory '${parentDir.absolutePath}'")
+        }
+    }
+
+    private fun writeAllBytes(
+        channel: FileChannel,
+        bytes: ByteArray,
+        offset: Int,
+        length: Int
+    ) {
+        val buf = ByteBuffer.wrap(bytes, offset, length)
+        while (buf.hasRemaining()) {
+            val written = channel.write(buf)
+            if (written <= 0) {
+                throw IOException("FileChannel wrote $written bytes while flushing ${buf.remaining()} remaining bytes")
+            }
+        }
+    }
+
+    private fun writeFileDurably(target: File, bytes: ByteArray) {
+        RandomAccessFile(target, "rw").use { raf ->
+            val channel = raf.channel
+            channel.truncate(0L)
+            channel.position(0L)
+            writeAllBytes(channel, bytes, 0, bytes.size)
+            channel.force(true)
         }
     }
 
@@ -386,7 +851,7 @@ internal class PaperBotAccountingLedger(
                 StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE
             )
-        } catch (_: Throwable) {
+        } catch (_: AtomicMoveNotSupportedException) {
             Files.move(
                 src.toPath(),
                 dst.toPath(),
