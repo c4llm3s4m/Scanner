@@ -280,6 +280,53 @@ class PaperBotAction(
 }
 
 @Serializable
+data class MarketContextSnapshot(
+    val timeframe: String,
+    val capturedAtMs: Long,
+    val universeSize: Int,
+    val deadMarketCount: Int = 0,
+    val choppyCount: Int = 0,
+    val bullStageCount: Int = 0,
+    val bearStageCount: Int = 0,
+    val rotationStageCount: Int = 0,
+    val aPlusLongCount: Int = 0,
+    val aPlusShortCount: Int = 0,
+    val cleanBullCount: Int = 0,
+    val cleanBearCount: Int = 0,
+    val squeezeRiskCount: Int = 0,
+    val longTrapCount: Int = 0,
+    val leveragedStandoffCount: Int = 0,
+    val medianTradeability: Int = 0,
+    val medianCrowding: Int = 0,
+    val medianVolScale: Double = 0.0,
+    val medianChange24hPct: Double = 0.0,
+    val btcLivePrice: Double? = null,
+    val btcConfirmedStage: String? = null,
+    val btcFlowRegime: String? = null,
+    val btcOiRegime: String? = null,
+    val btcChange24hPct: Double? = null,
+    val btcFundingRatePct: Double? = null
+)
+
+@Serializable
+data class TrajectoryContextSummary(
+    val scanCount: Int,
+    val windowDurationMs: Long = 0L,
+    val priceChangeOverWindowPct: Double = 0.0,
+    val structDelta: Int = 0,
+    val tactDelta: Int = 0,
+    val invDelta: Int = 0,
+    val crowdDelta: Int = 0,
+    val tradeDelta: Int = 0,
+    val oiDeltaAccumPct: Double = 0.0,
+    val volScaleDelta: Double = 0.0,
+    val stageTransitionCount: Int = 0,
+    val minTradeability: Int = 0,
+    val maxCrowding: Int = 0,
+    val maxEffortRatio: Double = 0.0
+)
+
+@Serializable
 data class TelemetryRule(
     val id: String,
     val name: String,
@@ -299,5 +346,6 @@ data class RuleMatchResult(
     val suppressedByCooldown: Boolean = false,
     val matchedConditionsSummary: List<String> = emptyList(),
     val actionsToTrigger: List<RuleAction> = emptyList(),
-    val evaluatedAtMs: Long = 0L
+    val evaluatedAtMs: Long = 0L,
+    val cooldownRemainingAfter: Int = 0
 )

@@ -112,6 +112,8 @@ data class PaperBotPosition(
     val triggerOiRegime: String? = null,
     @SerialName("triggerTelemetry")
     val triggerTelemetry: PaperBotTriggerTelemetry? = null,
+    @SerialName("triggerMarketContext")
+    val triggerMarketContext: MarketContextSnapshot? = null,
     @SerialName("dcaEvents")
     val dcaEvents: List<PaperBotDcaEvent> = emptyList()
 )
@@ -655,7 +657,8 @@ class PaperBotEngine(
         rule: TelemetryRule,
         action: PaperBotAction,
         currentRow: ScannerRowState,
-        triggerObservationId: String? = null
+        triggerObservationId: String? = null,
+        marketContext: MarketContextSnapshot? = null
     ): PaperBotPosition? = synchronized(lock) {
         if (!ensureMutationsAllowedLocked()) return@synchronized null
 
@@ -920,7 +923,27 @@ class PaperBotEngine(
             oi20bPct = currentRow.card6.oiDelta20Pct,
             effortRatio = currentRow.card7.debugState.effortRatio,
             volScale = currentRow.valtState.volScaleFactor,
-            change24hPct = currentRow.priceChange24hPct
+            change24hPct = currentRow.priceChange24hPct,
+            smpeRatio = currentRow.card3.capitalRatio,
+            deltaPct = currentRow.card7.deltaPct,
+            fundingRatePct = currentRow.card6.fundingRatePct,
+            markIndexBasisPct = currentRow.card6.markIndexBasisPct,
+            globalLsRatio = currentRow.card8.breakdown.globalLsRatio,
+            leverageScore = currentRow.card6.leverageScore,
+            confirmedBearSubStage = currentRow.confirmedBearSubStage.name,
+            consensusState = currentRow.card8.consensusState,
+            intentState = currentRow.card8.intentState,
+            tradeabilityTier = currentRow.card8.tradeabilityTier,
+            isDeadMarket = currentRow.valtState.isDeadMarket,
+            isChoppy = currentRow.isChoppy,
+            isLeveragedStandoff = currentRow.card8.isLeveragedStandoff ||
+                WarningFlag.LEVERAGED_STANDOFF in currentRow.warningFlags,
+            isSqueezeRisk = WarningFlag.SQUEEZE_RISK in currentRow.warningFlags,
+            isLongTrap = WarningFlag.LONG_TRAP in currentRow.warningFlags,
+            isShortTrap = currentRow.card8.consensusState == "SHORT TRAP" ||
+                currentRow.card7.activeRegime == "SHORT TRAP",
+            latestRawMovePct = currentRow.valtState.latestRawMovePct,
+            rawIntensityYardstick = currentRow.valtState.rawIntensityYardstick
         )
 
         val signalTs = currentRow.updatedAtMs.takeIf { it > 0L }
@@ -967,6 +990,7 @@ class PaperBotEngine(
             signalTimestampMs = signalTs,
             triggerOiRegime = currentRow.card6.activeRegime,
             triggerTelemetry = triggerTelemetry,
+            triggerMarketContext = marketContext,
             dcaEvents = emptyList()
         )
 

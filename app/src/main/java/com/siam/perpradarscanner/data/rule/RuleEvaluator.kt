@@ -58,7 +58,8 @@ class RuleEvaluator {
         val remaining = cooldownRemaining[cooldownKey] ?: 0
 
         if (remaining > 0) {
-            cooldownRemaining[cooldownKey] = remaining - 1
+            val nextRemaining = remaining - 1
+            cooldownRemaining[cooldownKey] = nextRemaining
             return if (matched) {
                 RuleMatchResult(
                     ruleId = rule.id,
@@ -69,7 +70,8 @@ class RuleEvaluator {
                     suppressedByCooldown = true,
                     matchedConditionsSummary = summaries,
                     actionsToTrigger = emptyList(),
-                    evaluatedAtMs = current.updatedAtMs
+                    evaluatedAtMs = current.updatedAtMs,
+                    cooldownRemainingAfter = nextRemaining
                 )
             } else {
                 RuleMatchResult(
@@ -79,7 +81,8 @@ class RuleEvaluator {
                     timeframe = timeframe,
                     matched = false,
                     suppressedByCooldown = false,
-                    evaluatedAtMs = current.updatedAtMs
+                    evaluatedAtMs = current.updatedAtMs,
+                    cooldownRemainingAfter = nextRemaining
                 )
             }
         }
@@ -92,12 +95,16 @@ class RuleEvaluator {
                 timeframe = timeframe,
                 matched = false,
                 suppressedByCooldown = false,
-                evaluatedAtMs = current.updatedAtMs
+                evaluatedAtMs = current.updatedAtMs,
+                cooldownRemainingAfter = 0
             )
         }
 
-        if (rule.cooldownScans > 0) {
+        val armedCooldown = if (rule.cooldownScans > 0) {
             cooldownRemaining[cooldownKey] = rule.cooldownScans
+            rule.cooldownScans
+        } else {
+            0
         }
 
         return RuleMatchResult(
@@ -109,7 +116,8 @@ class RuleEvaluator {
             suppressedByCooldown = false,
             matchedConditionsSummary = summaries,
             actionsToTrigger = rule.actions,
-            evaluatedAtMs = current.updatedAtMs
+            evaluatedAtMs = current.updatedAtMs,
+            cooldownRemainingAfter = armedCooldown
         )
     }
 

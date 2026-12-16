@@ -25,9 +25,15 @@ import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.RuleStore
+import com.siam.perpradarscanner.data.model.Card8Breakdown
+import com.siam.perpradarscanner.data.model.ExitClassificationState
 import com.siam.perpradarscanner.data.model.WarningFlag
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
+import com.siam.perpradarscanner.data.rule.RecordedScanPoint
+import com.siam.perpradarscanner.data.rule.RuleEvaluator
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryExtractor
+import com.siam.perpradarscanner.data.rule.TelemetryHistoryBuffer
 import com.siam.perpradarscanner.data.rule.TelemetryRule
 import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
 import org.junit.Assert.assertEquals
@@ -916,5 +922,234 @@ class RuleStoreAndRecorderTest {
         assertEquals("3.0000", records[1][27])
         assertEquals("", records[1][28])
         assertEquals("scanner_outcomes_v2", records[1][29])
+    }
+
+    @Test
+    fun ruleEventRecorder_capturesRichScanPoint_priorAndPostContext_traces_andOutcomeMfeMae() {
+        val eventsFile = File(tempFolder.root, "rich_context_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+        val buffer = TelemetryHistoryBuffer()
+
+        val baseRow = sampleRow(symbol = "ETHUSDT", timeframe = "5m", livePrice = 2000.0, updatedAtMs = 1_000_000L)
+        val richTriggerRow = baseRow.copy(
+            confirmedStage = "DISTRIBUTION",
+            confirmedBearSubStage = BearSubStage.EARLY_BEAR,
+            pendingStage = "EARLY / ESTABLISHED BEAR",
+            pendingCount = 1,
+            warningFlags = listOf(WarningFlag.SQUEEZE_RISK, WarningFlag.LEVERAGED_STANDOFF),
+            isChoppy = true,
+            cleanBullChecklist = CleanGateChecklist(isClean = false),
+            isAPlusLongSignal = false,
+            card3 = Card3SmpeState(
+                capitalRatio = 0.82,
+                regimeLabel = "SHORT ACCUMULATION",
+                dominanceLabel = "SHORTS DOMINANT",
+                longAccountPct = 0.42,
+                shortAccountPct = 0.58,
+                longCapitalDeltaPct = -1.8,
+                shortCapitalDeltaPct = 2.4
+            ),
+            card6 = Card6OiFlowRegimeState(
+                activeRegime = "LONG EXIT",
+                priceDeltaPct = -0.9,
+                oiDeltaPercent = -1.4,
+                oiDelta20Pct = 1.9,
+                priceDelta20Pct = 4.2,
+                oiRegime20 = "DISTRIBUTION",
+                oiPercentile50 = 81.0,
+                fundingRatePct = 0.032,
+                markIndexBasisPct = -0.14,
+                leverageScore = 72,
+                exitClassification = ExitClassificationState(isApplicable = true, classification = "FORCED_LONG_UNWIND")
+            ),
+            card7 = Card7OrderFlowRegimeState(
+                activeRegime = "ASK ABSORPTION",
+                deltaPct = -12.5,
+                convictionBullPct = 28,
+                debugState = WyckoffDebugState(
+                    effortRatio = 1.72,
+                    flowEfficiency = 0.64,
+                    directionalEfficiency = -0.45,
+                    effSlope = -0.12,
+                    volSlope = 0.35,
+                    persistenceCount = 3,
+                    currentRegimeAgeBars = 4
+                )
+            ),
+            card8 = Card8FlowConsensusState(
+                structuralDirectionScore = 36,
+                rawStructuralScore = 40,
+                tacticalDirectionScore = 29,
+                rawTacticalScore = 31,
+                flowScore = 34,
+                inventoryScore = 41,
+                crowdingRiskScore = 64,
+                crowdingSide = "LONG",
+                tradeabilityScore = 44,
+                tradeabilityTier = "MODERATE",
+                consensusState = "BEARISH DIVERGENCE",
+                intentState = "UNWINDING",
+                invVsFlowBias = "BEARISH",
+                isLeveragedStandoff = true,
+                totalConfidence = 68,
+                breakdown = Card8Breakdown(globalLsRatio = 1.85)
+            ),
+            valtState = ValtVolatilityState(
+                volScaleFactor = 1.22,
+                rawIntensityYardstick = 2.4,
+                latestRawMovePct = 1.65,
+                intensityRatio = 1.48,
+                isDeadMarket = false,
+                isHighIntensity = true
+            )
+        )
+
+        // Build 15 scans in extended history before trigger (t-14 .. t0)
+        for (idx in 0..13) {
+            val stepRow = baseRow.copy(
+                livePrice = 1980.0 + idx,
+                confirmedStage = if (idx < 7) "RANGEBOUND / ROTATION" else "DISTRIBUTION",
+                updatedAtMs = 1_000_000L + idx * 60_000L
+            )
+            buffer.record(stepRow)
+        }
+        val t0Row = richTriggerRow.copy(updatedAtMs = 1_000_000L + 14 * 60_000L)
+        buffer.record(t0Row)
+
+        val history10 = buffer.history("ETHUSDT", "5m")
+        val extHistory = buffer.extendedHistory("ETHUSDT", "5m")
+        val marketCtxByTf = buffer.recordBatchMarketContext(listOf(t0Row))
+        val marketCtx = marketCtxByTf["5m"]!!
+
+        val rule = RuleStore.defaultPresets()
+            .first { it.id == "preset_distribution_fade_sniper" }
+            .copy(enabled = true)
+        val evaluator = RuleEvaluator()
+        val matchRes = evaluator.evaluate(rule, history10)
+        assertTrue(matchRes.matched)
+
+        // Check RecordedScanPoint captures full telemetry context
+        val pt = RecordedScanPoint.fromRow(t0Row)
+        assertEquals("EARLY_BEAR", pt.bearSubStage)
+        assertEquals("EARLY / ESTABLISHED BEAR", pt.pendingStage)
+        assertEquals(1, pt.pendingCount)
+        assertEquals(listOf("SQUEEZE_RISK", "LEVERAGED_STANDOFF"), pt.warningFlags)
+        assertTrue(pt.isChoppy)
+        assertTrue(pt.isHighIntensity)
+        assertTrue(pt.isLeveragedStandoff)
+        assertEquals(0.82, pt.smpeRatio, 1e-9)
+        assertEquals("SHORT ACCUMULATION", pt.smpeRegime)
+        assertEquals(0.032, pt.fundingRatePct, 1e-9)
+        assertEquals(-0.14, pt.markIndexBasisPct, 1e-9)
+        assertEquals(1.85, pt.globalLsRatio, 1e-9)
+        assertEquals(-12.5, pt.deltaPct, 1e-9)
+        assertEquals(0.64, pt.flowEfficiency, 1e-9)
+        assertEquals("BEARISH DIVERGENCE", pt.consensusState)
+        assertEquals("FORCED_LONG_UNWIND", pt.exitClassification)
+
+        val evt = recorder.recordSnapshotEvent(
+            rule = rule,
+            action = RecordEventAction(tag = "DIST_FADE_SNIPER", includeHistoryScans = 10),
+            historySnapshots = history10,
+            matchedConditionsSummary = matchRes.matchedConditionsSummary,
+            extendedHistorySnapshots = extHistory,
+            marketContext = marketCtx,
+            triggerSource = "AUTO_TRIGGER",
+            persistImmediately = false
+        )!!
+        assertEquals(10, evt.historyPoints.size)
+        assertEquals(5, evt.priorHistoryPoints.size)
+        assertEquals("AUTO_TRIGGER", evt.triggerSource)
+        assertEquals(marketCtx, evt.marketContext)
+        assertEquals(15, evt.preTriggerSummary?.scanCount)
+        assertTrue((evt.preTriggerSummary?.stageTransitionCount ?: 0) >= 1)
+
+        val outcome = recorder.registerOutcomeTag(
+            rule = rule,
+            action = TagEventAction(tag = "DIST_FADE_SNIPER", trackOutcomeMinutes = 30),
+            currentRow = t0Row,
+            extendedHistorySnapshots = extHistory,
+            marketContext = marketCtx,
+            matchedConditionsSummary = matchRes.matchedConditionsSummary,
+            persistImmediately = false
+        )!!
+        assertEquals(marketCtx, outcome.marketContext)
+        assertEquals(15, outcome.preTriggerSummary?.scanCount)
+
+        // Cooldown suppressed evaluation trace
+        val suppressedRes = evaluator.evaluate(rule, history10)
+        assertTrue(suppressedRes.suppressedByCooldown)
+        recorder.recordEvaluationTrace(rule, t0Row, matchRes, marketCtx, persistImmediately = false)
+        recorder.recordEvaluationTrace(rule, t0Row, suppressedRes, marketCtx, persistImmediately = false)
+
+        // Same-timestamp onScanBatch should flush traces/events without duplicating t0 as postTriggerPoint
+        assertEquals(0, recorder.onScanBatch(listOf(t0Row), marketCtxByTf, forcePersist = true))
+        assertTrue(recorder.recordedEvents.value.single().postTriggerPoints.isEmpty())
+
+        // Subsequent 8 scan cycles -> caps postTriggerPoints at MAX_POST_TRIGGER_SCANS (6)
+        for (step in 1..8) {
+            val postRow = t0Row.copy(
+                livePrice = 2000.0 - step * 5.0,
+                updatedAtMs = t0Row.updatedAtMs + step * 60_000L
+            )
+            recorder.onScanBatch(listOf(postRow), marketCtxByTf)
+        }
+        val updatedEvt = recorder.recordedEvents.value.single()
+        assertEquals(RuleEventRecorder.MAX_POST_TRIGGER_SCANS, updatedEvt.postTriggerPoints.size)
+        assertEquals(1995.0, updatedEvt.postTriggerPoints.first().livePrice, 1e-9)
+
+        // Live ticks before target track MFE/MAE for SHORT without resolving prematurely
+        assertEquals(0, recorder.onLivePriceTick("ETHUSDT", 2040.0, nowMs = t0Row.updatedAtMs + 600_000L)) // -2% adverse
+        assertEquals(0, recorder.onLivePriceTick("ETHUSDT", 1900.0, nowMs = t0Row.updatedAtMs + 900_000L)) // +5% favorable
+        assertFalse(recorder.trackedOutcomes.value.single().isResolved)
+
+        // Resolution tick at +30m (1940 -> +3.0% SHORT directional return)
+        val resolvedAt = outcome.targetAtMs + 1_000L
+        assertEquals(1, recorder.onLivePriceTick("ETHUSDT", 1940.0, nowMs = resolvedAt))
+
+        // Reload from disk and verify everything persisted cleanly
+        val reloaded = RuleEventRecorder(eventsFile)
+        assertEquals(1, reloaded.recordedEvents.value.size)
+        assertEquals(6, reloaded.recordedEvents.value.single().postTriggerPoints.size)
+        assertEquals(2, reloaded.evaluationTraces.value.size)
+        assertEquals("COOLDOWN_SUPPRESSED", reloaded.evaluationTraces.value.first().outcome)
+        assertEquals("TRIGGERED", reloaded.evaluationTraces.value.last().outcome)
+
+        val reloadedOutcome = reloaded.trackedOutcomes.value.single()
+        assertTrue(reloadedOutcome.isResolved)
+        assertEquals(5.0, reloadedOutcome.maxFavorableExcursionPct ?: 0.0, 1e-6)
+        assertEquals(-2.0, reloadedOutcome.maxAdverseExcursionPct ?: 0.0, 1e-6)
+        assertEquals(1900.0, reloadedOutcome.minObservedPrice ?: 0.0, 1e-9)
+        assertEquals(2040.0, reloadedOutcome.maxObservedPrice ?: 0.0, 1e-9)
+        assertEquals(3.0, reloadedOutcome.effectiveReturnPct ?: 0.0, 1e-6)
+
+        // Existing /outcomes CSV contract remains strictly 30 columns / scanner_outcomes_v2
+        val csvRecords = parseRfc4180Csv(reloaded.exportOutcomesCsv())
+        assertEquals(2, csvRecords.size)
+        assertEquals(30, csvRecords[0].size)
+        assertEquals(30, csvRecords[1].size)
+        assertEquals("scanner_outcomes_v2", csvRecords[1][29])
+
+        // Pattern JSON export includes evaluation traces and postTriggerPoints
+        val patternsJson = reloaded.exportTriggerPatternsJson()
+        assertTrue(patternsJson.contains("COOLDOWN_SUPPRESSED"))
+        assertTrue(patternsJson.contains("FORCED_LONG_UNWIND"))
+
+        // PaperBotEngine preserves 5x isolated margin + captures triggerMarketContext without altering 37-col CSV
+        val botFile = File(tempFolder.root, PaperBotEngine.FILE_NAME)
+        val botEngine = PaperBotEngine(botFile)
+        val botAction = rule.actions.first() as PaperBotAction
+        val opened = botEngine.openPosition(
+            rule = rule,
+            action = botAction,
+            currentRow = t0Row,
+            triggerObservationId = reloadedOutcome.id,
+            marketContext = marketCtx
+        )!!
+        assertTrue(opened.isolatedMarginOnly)
+        assertTrue(opened.leverage <= PaperBotAction.MAX_LEVERAGE)
+        assertEquals(marketCtx, opened.triggerMarketContext)
+        assertEquals(0.032, opened.triggerTelemetry?.fundingRatePct ?: 0.0, 1e-9)
+        assertEquals(0.82, opened.triggerTelemetry?.smpeRatio ?: 0.0, 1e-9)
     }
 }

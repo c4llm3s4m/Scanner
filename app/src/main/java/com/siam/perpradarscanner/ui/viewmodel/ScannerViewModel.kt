@@ -45,6 +45,7 @@ import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
+import com.siam.perpradarscanner.data.rule.RuleEvaluationTrace
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleStore
@@ -171,6 +172,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     val rules: StateFlow<List<TelemetryRule>> = ruleStore.rules
     val recordedEvents: StateFlow<List<RecordedRuleEvent>> = ruleEventRecorder.recordedEvents
     val trackedOutcomes: StateFlow<List<TrackedOutcomeEvent>> = ruleEventRecorder.trackedOutcomes
+    val evaluationTraces: StateFlow<List<RuleEvaluationTrace>> = ruleEventRecorder.evaluationTraces
     val openPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.openPositions
     val closedPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.closedPositions
     val paperEquityUsd: StateFlow<Double> = paperBotEngine.virtualEquityUsd
@@ -258,11 +260,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val nowMs = System.currentTimeMillis()
         for (tick in ticks) {
             val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
-            val hasDueOutcome = ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)
+            val hasPendingOutcome = ruleEventRecorder.hasPendingOutcome(tick.symbol)
             if (!rowCache.containsKey(tick.symbol) &&
                 !sessions.containsKey(tick.symbol) &&
                 !hasOpenBot &&
-                !hasDueOutcome
+                !hasPendingOutcome
             ) {
                 continue
             }
@@ -272,7 +274,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 session.livePrice = effectivePrice
                 session.premiumIndex = tick.toPremiumIndexResponse()
             }
-            if (effectivePrice > 0.0 && hasDueOutcome) {
+            if (effectivePrice > 0.0 && hasPendingOutcome) {
                 dueOutcomePrices.add(tick.symbol to effectivePrice)
             }
             if (effectivePrice > 0.0 && hasOpenBot) {
@@ -310,11 +312,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val nowMs = System.currentTimeMillis()
         for (tick in ticks) {
             val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
-            val hasDueOutcome = ruleEventRecorder.hasDueOutcome(tick.symbol, nowMs)
+            val hasPendingOutcome = ruleEventRecorder.hasPendingOutcome(tick.symbol)
             if (!rowCache.containsKey(tick.symbol) &&
                 !sessions.containsKey(tick.symbol) &&
                 !hasOpenBot &&
-                !hasDueOutcome
+                !hasPendingOutcome
             ) {
                 continue
             }
@@ -325,7 +327,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     session.quoteVolume24h = tick.quoteVolume24h
                 }
             }
-            if (tick.lastPrice > 0.0 && hasDueOutcome) {
+            if (tick.lastPrice > 0.0 && hasPendingOutcome) {
                 dueOutcomePrices.add(tick.symbol to tick.lastPrice)
             }
             if (tick.lastPrice > 0.0 && hasOpenBot) {
@@ -1209,6 +1211,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
 
+    fun exportTriggerPatternsJson(): String = ruleEventRecorder.exportTriggerPatternsJson()
+
     fun exportPaperBotTradesCsv(): String = paperBotEngine.exportClosedPositionsCsv()
 
     fun exportPaperBotLedgerJsonl(): String = paperBotEngine.exportAccountingLedgerJsonLines()
@@ -1282,10 +1286,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val allRules = ruleStore.rules.value
         val enabledRules = allRules.filter { it.enabled }
         val alertsEnabled = _uiState.value.alertsEnabled
+        val marketContextByTf = telemetryHistoryBuffer.recordBatchMarketContext(rows)
+        var anyRecorderMutation = false
 
         for (row in rows) {
             telemetryHistoryBuffer.record(row)
             val history = telemetryHistoryBuffer.history(row.symbol, row.timeframe)
+            val extendedHistory = telemetryHistoryBuffer.extendedHistory(row.symbol, row.timeframe)
+            val marketContext = marketContextByTf[row.timeframe]
 
             val (fundingRate, nextFundingTimeMs) = resolveFundingContext(row.symbol)
             paperBotEngine.evaluateScanCycleForRow(
@@ -1300,10 +1308,31 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             if (enabledRules.isEmpty()) continue
             for (rule in enabledRules) {
                 val result = ruleEvaluator.evaluate(rule, history)
-                if (!result.matched || result.suppressedByCooldown) continue
+                if (!result.matched) continue
+                if (result.suppressedByCooldown) {
+                    ruleEventRecorder.recordEvaluationTrace(
+                        rule = rule,
+                        currentRow = row,
+                        result = result,
+                        marketContext = marketContext,
+                        persistImmediately = false
+                    )
+                    anyRecorderMutation = true
+                    continue
+                }
+
+                ruleEventRecorder.recordEvaluationTrace(
+                    rule = rule,
+                    currentRow = row,
+                    result = result,
+                    marketContext = marketContext,
+                    persistImmediately = false
+                )
+                anyRecorderMutation = true
 
                 val summaryText = result.matchedConditionsSummary.joinToString(" • ")
                 var triggerObservationId: String? = null
+                var recordedExplicitSnapshot = false
                 for (action in result.actionsToTrigger) {
                     when (action) {
                         is AlertAction -> {
@@ -1317,18 +1346,29 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
                         is RecordEventAction -> {
-                            ruleEventRecorder.recordSnapshotEvent(
+                            val recorded = ruleEventRecorder.recordSnapshotEvent(
                                 rule = rule,
                                 action = action,
                                 historySnapshots = history,
-                                matchedConditionsSummary = result.matchedConditionsSummary
+                                matchedConditionsSummary = result.matchedConditionsSummary,
+                                extendedHistorySnapshots = extendedHistory,
+                                marketContext = marketContext,
+                                triggerSource = "RECORD_ACTION",
+                                persistImmediately = false
                             )
+                            if (recorded != null) {
+                                recordedExplicitSnapshot = true
+                            }
                         }
                         is TagEventAction -> {
                             val tracked = ruleEventRecorder.registerOutcomeTag(
                                 rule = rule,
                                 action = action,
-                                currentRow = row
+                                currentRow = row,
+                                extendedHistorySnapshots = extendedHistory,
+                                marketContext = marketContext,
+                                matchedConditionsSummary = result.matchedConditionsSummary,
+                                persistImmediately = false
                             )
                             if (tracked != null && triggerObservationId == null) {
                                 triggerObservationId = tracked.id
@@ -1337,18 +1377,45 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         is PaperBotAction -> Unit
                     }
                 }
+                if (!recordedExplicitSnapshot) {
+                    val autoTag = result.actionsToTrigger
+                        .filterIsInstance<TagEventAction>()
+                        .firstOrNull()
+                        ?.tag
+                        ?: "RULE_TRIGGER"
+                    ruleEventRecorder.recordSnapshotEvent(
+                        rule = rule,
+                        action = RecordEventAction(
+                            tag = autoTag,
+                            includeHistoryScans = TelemetryHistoryBuffer.MAX_HISTORY_SCANS
+                        ),
+                        historySnapshots = history,
+                        matchedConditionsSummary = result.matchedConditionsSummary,
+                        extendedHistorySnapshots = extendedHistory,
+                        marketContext = marketContext,
+                        triggerSource = "AUTO_TRIGGER",
+                        persistImmediately = false
+                    )
+                }
                 for (action in result.actionsToTrigger) {
                     if (action is PaperBotAction) {
                         paperBotEngine.openPosition(
                             rule = rule,
                             action = action,
                             currentRow = row,
-                            triggerObservationId = triggerObservationId
+                            triggerObservationId = triggerObservationId,
+                            marketContext = marketContext
                         )
                     }
                 }
             }
         }
+
+        ruleEventRecorder.onScanBatch(
+            rows = rows,
+            marketContextByTimeframe = marketContextByTf,
+            forcePersist = anyRecorderMutation
+        )
     }
 
     override fun onCleared() {

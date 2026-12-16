@@ -394,4 +394,95 @@ class RuleEngineTest {
         assertEquals(PaperBotAction.MIN_POSITION_RISK_PCT, excessiveSl.positionRiskPct, 1e-9)
         assertTrue(excessiveSl.isolatedMarginOnly)
     }
+
+    @Test
+    fun historyBuffer_retains30ScanExtendedContext_andComputesBatchMarketContext() {
+        val buffer = TelemetryHistoryBuffer()
+        for (i in 1..35) {
+            buffer.record(
+                sampleRow(
+                    symbol = "ETHUSDT",
+                    timeframe = "15m",
+                    livePrice = 3000.0 + i,
+                    updatedAtMs = i * 60_000L
+                )
+            )
+        }
+
+        // Rule evaluation window remains strictly capped at 10
+        assertEquals(TelemetryHistoryBuffer.MAX_HISTORY_SCANS, buffer.history("ETHUSDT", "15m").size)
+        assertNull(buffer.scansAgo("ETHUSDT", "15m", 10))
+
+        // Extended pattern context retains up to 30 chronological scans
+        val ext = buffer.extendedHistory("ETHUSDT", "15m")
+        assertEquals(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS, ext.size)
+        assertEquals(3006.0, ext.first().livePrice, 1e-9)
+        assertEquals(3035.0, ext.last().livePrice, 1e-9)
+        assertEquals(15, buffer.extendedHistory("ETHUSDT", "15m", maxScans = 15).size)
+
+        val btc = sampleRow(
+            symbol = "BTCUSDT",
+            timeframe = "15m",
+            livePrice = 67000.0,
+            trade = 85,
+            crowd = 22,
+            volScale = 1.25,
+            change24hPct = 3.5,
+            confirmedStage = "EARLY BULL",
+            oiRegime = "NEW LONGS",
+            flowRegime = "EXPANSIVE BUYING",
+            isAPlusLong = true,
+            updatedAtMs = 2_000_000L
+        ).let {
+            it.copy(card6 = it.card6.copy(fundingRatePct = 0.012))
+        }
+        val sol = sampleRow(
+            symbol = "SOLUSDT",
+            timeframe = "15m",
+            livePrice = 150.0,
+            trade = 45,
+            crowd = 60,
+            volScale = 0.75,
+            isDeadMarket = true,
+            change24hPct = -2.0,
+            confirmedStage = "DISTRIBUTION",
+            warningFlags = listOf(WarningFlag.SQUEEZE_RISK, WarningFlag.DEAD_MARKET),
+            updatedAtMs = 2_000_000L
+        )
+        val xrp = sampleRow(
+            symbol = "XRPUSDT",
+            timeframe = "15m",
+            livePrice = 0.65,
+            trade = 65,
+            crowd = 38,
+            volScale = 1.0,
+            change24hPct = 1.0,
+            confirmedStage = "RANGEBOUND / ROTATION",
+            isChoppy = true,
+            isLeveragedStandoff = true,
+            updatedAtMs = 2_000_000L
+        )
+
+        val byTf = buffer.recordBatchMarketContext(listOf(btc, sol, xrp))
+        val ctx = byTf["15m"]!!
+        assertEquals(ctx, buffer.latestMarketContext("15m"))
+        assertEquals(3, ctx.universeSize)
+        assertEquals(1, ctx.deadMarketCount)
+        assertEquals(1, ctx.choppyCount)
+        assertEquals(1, ctx.bullStageCount)
+        assertEquals(1, ctx.bearStageCount)
+        assertEquals(1, ctx.rotationStageCount)
+        assertEquals(1, ctx.aPlusLongCount)
+        assertEquals(0, ctx.aPlusShortCount)
+        assertEquals(1, ctx.squeezeRiskCount)
+        assertEquals(1, ctx.leveragedStandoffCount)
+        assertEquals(65, ctx.medianTradeability)
+        assertEquals(38, ctx.medianCrowding)
+        assertEquals(1.0, ctx.medianVolScale, 1e-9)
+        assertEquals(67000.0, ctx.btcLivePrice ?: 0.0, 1e-9)
+        assertEquals("EARLY BULL", ctx.btcConfirmedStage)
+        assertEquals("EXPANSIVE BUYING", ctx.btcFlowRegime)
+        assertEquals("NEW LONGS", ctx.btcOiRegime)
+        assertEquals(0.012, ctx.btcFundingRatePct ?: 0.0, 1e-9)
+    }
 }

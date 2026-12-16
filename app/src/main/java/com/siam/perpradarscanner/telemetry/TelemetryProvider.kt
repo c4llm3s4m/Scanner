@@ -51,7 +51,7 @@ class TelemetryProvider : ContentProvider() {
                 MIME_TYPE_JSON to RuleJson.encodeRules(rules).toByteArray(Charsets.UTF_8)
             }
             CODE_OUTCOMES -> {
-                val csv = RuleEventRecorder(appContext).exportOutcomesCsv()
+                val csv = RuleEventRecorder(appContext, readOnly = true).exportOutcomesCsv()
                 MIME_TYPE_CSV to csv.toByteArray(Charsets.UTF_8)
             }
             CODE_BOT_TRADES -> {
@@ -153,7 +153,7 @@ class TelemetryProvider : ContentProvider() {
         }
 
         internal fun readOutcomesCsvPayload(eventsFile: File): ByteArray {
-            val csv = RuleEventRecorder(eventsFile).exportOutcomesCsv()
+            val csv = RuleEventRecorder(eventsFile, readOnly = true).exportOutcomesCsv()
             return csv.toByteArray(Charsets.UTF_8)
         }
 

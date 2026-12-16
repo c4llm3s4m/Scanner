@@ -44,7 +44,25 @@ data class PaperBotTriggerTelemetry(
     val oi20bPct: Double,
     val effortRatio: Double,
     val volScale: Double,
-    val change24hPct: Double
+    val change24hPct: Double,
+    val smpeRatio: Double = 1.0,
+    val deltaPct: Double = 0.0,
+    val fundingRatePct: Double = 0.0,
+    val markIndexBasisPct: Double = 0.0,
+    val globalLsRatio: Double = 1.0,
+    val leverageScore: Int = 0,
+    val confirmedBearSubStage: String = "",
+    val consensusState: String = "",
+    val intentState: String = "",
+    val tradeabilityTier: String = "",
+    val isDeadMarket: Boolean = false,
+    val isChoppy: Boolean = false,
+    val isLeveragedStandoff: Boolean = false,
+    val isSqueezeRisk: Boolean = false,
+    val isLongTrap: Boolean = false,
+    val isShortTrap: Boolean = false,
+    val latestRawMovePct: Double = 0.0,
+    val rawIntensityYardstick: Double = 0.0
 )
 
 @Serializable
