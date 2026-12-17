@@ -54,6 +54,7 @@ import com.siam.perpradarscanner.data.rule.TelemetryHistoryBuffer
 import com.siam.perpradarscanner.data.rule.TelemetryRule
 import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
 import com.siam.perpradarscanner.service.ScannerForegroundService
+import com.siam.perpradarscanner.telemetry.TelemetryProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -207,6 +208,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
     init {
+        TelemetryProvider.registerLiveInstances(
+            ruleStore = ruleStore,
+            ruleEventRecorder = ruleEventRecorder,
+            paperBotEngine = paperBotEngine
+        )
         alertNotifier.ensureChannel()
         observeRateLimiter()
         observeWebSocketPrices()
@@ -571,8 +577,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun toggleBgScanEnabled() {
-        val next = !_uiState.value.bgScanEnabled
-        if (next) {
+        setBgScanEnabled(!_uiState.value.bgScanEnabled)
+    }
+
+    fun setBgScanEnabled(enabled: Boolean) {
+        if (enabled) {
             val state = _uiState.value
             val started = ScannerForegroundService.startOrUpdate(
                 context = getApplication(),
@@ -1211,6 +1220,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
 
+    fun exportSingleOutcomeCsv(outcomeId: String): String? =
+        ruleEventRecorder.exportSingleOutcomeCsv(outcomeId)
+
     fun exportTriggerPatternsJson(): String = ruleEventRecorder.exportTriggerPatternsJson()
 
     fun exportPaperBotTradesCsv(): String = paperBotEngine.exportClosedPositionsCsv()
@@ -1420,6 +1432,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        TelemetryProvider.unregisterLiveInstances(
+            ruleStore = ruleStore,
+            ruleEventRecorder = ruleEventRecorder,
+            paperBotEngine = paperBotEngine
+        )
         wsClient.stop()
         scanJob?.cancel()
         detailExtraJob?.cancel()

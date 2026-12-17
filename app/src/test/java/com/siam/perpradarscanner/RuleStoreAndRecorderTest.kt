@@ -29,6 +29,7 @@ import com.siam.perpradarscanner.data.model.Card8Breakdown
 import com.siam.perpradarscanner.data.model.ExitClassificationState
 import com.siam.perpradarscanner.data.model.WarningFlag
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
+import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RecordedScanPoint
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
 import com.siam.perpradarscanner.data.rule.TagEventAction
@@ -1151,5 +1152,242 @@ class RuleStoreAndRecorderTest {
         assertEquals(marketCtx, opened.triggerMarketContext)
         assertEquals(0.032, opened.triggerTelemetry?.fundingRatePct ?: 0.0, 1e-9)
         assertEquals(0.82, opened.triggerTelemetry?.smpeRatio ?: 0.0, 1e-9)
+    }
+
+    @Test
+    fun exportSingleOutcomeCsv_exportsFullPreAndPostTrajectoryWithEscapingAndPreservesBulkCsv() {
+        val eventsFile = File(tempFolder.root, "single_outcome_csv.json")
+        val recorder = RuleEventRecorder(eventsFile)
+        val buffer = TelemetryHistoryBuffer()
+
+        val quotedRule = RuleStore.defaultPresets()
+            .first { it.id == "preset_aplus_long_harvester" }
+            .copy(name = "Bull, \"Breakout\" Rule")
+
+        val baseRow = sampleRow(symbol = "SOLUSDT", timeframe = "15m", livePrice = 100.0, updatedAtMs = 1_000_000L)
+        for (i in 0..11) {
+            buffer.record(
+                baseRow.copy(
+                    livePrice = 100.0 + i,
+                    updatedAtMs = 1_000_000L + i * 60_000L
+                )
+            )
+        }
+        val history10 = buffer.history("SOLUSDT", "15m")
+        val extHistory12 = buffer.extendedHistory("SOLUSDT", "15m")
+        val t0Row = extHistory12.last()
+        val matchedSummary = listOf("Struct >= 80,0", "Stage == \"EARLY BULL\"")
+
+        val recordedEvent = recorder.recordSnapshotEvent(
+            rule = quotedRule,
+            action = RecordEventAction(tag = "A_PLUS_LONG", includeHistoryScans = 10),
+            historySnapshots = history10,
+            matchedConditionsSummary = matchedSummary,
+            extendedHistorySnapshots = extHistory12,
+            persistImmediately = false
+        )!!
+
+        val outcome = recorder.registerOutcomeTag(
+            rule = quotedRule,
+            action = TagEventAction(tag = "A_PLUS_LONG", trackOutcomeMinutes = 30),
+            currentRow = t0Row,
+            extendedHistorySnapshots = extHistory12,
+            matchedConditionsSummary = matchedSummary,
+            persistImmediately = false
+        )!!
+
+        // Append 2 post-trigger scans (t+1, t+2)
+        val post1 = t0Row.copy(livePrice = 112.5, updatedAtMs = t0Row.updatedAtMs + 60_000L)
+        val post2 = t0Row.copy(livePrice = 114.0, updatedAtMs = t0Row.updatedAtMs + 120_000L)
+        recorder.onScanBatch(listOf(post1), forcePersist = false)
+        recorder.onScanBatch(listOf(post2), forcePersist = true)
+
+        // Unknown ID returns null
+        assertNull(recorder.exportSingleOutcomeCsv("missing_id"))
+
+        val singleCsv = recorder.exportSingleOutcomeCsv(outcome.id)!!
+        val rows = parseRfc4180Csv(singleCsv)
+        // Header + 12 pre/trigger (t-11..t0) + 2 post-trigger (t+1..t+2) = 15 rows
+        assertEquals(15, rows.size)
+
+        val headers = rows[0]
+        val colIdx = headers.withIndex().associate { (i, name) -> name to i }
+        assertEquals(headers.size, rows[1].size)
+        assertEquals(RuleEventRecorder.SINGLE_OUTCOME_CSV_SCHEMA_VERSION, rows[1][colIdx.getValue("exportSchemaVersion")])
+
+        // First row is t-11 (PRE_TRIGGER), unresolved blanks handled safely
+        val firstRow = rows[1]
+        assertEquals(outcome.id, firstRow[colIdx.getValue("outcomeId")])
+        assertEquals("Bull, \"Breakout\" Rule", firstRow[colIdx.getValue("ruleName")])
+        assertEquals("Struct >= 80,0 | Stage == \"EARLY BULL\"", firstRow[colIdx.getValue("matchedConditionsSummary")])
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_RECORDED_EVENT, firstRow[colIdx.getValue("historySource")])
+        assertEquals(recordedEvent.id, firstRow[colIdx.getValue("matchedEventId")])
+        assertEquals("t-11", firstRow[colIdx.getValue("scanLabel")])
+        assertEquals("-11", firstRow[colIdx.getValue("scanOffset")])
+        assertEquals("PRE_TRIGGER", firstRow[colIdx.getValue("scanPhase")])
+        assertEquals("false", firstRow[colIdx.getValue("isResolved")])
+        assertEquals("", firstRow[colIdx.getValue("resolvedPrice")])
+        assertEquals("", firstRow[colIdx.getValue("forwardReturnPct")])
+        assertEquals("", firstRow[colIdx.getValue("resolvedAtMs")])
+        assertEquals("", firstRow[colIdx.getValue("pendingStage")])
+
+        // Row 12 (index 12) is t0 (TRIGGER)
+        val triggerRow = rows[12]
+        assertEquals("t0", triggerRow[colIdx.getValue("scanLabel")])
+        assertEquals("0", triggerRow[colIdx.getValue("scanOffset")])
+        assertEquals("TRIGGER", triggerRow[colIdx.getValue("scanPhase")])
+        assertEquals("111", triggerRow[colIdx.getValue("livePrice")])
+
+        // Rows 13..14 are t+1, t+2 (POST_TRIGGER)
+        val postRow1 = rows[13]
+        assertEquals("t+1", postRow1[colIdx.getValue("scanLabel")])
+        assertEquals("1", postRow1[colIdx.getValue("scanOffset")])
+        assertEquals("POST_TRIGGER", postRow1[colIdx.getValue("scanPhase")])
+        assertEquals("112.5", postRow1[colIdx.getValue("livePrice")])
+
+        val postRow2 = rows[14]
+        assertEquals("t+2", postRow2[colIdx.getValue("scanLabel")])
+        assertEquals("2", postRow2[colIdx.getValue("scanOffset")])
+        assertEquals("POST_TRIGGER", postRow2[colIdx.getValue("scanPhase")])
+        assertEquals("114", postRow2[colIdx.getValue("livePrice")])
+
+        // Bulk scanner_outcomes_v2 CSV remains strictly 30 columns and 1 outcome row
+        val bulkRows = parseRfc4180Csv(recorder.exportOutcomesCsv())
+        assertEquals(2, bulkRows.size)
+        assertEquals(30, bulkRows[0].size)
+        assertEquals("scanner_outcomes_v2", bulkRows[1][29])
+    }
+
+    @Test
+    fun resolveOutcomeTrajectory_andSingleCsv_fallbackCleanlyWhenRecordedEventMissing() {
+        val eventsFile = File(tempFolder.root, "fallback_single_outcome.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        val neutralRule = RuleStore.defaultPresets().first { it.id == "preset_oi_squeeze_flip" }
+        val row = sampleRow(symbol = "XRPUSDT", timeframe = "5m", livePrice = 0.55, updatedAtMs = 2_000_000L)
+        val outcome = recorder.registerOutcomeTag(
+            rule = neutralRule,
+            action = TagEventAction(tag = "OI_SQUEEZE_FLIP", trackOutcomeMinutes = 15),
+            currentRow = row,
+            persistImmediately = false
+        )!!
+        val post = row.copy(livePrice = 0.57, updatedAtMs = 2_060_000L)
+        recorder.onScanBatch(listOf(post), forcePersist = true)
+
+        // No RecordedRuleEvent exists for this outcome -> falls back cleanly to triggerFeatures (t0) + postTriggerPoints
+        val trajectory = recorder.resolveOutcomeTrajectory(outcome.id)!!
+        assertNull(trajectory.matchedEventId)
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_TRIGGER_FALLBACK, trajectory.historySource)
+        assertEquals(1, trajectory.preTriggerPoints.size)
+        assertEquals(1, trajectory.postTriggerPoints.size)
+        assertEquals(0, trajectory.triggerIndex)
+        assertEquals(listOf("t0", "t+1"), trajectory.steps.map { it.scanLabel })
+
+        val csvRows = parseRfc4180Csv(recorder.exportSingleOutcomeCsv(outcome.id)!!)
+        assertEquals(3, csvRows.size)
+        val colIdx = csvRows[0].withIndex().associate { (i, name) -> name to i }
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_TRIGGER_FALLBACK, csvRows[1][colIdx.getValue("historySource")])
+        assertEquals("", csvRows[1][colIdx.getValue("matchedEventId")])
+        assertEquals("", csvRows[1][colIdx.getValue("expectedSide")])
+        assertEquals("t0", csvRows[1][colIdx.getValue("scanLabel")])
+        assertEquals("TRIGGER", csvRows[1][colIdx.getValue("scanPhase")])
+        assertEquals("t+1", csvRows[2][colIdx.getValue("scanLabel")])
+        assertEquals("POST_TRIGGER", csvRows[2][colIdx.getValue("scanPhase")])
+    }
+
+    @Test
+    fun resolveOutcomeTrajectory_deduplicatesAndBackfillsSparsePreHistoryWithinWindow() {
+        val baseRow = sampleRow(symbol = "BARDUSDT", timeframe = "5m", livePrice = 1.0, updatedAtMs = 10_000_000L)
+
+        // Prior rule event on the exact same (symbol, timeframe) captured scans at t-4..t-2 relative to main trigger
+        val earlierPts = (0..2).map { idx ->
+            RecordedScanPoint.fromRow(
+                baseRow.copy(
+                    livePrice = 1.0 + idx * 0.01,
+                    updatedAtMs = 10_000_000L + idx * 60_000L
+                )
+            )
+        }
+        val staleOutOfWindowPt = RecordedScanPoint.fromRow(
+            baseRow.copy(livePrice = 0.5, updatedAtMs = 10_000_000L - 40 * 60_000L)
+        )
+        val otherTimeframePt = RecordedScanPoint.fromRow(
+            baseRow.copy(timeframe = "15m", livePrice = 9.9, updatedAtMs = 10_000_000L + 150_000L)
+        )
+        val neighborEvent = RecordedRuleEvent(
+            id = "evt_neighbor",
+            ruleId = "other_rule",
+            ruleName = "Earlier Rule",
+            tag = "EARLY_TAG",
+            symbol = "BARDUSDT",
+            timeframe = "5m",
+            triggeredAtMs = earlierPts.last().timestampMs,
+            priorHistoryPoints = listOf(staleOutOfWindowPt),
+            historyPoints = earlierPts,
+            postTriggerPoints = listOf(
+                RecordedScanPoint.fromRow(
+                    baseRow.copy(livePrice = 1.03, updatedAtMs = 10_000_000L + 3 * 60_000L)
+                )
+            )
+        )
+        val otherTfEvent = RecordedRuleEvent(
+            id = "evt_other_tf",
+            ruleId = "other_rule",
+            ruleName = "Other TF Rule",
+            tag = "OTHER_TF",
+            symbol = "BARDUSDT",
+            timeframe = "15m",
+            triggeredAtMs = otherTimeframePt.timestampMs,
+            historyPoints = listOf(otherTimeframePt)
+        )
+
+        // Matched rule event only has t-1 and t0 (with an overlapping timestamp between prior & history)
+        val tMinus1 = RecordedScanPoint.fromRow(
+            baseRow.copy(livePrice = 1.04, updatedAtMs = 10_000_000L + 4 * 60_000L)
+        )
+        val t0Row = baseRow.copy(livePrice = 1.05, updatedAtMs = 10_000_000L + 5 * 60_000L)
+        val t0Pt = RecordedScanPoint.fromRow(t0Row)
+        val matchedEvent = RecordedRuleEvent(
+            id = "evt_main",
+            ruleId = "preset_oi_squeeze_flip",
+            ruleName = "OI Squeeze Flip",
+            tag = "OI_SQUEEZE_FLIP",
+            symbol = "BARDUSDT",
+            timeframe = "5m",
+            triggeredAtMs = t0Row.updatedAtMs,
+            priorHistoryPoints = listOf(tMinus1),
+            historyPoints = listOf(tMinus1, t0Pt), // intentional overlap on tMinus1
+            postTriggerPoints = listOf(
+                RecordedScanPoint.fromRow(
+                    baseRow.copy(livePrice = 1.06, updatedAtMs = 10_000_000L + 6 * 60_000L)
+                )
+            )
+        )
+
+        val outcome = TrackedOutcomeEvent(
+            id = "out_bard",
+            ruleId = "preset_oi_squeeze_flip",
+            ruleName = "OI Squeeze Flip",
+            tag = "OI_SQUEEZE_FLIP",
+            symbol = "BARDUSDT",
+            timeframe = "5m",
+            triggeredAtMs = t0Row.updatedAtMs,
+            entryPrice = t0Row.livePrice,
+            trackOutcomeMinutes = 15,
+            targetAtMs = t0Row.updatedAtMs + 15 * 60_000L,
+            triggerFeatures = t0Pt
+        )
+
+        val trajectory = RuleEventRecorder.resolveOutcomeTrajectory(
+            outcome = outcome,
+            recordedEvents = listOf(neighborEvent, otherTfEvent, matchedEvent)
+        )
+        assertEquals("evt_main", trajectory.matchedEventId)
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_RECORDED_EVENT, trajectory.historySource)
+        // 4 backfilled contiguous scans (1.00, 1.01, 1.02, 1.03) + deduplicated t-1 (1.04) + t0 (1.05) = 6 pre/trigger
+        assertEquals(listOf(1.0, 1.01, 1.02, 1.03, 1.04, 1.05), trajectory.preTriggerPoints.map { it.livePrice })
+        assertEquals(listOf(1.06), trajectory.postTriggerPoints.map { it.livePrice })
+        assertEquals(5, trajectory.triggerIndex)
+        assertEquals(listOf("t-5", "t-4", "t-3", "t-2", "t-1", "t0", "t+1"), trajectory.steps.map { it.scanLabel })
     }
 }

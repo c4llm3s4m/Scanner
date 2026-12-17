@@ -13,6 +13,7 @@ import com.siam.perpradarscanner.data.rule.RuleStore
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.OutputStream
+import java.lang.ref.WeakReference
 import java.net.URI
 
 /**
@@ -46,19 +47,9 @@ class TelemetryProvider : ContentProvider() {
 
         val code = uriMatcher.match(uri)
         val (mimeType, payload) = when (code) {
-            CODE_RULES -> {
-                val rules = RuleStore(appContext).rules.value
-                MIME_TYPE_JSON to RuleJson.encodeRules(rules).toByteArray(Charsets.UTF_8)
-            }
-            CODE_OUTCOMES -> {
-                val csv = RuleEventRecorder(appContext, readOnly = true).exportOutcomesCsv()
-                MIME_TYPE_CSV to csv.toByteArray(Charsets.UTF_8)
-            }
-            CODE_BOT_TRADES -> {
-                MIME_TYPE_CSV to PaperBotEngine.readClosedPositionsCsvPayload(
-                    File(appContext.filesDir, PaperBotEngine.FILE_NAME)
-                )
-            }
+            CODE_RULES -> MIME_TYPE_JSON to readRulesJsonPayload(File(appContext.filesDir, RuleStore.FILE_NAME))
+            CODE_OUTCOMES -> MIME_TYPE_CSV to readOutcomesCsvPayload(File(appContext.filesDir, RuleEventRecorder.FILE_NAME))
+            CODE_BOT_TRADES -> MIME_TYPE_CSV to readClosedPositionsCsvPayload(File(appContext.filesDir, PaperBotEngine.FILE_NAME))
             else -> throw FileNotFoundException("Unknown telemetry URI: $uri")
         }
 
@@ -147,18 +138,69 @@ class TelemetryProvider : ContentProvider() {
         internal fun getTypeForUriString(uriString: String): String? =
             resolveRoute(uriString)?.mimeType
 
+        private val liveRegistryLock = Any()
+        private var liveRuleStoreRef: WeakReference<RuleStore>? = null
+        private var liveRecorderRef: WeakReference<RuleEventRecorder>? = null
+        private var livePaperBotRef: WeakReference<PaperBotEngine>? = null
+
+        internal fun registerLiveInstances(
+            ruleStore: RuleStore,
+            ruleEventRecorder: RuleEventRecorder,
+            paperBotEngine: PaperBotEngine
+        ) {
+            synchronized(liveRegistryLock) {
+                liveRuleStoreRef = WeakReference(ruleStore)
+                liveRecorderRef = WeakReference(ruleEventRecorder)
+                livePaperBotRef = WeakReference(paperBotEngine)
+            }
+        }
+
+        internal fun unregisterLiveInstances(
+            ruleStore: RuleStore,
+            ruleEventRecorder: RuleEventRecorder,
+            paperBotEngine: PaperBotEngine
+        ) {
+            synchronized(liveRegistryLock) {
+                if (liveRuleStoreRef?.get() === ruleStore) {
+                    liveRuleStoreRef = null
+                }
+                if (liveRecorderRef?.get() === ruleEventRecorder) {
+                    liveRecorderRef = null
+                }
+                if (livePaperBotRef?.get() === paperBotEngine) {
+                    livePaperBotRef = null
+                }
+            }
+        }
+
+        private fun matchesStorageFile(liveFile: File, targetFile: File): Boolean =
+            runCatching { liveFile.canonicalFile == targetFile.canonicalFile }
+                .getOrElse { liveFile.absoluteFile == targetFile.absoluteFile }
+
         internal fun readRulesJsonPayload(rulesFile: File): ByteArray {
-            val rules = RuleStore(rulesFile).rules.value
+            val liveStore = synchronized(liveRegistryLock) { liveRuleStoreRef?.get() }
+                ?.takeIf { matchesStorageFile(it.storageFile, rulesFile) }
+            val rules = liveStore?.rules?.value ?: RuleStore(rulesFile).rules.value
             return RuleJson.encodeRules(rules).toByteArray(Charsets.UTF_8)
         }
 
         internal fun readOutcomesCsvPayload(eventsFile: File): ByteArray {
-            val csv = RuleEventRecorder(eventsFile, readOnly = true).exportOutcomesCsv()
+            val liveRecorder = synchronized(liveRegistryLock) { liveRecorderRef?.get() }
+                ?.takeIf { matchesStorageFile(it.storageFile, eventsFile) }
+            val csv = liveRecorder?.exportOutcomesCsv()
+                ?: RuleEventRecorder.exportOutcomesCsvFromFile(eventsFile)
             return csv.toByteArray(Charsets.UTF_8)
         }
 
-        internal fun readClosedPositionsCsvPayload(positionsFile: File): ByteArray =
-            PaperBotEngine.readClosedPositionsCsvPayload(positionsFile)
+        internal fun readClosedPositionsCsvPayload(positionsFile: File): ByteArray {
+            val liveBot = synchronized(liveRegistryLock) { livePaperBotRef?.get() }
+                ?.takeIf { matchesStorageFile(it.storageFile, positionsFile) }
+            return if (liveBot != null) {
+                liveBot.exportClosedPositionsCsv().toByteArray(Charsets.UTF_8)
+            } else {
+                PaperBotEngine.readClosedPositionsCsvPayload(positionsFile)
+            }
+        }
 
         internal fun writePayloadToOutputStream(payload: ByteArray, outputStream: OutputStream) {
             outputStream.write(payload)

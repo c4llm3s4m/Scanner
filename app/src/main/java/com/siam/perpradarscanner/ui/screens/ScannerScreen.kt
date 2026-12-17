@@ -29,6 +29,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -72,19 +75,27 @@ fun ScannerScreen(
     val tableHorizontalScroll = rememberScrollState()
     val context = LocalContext.current
 
+    var pendingBgScanEnable by remember { mutableStateOf(false) }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { _ -> }
+    ) { _ ->
+        if (pendingBgScanEnable) {
+            pendingBgScanEnable = false
+            viewModel.setBgScanEnabled(true)
+        }
+    }
 
-    fun ensureNotificationPermissionIfNeeded() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
+    fun hasNotificationPermission(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+
+    fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
 
@@ -144,8 +155,12 @@ fun ScannerScreen(
                     },
                     onToggleCleanSignalsOnly = viewModel::toggleCleanSignalsOnly,
                     onToggleBgScan = {
-                        if (!state.bgScanEnabled) ensureNotificationPermissionIfNeeded()
-                        viewModel.toggleBgScanEnabled()
+                        if (!state.bgScanEnabled && !hasNotificationPermission()) {
+                            pendingBgScanEnable = true
+                            ensureNotificationPermissionIfNeeded()
+                        } else {
+                            viewModel.toggleBgScanEnabled()
+                        }
                     },
                     onOpenRuleHarvesterSheet = viewModel::openRuleHarvesterSheet,
                     onScanNow = viewModel::triggerScanNow
@@ -298,6 +313,7 @@ fun ScannerScreen(
             onDeleteRule = viewModel::deleteRule,
             onResetDefaults = viewModel::resetDefaultRules,
             onExportCsv = viewModel::exportRuleOutcomesCsv,
+            onExportOutcomeCsv = viewModel::exportSingleOutcomeCsv,
             onExportBotTradesCsv = viewModel::exportPaperBotTradesCsv,
             onExportBotLedgerJsonl = viewModel::exportPaperBotLedgerJsonl,
             onClosePosition = viewModel::closePaperPosition,

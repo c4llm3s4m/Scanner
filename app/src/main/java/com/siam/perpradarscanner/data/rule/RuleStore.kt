@@ -8,7 +8,7 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
-class RuleStore(private val storageFile: File) {
+class RuleStore(internal val storageFile: File) {
 
     constructor(context: Context) : this(File(context.filesDir, FILE_NAME))
 

@@ -142,7 +142,7 @@ private data class PaperBotArchive(
 )
 
 class PaperBotEngine(
-    private val storageFile: File,
+    internal val storageFile: File,
     private val exchangeInfoCache: ExchangeInfoCache = ExchangeInfoCache(),
     private val readOnly: Boolean = false
 ) {

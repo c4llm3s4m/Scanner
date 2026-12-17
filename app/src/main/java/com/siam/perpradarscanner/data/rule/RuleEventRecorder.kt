@@ -3,14 +3,18 @@ package com.siam.perpradarscanner.data.rule
 import android.content.Context
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.WarningFlag
+import kotlin.math.abs
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -230,6 +234,28 @@ data class RuleEvaluationTrace(
     val marketContext: MarketContextSnapshot? = null
 )
 
+data class OutcomeScanStep(
+    val scanLabel: String,
+    val scanOffset: Int,
+    val scanPhase: String,
+    val point: RecordedScanPoint
+)
+
+data class OutcomeTrajectory(
+    val outcomeId: String,
+    val matchedEventId: String?,
+    val historySource: String,
+    val preTriggerPoints: List<RecordedScanPoint>,
+    val postTriggerPoints: List<RecordedScanPoint>,
+    val steps: List<OutcomeScanStep>
+) {
+    val allPoints: List<RecordedScanPoint>
+        get() = steps.map { it.point }
+
+    val triggerIndex: Int
+        get() = (preTriggerPoints.size - 1).coerceAtLeast(0)
+}
+
 @Serializable
 private data class RuleEventsArchive(
     val recordedEvents: List<RecordedRuleEvent> = emptyList(),
@@ -237,8 +263,13 @@ private data class RuleEventsArchive(
     val evaluationTraces: List<RuleEvaluationTrace> = emptyList()
 )
 
+@Serializable
+private data class TrackedOutcomesOnlyArchive(
+    val trackedOutcomes: List<TrackedOutcomeEvent> = emptyList()
+)
+
 class RuleEventRecorder(
-    private val storageFile: File,
+    internal val storageFile: File,
     private val readOnly: Boolean = false
 ) {
 
@@ -246,8 +277,16 @@ class RuleEventRecorder(
         this(File(context.filesDir, FILE_NAME), readOnly = readOnly)
 
     private val lock = Any()
+    private val persistLock = Any()
+    private var stateVersion = 0L
+    private var persistedVersion = 0L
     private val idCounter = AtomicLong(1L)
     private val pendingSymbolTargets = ConcurrentHashMap<String, Long>()
+
+    private data class PersistSnapshot(
+        val version: Long,
+        val archive: RuleEventsArchive
+    )
 
     private val _recordedEvents = MutableStateFlow<List<RecordedRuleEvent>>(emptyList())
     val recordedEvents: StateFlow<List<RecordedRuleEvent>> = _recordedEvents.asStateFlow()
@@ -262,31 +301,27 @@ class RuleEventRecorder(
         loadFromDisk()
     }
 
-    private fun loadFromDisk() = synchronized(lock) {
-        if (!storageFile.exists()) return@synchronized
-        val archive = runCatching {
-            val raw = storageFile.readText(Charsets.UTF_8)
-            if (raw.isBlank()) null else RuleJson.json.decodeFromString<RuleEventsArchive>(raw)
-        }.getOrNull() ?: return@synchronized
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun loadFromDisk() {
+        val repairSnapshot = synchronized(lock) {
+            if (!storageFile.exists() || storageFile.length() == 0L) return@synchronized null
+            val archive = runCatching {
+                storageFile.inputStream().buffered(STREAM_BUFFER_BYTES).use { input ->
+                    RuleJson.json.decodeFromStream<RuleEventsArchive>(input)
+                }
+            }.getOrNull() ?: return@synchronized null
 
-        val events = archive.recordedEvents.take(MAX_RECORDED_EVENTS)
-        var repaired = false
-        val outcomes = archive.trackedOutcomes.take(MAX_TRACKED_OUTCOMES).map { outcome ->
-            val inferredSide = inferExpectedSideFromText(tag = outcome.tag, ruleName = outcome.ruleName)
-            if (inferredSide != null && inferredSide != outcome.expectedSide) {
-                repaired = true
-                outcome.copy(expectedSide = inferredSide)
-            } else {
-                outcome
-            }
+            val events = archive.recordedEvents.take(MAX_RECORDED_EVENTS)
+            val (outcomes, repaired) = normalizeLoadedOutcomes(archive.trackedOutcomes)
+            val traces = archive.evaluationTraces.take(MAX_EVALUATION_TRACES)
+            _recordedEvents.value = events
+            _trackedOutcomes.value = outcomes
+            _evaluationTraces.value = traces
+            rebuildPendingIndex(outcomes)
+            if (!readOnly && repaired) captureSnapshotLocked() else null
         }
-        val traces = archive.evaluationTraces.take(MAX_EVALUATION_TRACES)
-        _recordedEvents.value = events
-        _trackedOutcomes.value = outcomes
-        _evaluationTraces.value = traces
-        rebuildPendingIndex(outcomes)
-        if (!readOnly && repaired) {
-            persistAtomically()
+        if (repairSnapshot != null) {
+            persistSnapshot(repairSnapshot)
         }
     }
 
@@ -319,49 +354,54 @@ class RuleEventRecorder(
         marketContext: MarketContextSnapshot? = null,
         triggerSource: String = "RECORD_ACTION",
         persistImmediately: Boolean = true
-    ): RecordedRuleEvent? = synchronized(lock) {
-        if (readOnly || historySnapshots.isEmpty()) return@synchronized null
-        val current = historySnapshots.last()
-        val scanLimit = action.includeHistoryScans.coerceAtLeast(1)
-        val points = historySnapshots
-            .takeLast(scanLimit)
-            .map { RecordedScanPoint.fromRow(it) }
-
-        val fullExtendedPoints = if (extendedHistorySnapshots.size > points.size) {
-            extendedHistorySnapshots
-                .takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
+    ): RecordedRuleEvent? {
+        var snapshotToPersist: PersistSnapshot? = null
+        val event = synchronized(lock) {
+            if (readOnly || historySnapshots.isEmpty()) return@synchronized null
+            val current = historySnapshots.last()
+            val scanLimit = action.includeHistoryScans.coerceAtLeast(1)
+            val points = historySnapshots
+                .takeLast(scanLimit)
                 .map { RecordedScanPoint.fromRow(it) }
-        } else {
-            points
-        }
-        val priorCount = (fullExtendedPoints.size - points.size).coerceAtLeast(0)
-        val priorPoints = if (priorCount > 0) fullExtendedPoints.take(priorCount) else emptyList()
-        val summary = buildTrajectoryContextSummary(fullExtendedPoints)
 
-        val triggeredAt = if (current.updatedAtMs > 0L) current.updatedAtMs else System.currentTimeMillis()
-        val event = RecordedRuleEvent(
-            id = "evt_${triggeredAt}_${idCounter.getAndIncrement()}",
-            ruleId = rule.id,
-            ruleName = rule.name,
-            tag = action.tag,
-            symbol = current.symbol,
-            timeframe = current.timeframe,
-            triggeredAtMs = triggeredAt,
-            matchedConditionsSummary = matchedConditionsSummary,
-            historyPoints = points,
-            priorHistoryPoints = priorPoints,
-            postTriggerPoints = emptyList(),
-            marketContext = marketContext,
-            preTriggerSummary = summary,
-            triggerSource = triggerSource
-        )
+            val fullExtendedPoints = if (extendedHistorySnapshots.size > points.size) {
+                extendedHistorySnapshots
+                    .takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
+                    .map { RecordedScanPoint.fromRow(it) }
+            } else {
+                points
+            }
+            val priorCount = (fullExtendedPoints.size - points.size).coerceAtLeast(0)
+            val priorPoints = if (priorCount > 0) fullExtendedPoints.take(priorCount) else emptyList()
+            val summary = buildTrajectoryContextSummary(fullExtendedPoints)
 
-        val updated = (listOf(event) + _recordedEvents.value).take(MAX_RECORDED_EVENTS)
-        _recordedEvents.value = updated
-        if (persistImmediately) {
-            persistAtomically()
+            val triggeredAt = if (current.updatedAtMs > 0L) current.updatedAtMs else System.currentTimeMillis()
+            val created = RecordedRuleEvent(
+                id = "evt_${triggeredAt}_${idCounter.getAndIncrement()}",
+                ruleId = rule.id,
+                ruleName = rule.name,
+                tag = action.tag,
+                symbol = current.symbol,
+                timeframe = current.timeframe,
+                triggeredAtMs = triggeredAt,
+                matchedConditionsSummary = matchedConditionsSummary,
+                historyPoints = points,
+                priorHistoryPoints = priorPoints,
+                postTriggerPoints = emptyList(),
+                marketContext = marketContext,
+                preTriggerSummary = summary,
+                triggerSource = triggerSource
+            )
+
+            val updated = (listOf(created) + _recordedEvents.value).take(MAX_RECORDED_EVENTS)
+            _recordedEvents.value = updated
+            if (persistImmediately) {
+                snapshotToPersist = captureSnapshotLocked()
+            }
+            created
         }
-        event
+        snapshotToPersist?.let { persistSnapshot(it) }
+        return event
     }
 
     fun registerOutcomeTag(
@@ -372,53 +412,58 @@ class RuleEventRecorder(
         marketContext: MarketContextSnapshot? = null,
         matchedConditionsSummary: List<String> = emptyList(),
         persistImmediately: Boolean = true
-    ): TrackedOutcomeEvent? = synchronized(lock) {
-        if (readOnly || currentRow.livePrice <= 0.0) return@synchronized null
-        val triggeredAt = if (currentRow.updatedAtMs > 0L) currentRow.updatedAtMs else System.currentTimeMillis()
-        val minutes = action.trackOutcomeMinutes.coerceAtLeast(1)
-        val targetAt = triggeredAt + minutes * 60_000L
+    ): TrackedOutcomeEvent? {
+        var snapshotToPersist: PersistSnapshot? = null
+        val tracked = synchronized(lock) {
+            if (readOnly || currentRow.livePrice <= 0.0) return@synchronized null
+            val triggeredAt = if (currentRow.updatedAtMs > 0L) currentRow.updatedAtMs else System.currentTimeMillis()
+            val minutes = action.trackOutcomeMinutes.coerceAtLeast(1)
+            val targetAt = triggeredAt + minutes * 60_000L
 
-        val snapshot = RecordedScanPoint.fromRow(currentRow)
-        val summaryPoints = if (extendedHistorySnapshots.isNotEmpty()) {
-            extendedHistorySnapshots
-                .takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
-                .map { RecordedScanPoint.fromRow(it) }
-        } else {
-            listOf(snapshot)
+            val snapshot = RecordedScanPoint.fromRow(currentRow)
+            val summaryPoints = if (extendedHistorySnapshots.isNotEmpty()) {
+                extendedHistorySnapshots
+                    .takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
+                    .map { RecordedScanPoint.fromRow(it) }
+            } else {
+                listOf(snapshot)
+            }
+            val preSummary = buildTrajectoryContextSummary(summaryPoints)
+
+            val created = TrackedOutcomeEvent(
+                id = "out_${triggeredAt}_${idCounter.getAndIncrement()}",
+                ruleId = rule.id,
+                ruleName = rule.name,
+                tag = action.tag,
+                symbol = currentRow.symbol,
+                timeframe = currentRow.timeframe,
+                triggeredAtMs = triggeredAt,
+                entryPrice = currentRow.livePrice,
+                trackOutcomeMinutes = minutes,
+                targetAtMs = targetAt,
+                triggerFeatures = snapshot,
+                expectedSide = inferExpectedSide(rule = rule, tag = action.tag),
+                flowRegime = snapshot.flowRegime,
+                matchedConditionsSummary = matchedConditionsSummary,
+                marketContext = marketContext,
+                preTriggerSummary = preSummary,
+                postTriggerPoints = emptyList(),
+                maxFavorableExcursionPct = 0.0,
+                maxAdverseExcursionPct = 0.0,
+                minObservedPrice = currentRow.livePrice,
+                maxObservedPrice = currentRow.livePrice
+            )
+
+            val updated = (listOf(created) + _trackedOutcomes.value).take(MAX_TRACKED_OUTCOMES)
+            _trackedOutcomes.value = updated
+            rebuildPendingIndex(updated)
+            if (persistImmediately) {
+                snapshotToPersist = captureSnapshotLocked()
+            }
+            created
         }
-        val preSummary = buildTrajectoryContextSummary(summaryPoints)
-
-        val tracked = TrackedOutcomeEvent(
-            id = "out_${triggeredAt}_${idCounter.getAndIncrement()}",
-            ruleId = rule.id,
-            ruleName = rule.name,
-            tag = action.tag,
-            symbol = currentRow.symbol,
-            timeframe = currentRow.timeframe,
-            triggeredAtMs = triggeredAt,
-            entryPrice = currentRow.livePrice,
-            trackOutcomeMinutes = minutes,
-            targetAtMs = targetAt,
-            triggerFeatures = snapshot,
-            expectedSide = inferExpectedSide(rule = rule, tag = action.tag),
-            flowRegime = snapshot.flowRegime,
-            matchedConditionsSummary = matchedConditionsSummary,
-            marketContext = marketContext,
-            preTriggerSummary = preSummary,
-            postTriggerPoints = emptyList(),
-            maxFavorableExcursionPct = 0.0,
-            maxAdverseExcursionPct = 0.0,
-            minObservedPrice = currentRow.livePrice,
-            maxObservedPrice = currentRow.livePrice
-        )
-
-        val updated = (listOf(tracked) + _trackedOutcomes.value).take(MAX_TRACKED_OUTCOMES)
-        _trackedOutcomes.value = updated
-        rebuildPendingIndex(updated)
-        if (persistImmediately) {
-            persistAtomically()
-        }
-        tracked
+        snapshotToPersist?.let { persistSnapshot(it) }
+        return tracked
     }
 
     fun recordEvaluationTrace(
@@ -427,28 +472,33 @@ class RuleEventRecorder(
         result: RuleMatchResult,
         marketContext: MarketContextSnapshot? = null,
         persistImmediately: Boolean = true
-    ): RuleEvaluationTrace? = synchronized(lock) {
-        if (readOnly || !result.matched) return@synchronized null
-        val evalAt = if (currentRow.updatedAtMs > 0L) currentRow.updatedAtMs else System.currentTimeMillis()
-        val trace = RuleEvaluationTrace(
-            id = "trc_${evalAt}_${idCounter.getAndIncrement()}",
-            ruleId = rule.id,
-            ruleName = rule.name,
-            symbol = currentRow.symbol,
-            timeframe = currentRow.timeframe,
-            evaluatedAtMs = evalAt,
-            outcome = if (result.suppressedByCooldown) "COOLDOWN_SUPPRESSED" else "TRIGGERED",
-            cooldownRemainingAfter = result.cooldownRemainingAfter,
-            matchedConditionsSummary = result.matchedConditionsSummary,
-            triggerPoint = RecordedScanPoint.fromRow(currentRow),
-            marketContext = marketContext
-        )
-        val updated = (listOf(trace) + _evaluationTraces.value).take(MAX_EVALUATION_TRACES)
-        _evaluationTraces.value = updated
-        if (persistImmediately) {
-            persistAtomically()
+    ): RuleEvaluationTrace? {
+        var snapshotToPersist: PersistSnapshot? = null
+        val trace = synchronized(lock) {
+            if (readOnly || !result.matched) return@synchronized null
+            val evalAt = if (currentRow.updatedAtMs > 0L) currentRow.updatedAtMs else System.currentTimeMillis()
+            val created = RuleEvaluationTrace(
+                id = "trc_${evalAt}_${idCounter.getAndIncrement()}",
+                ruleId = rule.id,
+                ruleName = rule.name,
+                symbol = currentRow.symbol,
+                timeframe = currentRow.timeframe,
+                evaluatedAtMs = evalAt,
+                outcome = if (result.suppressedByCooldown) "COOLDOWN_SUPPRESSED" else "TRIGGERED",
+                cooldownRemainingAfter = result.cooldownRemainingAfter,
+                matchedConditionsSummary = result.matchedConditionsSummary,
+                triggerPoint = RecordedScanPoint.fromRow(currentRow),
+                marketContext = marketContext
+            )
+            val updated = (listOf(created) + _evaluationTraces.value).take(MAX_EVALUATION_TRACES)
+            _evaluationTraces.value = updated
+            if (persistImmediately) {
+                snapshotToPersist = captureSnapshotLocked()
+            }
+            created
         }
-        trace
+        snapshotToPersist?.let { persistSnapshot(it) }
+        return trace
     }
 
     fun onScanBatch(
@@ -459,7 +509,8 @@ class RuleEventRecorder(
         if (readOnly) return 0
         if (rows.isEmpty()) {
             if (forcePersist) {
-                synchronized(lock) { persistAtomically() }
+                val snap = synchronized(lock) { captureSnapshotLocked() }
+                persistSnapshot(snap)
             }
             return 0
         }
@@ -469,8 +520,9 @@ class RuleEventRecorder(
             rowByKey[row.symbol to row.timeframe] = row
         }
 
-        return synchronized(lock) {
-            var updatedCount = 0
+        var snapshotToPersist: PersistSnapshot? = null
+        val updatedCount = synchronized(lock) {
+            var count = 0
 
             val currentEvents = _recordedEvents.value
             val updatedEvents = currentEvents.map { evt ->
@@ -480,7 +532,7 @@ class RuleEventRecorder(
                     val row = rowByKey[evt.symbol to evt.timeframe]
                     val lastPointTs = evt.postTriggerPoints.lastOrNull()?.timestampMs ?: evt.triggeredAtMs
                     if (row != null && row.updatedAtMs > lastPointTs) {
-                        updatedCount++
+                        count++
                         evt.copy(postTriggerPoints = evt.postTriggerPoints + RecordedScanPoint.fromRow(row))
                     } else {
                         evt
@@ -509,9 +561,9 @@ class RuleEventRecorder(
                             nextOutcome = nextOutcome.copy(
                                 postTriggerPoints = outcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
                             )
-                            updatedCount++
+                            count++
                         } else if (nextOutcome != outcome) {
-                            updatedCount++
+                            count++
                         }
                         nextOutcome
                     }
@@ -521,11 +573,13 @@ class RuleEventRecorder(
                 _trackedOutcomes.value = updatedOutcomes
             }
 
-            if (updatedCount > 0 || forcePersist) {
-                persistAtomically()
+            if (count > 0 || forcePersist) {
+                snapshotToPersist = captureSnapshotLocked()
             }
-            updatedCount
+            count
         }
+        snapshotToPersist?.let { persistSnapshot(it) }
+        return updatedCount
     }
 
     fun onLivePriceTick(
@@ -535,10 +589,11 @@ class RuleEventRecorder(
     ): Int {
         if (readOnly || livePrice <= 0.0 || !hasPendingOutcome(symbol)) return 0
 
-        return synchronized(lock) {
+        var snapshotToPersist: PersistSnapshot? = null
+        val resolvedCount = synchronized(lock) {
             if (!hasPendingOutcome(symbol)) return@synchronized 0
 
-            var resolvedCount = 0
+            var count = 0
             var anyExcursionChanged = false
             val updated = _trackedOutcomes.value.map { outcome ->
                 if (outcome.isResolved || outcome.symbol != symbol) {
@@ -549,7 +604,7 @@ class RuleEventRecorder(
                         anyExcursionChanged = true
                     }
                     if (nowMs >= withExcursion.targetAtMs) {
-                        resolvedCount++
+                        count++
                         val retPct = if (withExcursion.entryPrice > 0.0) {
                             ((livePrice - withExcursion.entryPrice) / withExcursion.entryPrice) * 100.0
                         } else {
@@ -567,62 +622,31 @@ class RuleEventRecorder(
                 }
             }
 
-            if (anyExcursionChanged || resolvedCount > 0) {
+            if (anyExcursionChanged || count > 0) {
                 _trackedOutcomes.value = updated
             }
-            if (resolvedCount > 0) {
+            if (count > 0) {
                 rebuildPendingIndex(updated)
-                persistAtomically()
+                snapshotToPersist = captureSnapshotLocked()
             }
-            resolvedCount
+            count
         }
+        snapshotToPersist?.let { persistSnapshot(it) }
+        return resolvedCount
     }
 
     fun exportOutcomesCsv(): String = synchronized(lock) {
-        val sb = StringBuilder()
-        sb.appendLine(
-            "id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes," +
-                "targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct," +
-                "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio," +
-                "volScale,change24hPct,confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct," +
-                "resolvedAtMs,exportSchemaVersion"
-        )
-        for (item in _trackedOutcomes.value) {
-            val f = item.triggerFeatures
-            val resolvedFlowRegime = item.flowRegime.ifBlank { f.flowRegime }
-            sb.append(csvCell(item.id)).append(',')
-            sb.append(csvCell(item.ruleId)).append(',')
-            sb.append(csvCell(item.ruleName)).append(',')
-            sb.append(csvCell(item.tag)).append(',')
-            sb.append(csvCell(item.symbol)).append(',')
-            sb.append(csvCell(item.timeframe)).append(',')
-            sb.append(item.triggeredAtMs).append(',')
-            sb.append(item.trackOutcomeMinutes).append(',')
-            sb.append(item.targetAtMs).append(',')
-            sb.append(item.isResolved).append(',')
-            sb.append(formatNum(item.entryPrice)).append(',')
-            sb.append(item.resolvedPrice?.let { formatNum(it) } ?: "").append(',')
-            sb.append(item.forwardReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "").append(',')
-            sb.append(f.struct).append(',')
-            sb.append(f.tact).append(',')
-            sb.append(f.inv).append(',')
-            sb.append(f.crowd).append(',')
-            sb.append(f.trade).append(',')
-            sb.append("%.4f".format(Locale.US, f.oiDeltaPct)).append(',')
-            sb.append("%.4f".format(Locale.US, f.oi20bPct)).append(',')
-            sb.append("%.4f".format(Locale.US, f.effortRatio)).append(',')
-            sb.append("%.4f".format(Locale.US, f.volScale)).append(',')
-            sb.append("%.4f".format(Locale.US, f.change24hPct)).append(',')
-            sb.append(csvCell(f.confirmedStage)).append(',')
-            sb.append(csvCell(f.oiRegime)).append(',')
-            sb.append(csvCell(resolvedFlowRegime)).append(',')
-            sb.append(csvCell(item.expectedSide ?: "")).append(',')
-            sb.append(item.effectiveReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "").append(',')
-            sb.append(item.resolvedAtMs?.toString() ?: "").append(',')
-            sb.append(OUTCOMES_CSV_SCHEMA_VERSION)
-            sb.appendLine()
-        }
-        sb.toString()
+        formatOutcomesCsv(_trackedOutcomes.value)
+    }
+
+    fun resolveOutcomeTrajectory(outcomeId: String): OutcomeTrajectory? = synchronized(lock) {
+        val outcome = _trackedOutcomes.value.firstOrNull { it.id == outcomeId } ?: return@synchronized null
+        resolveOutcomeTrajectory(outcome, _recordedEvents.value)
+    }
+
+    fun exportSingleOutcomeCsv(outcomeId: String): String? = synchronized(lock) {
+        val outcome = _trackedOutcomes.value.firstOrNull { it.id == outcomeId } ?: return@synchronized null
+        formatSingleOutcomeCsv(outcome, _recordedEvents.value)
     }
 
     fun exportTriggerPatternsJson(): String = synchronized(lock) {
@@ -686,74 +710,50 @@ class RuleEventRecorder(
         return inferExpectedSideFromText(tag = tag, ruleName = rule.name)
     }
 
-    private fun inferExpectedSideFromText(tag: String, ruleName: String): String? {
-        val combined = "$tag $ruleName".uppercase(Locale.US)
-        return when {
-            combined.contains("_LONG") || combined.contains(" LONG") -> PaperBotEngine.SIDE_LONG
-            combined.contains("_SHORT") || combined.contains(" SHORT") -> PaperBotEngine.SIDE_SHORT
-            combined.contains("A_PLUS") || combined.contains("BULL") -> PaperBotEngine.SIDE_LONG
-            combined.contains("FADE") || combined.contains("BEAR") -> PaperBotEngine.SIDE_SHORT
-            else -> null
-        }
-    }
+    private fun captureSnapshotLocked(): PersistSnapshot = PersistSnapshot(
+        version = ++stateVersion,
+        archive = RuleEventsArchive(
+            recordedEvents = _recordedEvents.value,
+            trackedOutcomes = _trackedOutcomes.value,
+            evaluationTraces = _evaluationTraces.value
+        )
+    )
 
-    private fun persistAtomically() {
+    @OptIn(ExperimentalSerializationApi::class)
+    private fun persistSnapshot(snapshot: PersistSnapshot) {
         if (readOnly) return
-        runCatching {
-            val parent = storageFile.parentFile
-            if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
-                throw IOException("Failed creating storage directory '${parent.absolutePath}'")
-            }
-            val payload = RuleJson.json.encodeToString(
-                RuleEventsArchive(
-                    recordedEvents = _recordedEvents.value,
-                    trackedOutcomes = _trackedOutcomes.value,
-                    evaluationTraces = _evaluationTraces.value
-                )
-            )
-            val payloadBytes = payload.toByteArray(Charsets.UTF_8)
-            val tmpFile = File(parent ?: File("."), "${storageFile.name}.tmp")
-            RandomAccessFile(tmpFile, "rw").use { raf ->
-                val channel = raf.channel
-                channel.truncate(0L)
-                channel.position(0L)
-                val buf = ByteBuffer.wrap(payloadBytes)
-                while (buf.hasRemaining()) {
-                    val written = channel.write(buf)
-                    if (written <= 0) {
-                        throw IOException("FileChannel wrote $written bytes while writing '${tmpFile.name}'")
-                    }
+        synchronized(persistLock) {
+            if (snapshot.version <= persistedVersion) return
+            runCatching {
+                val parent = storageFile.parentFile
+                if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.exists()) {
+                    throw IOException("Failed creating storage directory '${parent.absolutePath}'")
                 }
-                channel.force(true)
-            }
-            try {
-                Files.move(
-                    tmpFile.toPath(),
-                    storageFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    tmpFile.toPath(),
-                    storageFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
+                val tmpFile = File(parent ?: File("."), "${storageFile.name}.tmp")
+                FileOutputStream(tmpFile, false).use { fos ->
+                    val bos = BufferedOutputStream(fos, STREAM_BUFFER_BYTES)
+                    RuleJson.json.encodeToStream(snapshot.archive, bos)
+                    bos.flush()
+                    fos.fd.sync()
+                }
+                try {
+                    Files.move(
+                        tmpFile.toPath(),
+                        storageFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tmpFile.toPath(),
+                        storageFile.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+                persistedVersion = snapshot.version
             }
         }
     }
-
-    private fun csvCell(raw: String): String {
-        val needsQuotes = raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r')
-        return if (needsQuotes) {
-            "\"${raw.replace("\"", "\"\"")}\""
-        } else {
-            raw
-        }
-    }
-
-    private fun formatNum(value: Double): String =
-        "%.8f".format(Locale.US, value).trimEnd('0').trimEnd('.')
 
     companion object {
         const val FILE_NAME = "rule_events.json"
@@ -761,7 +761,392 @@ class RuleEventRecorder(
         const val MAX_TRACKED_OUTCOMES = 2500
         const val MAX_EVALUATION_TRACES = 500
         const val MAX_POST_TRIGGER_SCANS = 6
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
         const val OUTCOMES_CSV_SCHEMA_VERSION = "scanner_outcomes_v2"
+        const val SINGLE_OUTCOME_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v1"
+        const val HISTORY_SOURCE_RECORDED_EVENT = "RECORDED_EVENT"
+        const val HISTORY_SOURCE_TRIGGER_FALLBACK = "TRIGGER_ONLY_FALLBACK"
+        private const val EVENT_MATCH_TOLERANCE_MS = 2_000L
+        private const val SPARSE_PRE_BACKFILL_WINDOW_MS = 30 * 60_000L
+
+        private fun inferExpectedSideFromText(tag: String, ruleName: String): String? {
+            val combined = "$tag $ruleName".uppercase(Locale.US)
+            return when {
+                combined.contains("_LONG") || combined.contains(" LONG") -> PaperBotEngine.SIDE_LONG
+                combined.contains("_SHORT") || combined.contains(" SHORT") -> PaperBotEngine.SIDE_SHORT
+                combined.contains("A_PLUS") || combined.contains("BULL") -> PaperBotEngine.SIDE_LONG
+                combined.contains("FADE") || combined.contains("BEAR") -> PaperBotEngine.SIDE_SHORT
+                else -> null
+            }
+        }
+
+        private fun normalizeLoadedOutcomes(
+            rawOutcomes: List<TrackedOutcomeEvent>
+        ): Pair<List<TrackedOutcomeEvent>, Boolean> {
+            var repaired = false
+            val outcomes = rawOutcomes.take(MAX_TRACKED_OUTCOMES).map { outcome ->
+                val inferredSide = inferExpectedSideFromText(tag = outcome.tag, ruleName = outcome.ruleName)
+                if (inferredSide != null && inferredSide != outcome.expectedSide) {
+                    repaired = true
+                    outcome.copy(expectedSide = inferredSide)
+                } else {
+                    outcome
+                }
+            }
+            return outcomes to repaired
+        }
+
+        fun formatOutcomesCsv(outcomes: List<TrackedOutcomeEvent>): String {
+            val sb = StringBuilder()
+            sb.appendLine(
+                "id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes," +
+                    "targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct," +
+                    "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio," +
+                    "volScale,change24hPct,confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct," +
+                    "resolvedAtMs,exportSchemaVersion"
+            )
+            for (item in outcomes) {
+                val f = item.triggerFeatures
+                val resolvedFlowRegime = item.flowRegime.ifBlank { f.flowRegime }
+                sb.append(csvCell(item.id)).append(',')
+                sb.append(csvCell(item.ruleId)).append(',')
+                sb.append(csvCell(item.ruleName)).append(',')
+                sb.append(csvCell(item.tag)).append(',')
+                sb.append(csvCell(item.symbol)).append(',')
+                sb.append(csvCell(item.timeframe)).append(',')
+                sb.append(item.triggeredAtMs).append(',')
+                sb.append(item.trackOutcomeMinutes).append(',')
+                sb.append(item.targetAtMs).append(',')
+                sb.append(item.isResolved).append(',')
+                sb.append(formatNum(item.entryPrice)).append(',')
+                sb.append(item.resolvedPrice?.let { formatNum(it) } ?: "").append(',')
+                sb.append(item.forwardReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "").append(',')
+                sb.append(f.struct).append(',')
+                sb.append(f.tact).append(',')
+                sb.append(f.inv).append(',')
+                sb.append(f.crowd).append(',')
+                sb.append(f.trade).append(',')
+                sb.append("%.4f".format(Locale.US, f.oiDeltaPct)).append(',')
+                sb.append("%.4f".format(Locale.US, f.oi20bPct)).append(',')
+                sb.append("%.4f".format(Locale.US, f.effortRatio)).append(',')
+                sb.append("%.4f".format(Locale.US, f.volScale)).append(',')
+                sb.append("%.4f".format(Locale.US, f.change24hPct)).append(',')
+                sb.append(csvCell(f.confirmedStage)).append(',')
+                sb.append(csvCell(f.oiRegime)).append(',')
+                sb.append(csvCell(resolvedFlowRegime)).append(',')
+                sb.append(csvCell(item.expectedSide ?: "")).append(',')
+                sb.append(item.effectiveReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "").append(',')
+                sb.append(item.resolvedAtMs?.toString() ?: "").append(',')
+                sb.append(OUTCOMES_CSV_SCHEMA_VERSION)
+                sb.appendLine()
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Reads only `trackedOutcomes` from [storageFile] without deserializing `recordedEvents`
+         * or `evaluationTraces`, avoiding heavy memory spikes during ContentProvider fallback reads.
+         */
+        @OptIn(ExperimentalSerializationApi::class)
+        fun exportOutcomesCsvFromFile(storageFile: File): String {
+            if (!storageFile.exists() || storageFile.length() == 0L) return formatOutcomesCsv(emptyList())
+            val archive = runCatching {
+                storageFile.inputStream().buffered(STREAM_BUFFER_BYTES).use { input ->
+                    RuleJson.json.decodeFromStream<TrackedOutcomesOnlyArchive>(input)
+                }
+            }.getOrNull() ?: return formatOutcomesCsv(emptyList())
+            val (outcomes, _) = normalizeLoadedOutcomes(archive.trackedOutcomes)
+            return formatOutcomesCsv(outcomes)
+        }
+
+        fun resolveOutcomeTrajectory(
+            outcome: TrackedOutcomeEvent,
+            recordedEvents: List<RecordedRuleEvent> = emptyList()
+        ): OutcomeTrajectory {
+            val candidates = recordedEvents.filter {
+                it.ruleId == outcome.ruleId &&
+                    it.symbol == outcome.symbol &&
+                    it.timeframe == outcome.timeframe
+            }
+            val exactMatches = candidates.filter { it.triggeredAtMs == outcome.triggeredAtMs }
+            val matchedEvent = if (exactMatches.isNotEmpty()) {
+                exactMatches.maxWithOrNull(
+                    compareBy<RecordedRuleEvent>(
+                        { it.priorHistoryPoints.size + it.historyPoints.size },
+                        { if (it.triggerSource == "RECORD_ACTION") 1 else 0 }
+                    )
+                )
+            } else {
+                candidates
+                    .filter { abs(it.triggeredAtMs - outcome.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS }
+                    .minWithOrNull(
+                        compareBy<RecordedRuleEvent>(
+                            { abs(it.triggeredAtMs - outcome.triggeredAtMs) },
+                            { -(it.priorHistoryPoints.size + it.historyPoints.size) }
+                        )
+                    )
+            }
+
+            val dedupedPre = if (matchedEvent != null) {
+                val byTs = LinkedHashMap<Long, RecordedScanPoint>()
+                for (pt in matchedEvent.priorHistoryPoints) {
+                    byTs[pt.timestampMs] = pt
+                }
+                for (pt in matchedEvent.historyPoints) {
+                    byTs[pt.timestampMs] = pt
+                }
+                byTs.values.sortedBy { it.timestampMs }
+            } else {
+                emptyList()
+            }
+
+            val enrichedPre = if (
+                matchedEvent != null &&
+                dedupedPre.isNotEmpty() &&
+                dedupedPre.size < TelemetryHistoryBuffer.MAX_HISTORY_SCANS
+            ) {
+                val earliestTs = dedupedPre.first().timestampMs
+                val minWindowTs = (earliestTs - SPARSE_PRE_BACKFILL_WINDOW_MS).coerceAtLeast(0L)
+                val needed = TelemetryHistoryBuffer.MAX_HISTORY_SCANS - dedupedPre.size
+                val earlierByTs = LinkedHashMap<Long, RecordedScanPoint>()
+                for (evt in recordedEvents) {
+                    if (evt.id == matchedEvent.id ||
+                        evt.symbol != outcome.symbol ||
+                        evt.timeframe != outcome.timeframe
+                    ) {
+                        continue
+                    }
+                    for (pt in evt.priorHistoryPoints) {
+                        if (pt.timestampMs in minWindowTs until earliestTs) {
+                            earlierByTs[pt.timestampMs] = pt
+                        }
+                    }
+                    for (pt in evt.historyPoints) {
+                        if (pt.timestampMs in minWindowTs until earliestTs) {
+                            earlierByTs[pt.timestampMs] = pt
+                        }
+                    }
+                    for (pt in evt.postTriggerPoints) {
+                        if (pt.timestampMs in minWindowTs until earliestTs) {
+                            earlierByTs[pt.timestampMs] = pt
+                        }
+                    }
+                }
+                val backfill = earlierByTs.values
+                    .sortedBy { it.timestampMs }
+                    .takeLast(needed)
+                backfill + dedupedPre
+            } else {
+                dedupedPre
+            }
+
+            val hasRecordedPre = matchedEvent != null && enrichedPre.isNotEmpty()
+            val prePoints = if (hasRecordedPre) enrichedPre else listOf(outcome.triggerFeatures)
+            val historySource = if (hasRecordedPre) {
+                HISTORY_SOURCE_RECORDED_EVENT
+            } else {
+                HISTORY_SOURCE_TRIGGER_FALLBACK
+            }
+
+            val t0Ts = prePoints.last().timestampMs
+            val postByTs = LinkedHashMap<Long, RecordedScanPoint>()
+            for (pt in outcome.postTriggerPoints) {
+                if (pt.timestampMs > t0Ts) {
+                    postByTs[pt.timestampMs] = pt
+                }
+            }
+            if (matchedEvent != null) {
+                for (pt in matchedEvent.postTriggerPoints) {
+                    if (pt.timestampMs > t0Ts && pt.timestampMs !in postByTs) {
+                        postByTs[pt.timestampMs] = pt
+                    }
+                }
+            }
+            val postPoints = postByTs.values.sortedBy { it.timestampMs }
+
+            val steps = ArrayList<OutcomeScanStep>(prePoints.size + postPoints.size)
+            val triggerIdx = prePoints.lastIndex
+            for (i in prePoints.indices) {
+                val offset = i - triggerIdx
+                val label = if (offset == 0) "t0" else "t$offset"
+                val phase = if (offset == 0) "TRIGGER" else "PRE_TRIGGER"
+                steps.add(
+                    OutcomeScanStep(
+                        scanLabel = label,
+                        scanOffset = offset,
+                        scanPhase = phase,
+                        point = prePoints[i]
+                    )
+                )
+            }
+            for ((idx, pt) in postPoints.withIndex()) {
+                val offset = idx + 1
+                steps.add(
+                    OutcomeScanStep(
+                        scanLabel = "t+$offset",
+                        scanOffset = offset,
+                        scanPhase = "POST_TRIGGER",
+                        point = pt
+                    )
+                )
+            }
+
+            return OutcomeTrajectory(
+                outcomeId = outcome.id,
+                matchedEventId = matchedEvent?.id,
+                historySource = historySource,
+                preTriggerPoints = prePoints,
+                postTriggerPoints = postPoints,
+                steps = steps
+            )
+        }
+
+        fun formatSingleOutcomeCsv(
+            outcome: TrackedOutcomeEvent,
+            recordedEvents: List<RecordedRuleEvent> = emptyList()
+        ): String {
+            val trajectory = resolveOutcomeTrajectory(outcome, recordedEvents)
+            val matchedConditions = outcome.matchedConditionsSummary.joinToString(" | ")
+            val sb = StringBuilder()
+            sb.appendLine(
+                "outcomeId,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes," +
+                    "targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct," +
+                    "expectedSide,directionalReturnPct,resolvedAtMs," +
+                    "maxFavorableExcursionPct,maxAdverseExcursionPct,minObservedPrice,maxObservedPrice," +
+                    "historySource,matchedEventId,matchedConditionsSummary," +
+                    "scanLabel,scanOffset,scanPhase,timestampMs,livePrice," +
+                    "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio,volScale,change24hPct," +
+                    "confirmedStage,oiRegime,flowRegime,bearSubStage,pendingStage,pendingCount,warningFlags," +
+                    "isChoppy,isDeadMarket,isHighIntensity,isCleanBull,isCleanBear," +
+                    "isAPlusLong,isAPlusShort,isNearEarlyBull,isLeveragedStandoff," +
+                    "smpeRatio,smpeRegime,smpeDominance,longAccountPct,shortAccountPct," +
+                    "longCapitalDeltaPct,shortCapitalDeltaPct,deltaPct,priceDeltaPct,priceDelta20Pct," +
+                    "oiRegime20,oiPercentile50,fundingRatePct,markIndexBasisPct,leverageScore," +
+                    "globalLsRatio,crowdingSide,flowEfficiency,directionalEfficiency,effSlope,volSlope," +
+                    "persistenceCount,currentRegimeAgeBars,convictionBullPct,consensusState,intentState," +
+                    "invVsFlowBias,tradeabilityTier,totalConfidence,rawStruct,rawTact,flowScore," +
+                    "rawIntensityYardstick,latestRawMovePct,intensityRatio,quoteVolume24h,activeCandleOpen," +
+                    "exitClassification,exportSchemaVersion"
+            )
+            for (step in trajectory.steps) {
+                val p = step.point
+                sb.append(csvCell(outcome.id)).append(',')
+                sb.append(csvCell(outcome.ruleId)).append(',')
+                sb.append(csvCell(outcome.ruleName)).append(',')
+                sb.append(csvCell(outcome.tag)).append(',')
+                sb.append(csvCell(outcome.symbol)).append(',')
+                sb.append(csvCell(outcome.timeframe)).append(',')
+                sb.append(outcome.triggeredAtMs).append(',')
+                sb.append(outcome.trackOutcomeMinutes).append(',')
+                sb.append(outcome.targetAtMs).append(',')
+                sb.append(outcome.isResolved).append(',')
+                sb.append(formatNum(outcome.entryPrice)).append(',')
+                sb.append(outcome.resolvedPrice?.let { formatNum(it) } ?: "").append(',')
+                sb.append(formatFixed4(outcome.forwardReturnPct)).append(',')
+                sb.append(csvCell(outcome.expectedSide ?: "")).append(',')
+                sb.append(formatFixed4(outcome.effectiveReturnPct)).append(',')
+                sb.append(outcome.resolvedAtMs?.toString() ?: "").append(',')
+                sb.append(formatFixed4(outcome.maxFavorableExcursionPct)).append(',')
+                sb.append(formatFixed4(outcome.maxAdverseExcursionPct)).append(',')
+                sb.append(outcome.minObservedPrice?.let { formatNum(it) } ?: "").append(',')
+                sb.append(outcome.maxObservedPrice?.let { formatNum(it) } ?: "").append(',')
+                sb.append(csvCell(trajectory.historySource)).append(',')
+                sb.append(csvCell(trajectory.matchedEventId ?: "")).append(',')
+                sb.append(csvCell(matchedConditions)).append(',')
+                sb.append(csvCell(step.scanLabel)).append(',')
+                sb.append(step.scanOffset).append(',')
+                sb.append(csvCell(step.scanPhase)).append(',')
+                sb.append(p.timestampMs).append(',')
+                sb.append(formatNum(p.livePrice)).append(',')
+                sb.append(p.struct).append(',')
+                sb.append(p.tact).append(',')
+                sb.append(p.inv).append(',')
+                sb.append(p.crowd).append(',')
+                sb.append(p.trade).append(',')
+                sb.append(formatFixed4(p.oiDeltaPct)).append(',')
+                sb.append(formatFixed4(p.oi20bPct)).append(',')
+                sb.append(formatFixed4(p.effortRatio)).append(',')
+                sb.append(formatFixed4(p.volScale)).append(',')
+                sb.append(formatFixed4(p.change24hPct)).append(',')
+                sb.append(csvCell(p.confirmedStage)).append(',')
+                sb.append(csvCell(p.oiRegime)).append(',')
+                sb.append(csvCell(p.flowRegime)).append(',')
+                sb.append(csvCell(p.bearSubStage)).append(',')
+                sb.append(csvCell(p.pendingStage ?: "")).append(',')
+                sb.append(p.pendingCount).append(',')
+                sb.append(csvCell(p.warningFlags.joinToString("|"))).append(',')
+                sb.append(p.isChoppy).append(',')
+                sb.append(p.isDeadMarket).append(',')
+                sb.append(p.isHighIntensity).append(',')
+                sb.append(p.isCleanBull).append(',')
+                sb.append(p.isCleanBear).append(',')
+                sb.append(p.isAPlusLong).append(',')
+                sb.append(p.isAPlusShort).append(',')
+                sb.append(p.isNearEarlyBull).append(',')
+                sb.append(p.isLeveragedStandoff).append(',')
+                sb.append(formatFixed4(p.smpeRatio)).append(',')
+                sb.append(csvCell(p.smpeRegime)).append(',')
+                sb.append(csvCell(p.smpeDominance)).append(',')
+                sb.append(formatFixed4(p.longAccountPct)).append(',')
+                sb.append(formatFixed4(p.shortAccountPct)).append(',')
+                sb.append(formatFixed4(p.longCapitalDeltaPct)).append(',')
+                sb.append(formatFixed4(p.shortCapitalDeltaPct)).append(',')
+                sb.append(formatFixed4(p.deltaPct)).append(',')
+                sb.append(formatFixed4(p.priceDeltaPct)).append(',')
+                sb.append(formatFixed4(p.priceDelta20Pct)).append(',')
+                sb.append(csvCell(p.oiRegime20)).append(',')
+                sb.append(formatFixed4(p.oiPercentile50)).append(',')
+                sb.append(formatFixed4(p.fundingRatePct)).append(',')
+                sb.append(formatFixed4(p.markIndexBasisPct)).append(',')
+                sb.append(p.leverageScore).append(',')
+                sb.append(formatFixed4(p.globalLsRatio)).append(',')
+                sb.append(csvCell(p.crowdingSide)).append(',')
+                sb.append(formatFixed4(p.flowEfficiency)).append(',')
+                sb.append(formatFixed4(p.directionalEfficiency)).append(',')
+                sb.append(formatFixed4(p.effSlope)).append(',')
+                sb.append(formatFixed4(p.volSlope)).append(',')
+                sb.append(p.persistenceCount).append(',')
+                sb.append(p.currentRegimeAgeBars).append(',')
+                sb.append(p.convictionBullPct).append(',')
+                sb.append(csvCell(p.consensusState)).append(',')
+                sb.append(csvCell(p.intentState)).append(',')
+                sb.append(csvCell(p.invVsFlowBias)).append(',')
+                sb.append(csvCell(p.tradeabilityTier)).append(',')
+                sb.append(p.totalConfidence).append(',')
+                sb.append(p.rawStruct).append(',')
+                sb.append(p.rawTact).append(',')
+                sb.append(p.flowScore).append(',')
+                sb.append(formatFixed4(p.rawIntensityYardstick)).append(',')
+                sb.append(formatFixed4(p.latestRawMovePct)).append(',')
+                sb.append(formatFixed4(p.intensityRatio)).append(',')
+                sb.append(formatNum(p.quoteVolume24h)).append(',')
+                sb.append(formatNum(p.activeCandleOpen)).append(',')
+                sb.append(csvCell(p.exitClassification)).append(',')
+                sb.append(SINGLE_OUTCOME_CSV_SCHEMA_VERSION)
+                sb.appendLine()
+            }
+            return sb.toString()
+        }
+
+        private fun csvCell(raw: String): String {
+            val needsQuotes = raw.contains(',') || raw.contains('"') || raw.contains('\n') || raw.contains('\r')
+            return if (needsQuotes) {
+                "\"${raw.replace("\"", "\"\"")}\""
+            } else {
+                raw
+            }
+        }
+
+        private fun formatNum(value: Double): String {
+            if (!value.isFinite()) return ""
+            if (value == 0.0) return "0"
+            return "%.8f".format(Locale.US, value).trimEnd('0').trimEnd('.').ifEmpty { "0" }
+        }
+
+        private fun formatFixed4(value: Double?): String {
+            if (value == null || !value.isFinite()) return ""
+            return "%.4f".format(Locale.US, value)
+        }
 
         fun buildTrajectoryContextSummary(points: List<RecordedScanPoint>): TrajectoryContextSummary? {
             if (points.isEmpty()) return null

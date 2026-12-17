@@ -85,6 +85,21 @@ class ScannerForegroundService : Service() {
         return START_STICKY
     }
 
+    override fun onTimeout(startId: Int) {
+        stopDueToSystemTimeout()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopDueToSystemTimeout()
+    }
+
+    private fun stopDueToSystemTimeout() {
+        ScannerPreferences(applicationContext).setBgScanEnabled(false)
+        _isRunning.value = false
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
     override fun onDestroy() {
         _isRunning.value = false
         super.onDestroy()

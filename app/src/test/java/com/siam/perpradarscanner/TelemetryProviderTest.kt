@@ -348,4 +348,105 @@ class TelemetryProviderTest {
         assertTrue(lines[1].contains(",1,0.3750,0.0000,8.7000,375.0000,10.8750,,paperbot_net_v2,"))
         assertTrue(lines[1].endsWith(",1000000,DISTRIBUTION,LONG EXIT,ABSORPTION,paperbot_cfg_v2,paperbot_trades_v2"))
     }
+
+    @Test
+    fun registerLiveInstances_reusesInMemoryStateAndFallsBackToDiskAfterUnregister() {
+        val rulesFile = File(tempFolder.root, RuleStore.FILE_NAME)
+        val eventsFile = File(tempFolder.root, RuleEventRecorder.FILE_NAME)
+        val positionsFile = File(tempFolder.root, PaperBotEngine.FILE_NAME)
+
+        val ruleStore = RuleStore(rulesFile)
+        val recorder = RuleEventRecorder(eventsFile)
+        val paperBot = PaperBotEngine(positionsFile)
+
+        val rule = TelemetryRule(
+            id = "live_reuse_rule",
+            name = "Live Reuse Rule",
+            enabled = true,
+            conditions = ConditionGroup(
+                all = listOf(
+                    EnumCondition(field = EnumField.CONFIRMED_STAGE, op = EnumOp.EQ, value = "DISTRIBUTION")
+                )
+            ),
+            actions = listOf(
+                PaperBotAction(side = "SHORT", maxLeverage = 3, stopLossPct = 2.0, takeProfitPct = 3.0),
+                TagEventAction(tag = "LIVE_REUSE_TAG", trackOutcomeMinutes = 15)
+            )
+        )
+        ruleStore.upsertRule(rule)
+
+        val entryMs = 5_000_000L
+        val row = ScannerRowState(
+            symbol = "BTCUSDT",
+            timeframe = "5m",
+            livePrice = 60_000.0,
+            activeCandleOpen = 59_800.0,
+            priceChange24hPct = 4.2,
+            quoteVolume24h = 1_500_000_000.0,
+            isPinned = false,
+            card3 = Card3SmpeState(capitalRatio = 1.1),
+            card6 = Card6OiFlowRegimeState(activeRegime = "LONG EXIT", oiDeltaPercent = -0.4),
+            card7 = Card7OrderFlowRegimeState(activeRegime = "ABSORPTION", deltaPct = -5.0),
+            card8 = Card8FlowConsensusState(
+                structuralDirectionScore = 35,
+                tacticalDirectionScore = 30,
+                inventoryScore = 38,
+                crowdingRiskScore = 60,
+                tradeabilityScore = 45,
+                tradeabilityTier = "MODERATE",
+                campaignStage = "DISTRIBUTION"
+            ),
+            valtState = ValtVolatilityState(volScaleFactor = 1.1, isDeadMarket = false),
+            confirmedStage = "DISTRIBUTION",
+            confirmedBearSubStage = BearSubStage.NONE,
+            pendingStage = null,
+            pendingBearSubStage = null,
+            pendingCount = 0,
+            warningFlags = emptyList(),
+            isChoppy = false,
+            cleanBullChecklist = CleanGateChecklist(isClean = false),
+            cleanBearChecklist = CleanGateChecklist(isClean = false),
+            isAPlusLongSignal = false,
+            isAPlusShortSignal = false,
+            isNearEarlyBull = false,
+            updatedAtMs = entryMs
+        )
+
+        // Register outcome without persisting immediately so disk is behind memory
+        val outcome = recorder.registerOutcomeTag(
+            rule = rule,
+            action = TagEventAction(tag = "LIVE_REUSE_TAG", trackOutcomeMinutes = 15),
+            currentRow = row,
+            persistImmediately = false
+        )
+        assertNotNull(outcome)
+        assertNotNull(paperBot.openPosition(rule, rule.actions[0] as PaperBotAction, row))
+        assertEquals(1, paperBot.onLivePriceTick("BTCUSDT", 58_200.0, nowMs = entryMs + 60_000L))
+
+        TelemetryProvider.registerLiveInstances(ruleStore, recorder, paperBot)
+        try {
+            // Live in-memory outcomes CSV includes the un-persisted outcome
+            val liveOutcomesCsv = String(TelemetryProvider.readOutcomesCsvPayload(eventsFile), Charsets.UTF_8)
+            assertTrue(liveOutcomesCsv.contains("LIVE_REUSE_TAG"))
+
+            val liveRulesJson = String(TelemetryProvider.readRulesJsonPayload(rulesFile), Charsets.UTF_8)
+            assertTrue(liveRulesJson.contains("live_reuse_rule"))
+
+            val liveBotCsv = String(TelemetryProvider.readClosedPositionsCsvPayload(positionsFile), Charsets.UTF_8)
+            assertTrue(liveBotCsv.contains("BTCUSDT"))
+            assertTrue(liveBotCsv.contains("TAKE_PROFIT"))
+
+            // Isolated different file still uses disk path cleanly without colliding with registered live instances
+            val otherEventsFile = File(tempFolder.root, "other_events.json")
+            val otherCsv = String(TelemetryProvider.readOutcomesCsvPayload(otherEventsFile), Charsets.UTF_8)
+            assertEquals(1, otherCsv.trimEnd().lines().size)
+        } finally {
+            TelemetryProvider.unregisterLiveInstances(ruleStore, recorder, paperBot)
+        }
+
+        // Persist events and verify fallback disk path produces identical outcomes CSV
+        recorder.onScanBatch(listOf(row), forcePersist = true)
+        val diskOutcomesCsv = String(TelemetryProvider.readOutcomesCsvPayload(eventsFile), Charsets.UTF_8)
+        assertEquals(recorder.exportOutcomesCsv(), diskOutcomesCsv)
+    }
 }
