@@ -2,6 +2,8 @@ package com.siam.perpradarscanner.ui.components
 
 import android.content.Intent
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Share
@@ -66,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +86,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.rule.AlertAction
+import com.siam.perpradarscanner.data.rule.BulkTrajectoryExportResult
 import com.siam.perpradarscanner.data.rule.BooleanCondition
 import com.siam.perpradarscanner.data.rule.BooleanOp
 import com.siam.perpradarscanner.data.rule.CompilerBackendMode
@@ -119,6 +124,12 @@ import com.siam.perpradarscanner.ui.theme.GreenPositive
 import com.siam.perpradarscanner.ui.theme.LightText
 import com.siam.perpradarscanner.ui.theme.MutedText
 import com.siam.perpradarscanner.ui.theme.TabularStyle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.BufferedWriter
+import java.io.OutputStream
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -152,6 +163,12 @@ fun RuleHarvesterSheet(
         trackedOutcomes.firstOrNull { it.id == id }?.let {
             RuleEventRecorder.formatSingleOutcomeCsv(it, recordedEvents)
         }
+    },
+    onExportBulkTrajectoriesCsvToStream: (OutputStream) -> BulkTrajectoryExportResult = { stream ->
+        val writer = BufferedWriter(OutputStreamWriter(stream, Charsets.UTF_8))
+        val res = RuleEventRecorder.writeBulkTrajectoriesCsv(writer, trackedOutcomes, recordedEvents)
+        writer.flush()
+        res
     },
     onExportBotTradesCsv: () -> String,
     onExportBotLedgerJsonl: () -> String,
@@ -346,6 +363,7 @@ fun RuleHarvesterSheet(
                     },
                     onExportCsv = onExportCsv,
                     onExportOutcomeCsv = onExportOutcomeCsv,
+                    onExportBulkTrajectoriesCsvToStream = onExportBulkTrajectoriesCsvToStream,
                     modifier = Modifier.weight(1f, fill = false)
                 )
 
@@ -1312,11 +1330,43 @@ private fun OutcomesTabContent(
     onToggleExpand: (String) -> Unit,
     onExportCsv: () -> String,
     onExportOutcomeCsv: (String) -> String?,
+    onExportBulkTrajectoriesCsvToStream: (OutputStream) -> BulkTrajectoryExportResult,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
+    var isSavingTrajectoryCsv by remember { mutableStateOf(false) }
+    val saveTrajectoriesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/csv")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        isSavingTrajectoryCsv = true
+        coroutineScope.launch(Dispatchers.IO) {
+            val exportResult = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { stream ->
+                    onExportBulkTrajectoriesCsvToStream(stream)
+                } ?: error("Unable to open selected CSV destination.")
+            }
+            withContext(Dispatchers.Main) {
+                isSavingTrajectoryCsv = false
+                exportResult.onSuccess { stats ->
+                    Toast.makeText(
+                        context,
+                        "Saved ${stats.outcomeCount} outcomes (${stats.rowCount} scan rows) as trajectory CSV v2",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        "Trajectory CSV export failed: ${err.message ?: "I/O error"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
 
     val totalCount = outcomes.size
     val resolvedList = remember(outcomes) { outcomes.filter { it.isResolved && it.effectiveReturnPct != null } }
@@ -1457,6 +1507,45 @@ private fun OutcomesTabContent(
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
                                 text = "Share CSV",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                if (!isSavingTrajectoryCsv) {
+                                    saveTrajectoriesLauncher.launch(
+                                        "perpradar_trajectories_v2_${System.currentTimeMillis()}.csv"
+                                    )
+                                }
+                            },
+                            enabled = !isSavingTrajectoryCsv,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, EmeraldBull.copy(alpha = 0.7f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = DebugPanelBg,
+                                contentColor = EmeraldBull
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            if (isSavingTrajectoryCsv) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = EmeraldBull
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = "Save Trajectory CSV v2",
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isSavingTrajectoryCsv) "Saving..." else "Save Trajectories",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold
                             )

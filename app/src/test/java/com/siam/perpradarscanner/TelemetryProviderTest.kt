@@ -54,6 +54,10 @@ class TelemetryProviderTest {
             "text/csv",
             TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/bot_trades")
         )
+        assertEquals(
+            "text/csv",
+            TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/trajectories")
+        )
 
         assertEquals(
             TelemetryProvider.TelemetryRoute.RULES,
@@ -66,6 +70,10 @@ class TelemetryProviderTest {
         assertEquals(
             TelemetryProvider.TelemetryRoute.BOT_TRADES,
             TelemetryProvider.resolveRoute(TelemetryProvider.BOT_TRADES_URI_STRING)
+        )
+        assertEquals(
+            TelemetryProvider.TelemetryRoute.TRAJECTORIES,
+            TelemetryProvider.resolveRoute(TelemetryProvider.TRAJECTORIES_URI_STRING)
         )
 
         assertNull(TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/unknown"))
@@ -429,6 +437,14 @@ class TelemetryProviderTest {
             val liveOutcomesCsv = String(TelemetryProvider.readOutcomesCsvPayload(eventsFile), Charsets.UTF_8)
             assertTrue(liveOutcomesCsv.contains("LIVE_REUSE_TAG"))
 
+            val liveTrajectoriesOut = ByteArrayOutputStream()
+            val liveTrajStats = TelemetryProvider.writeTrajectoriesCsvToStream(eventsFile, liveTrajectoriesOut)
+            val liveTrajCsv = liveTrajectoriesOut.toString(Charsets.UTF_8.name())
+            assertEquals(1, liveTrajStats.outcomeCount)
+            assertEquals(1, liveTrajStats.rowCount)
+            assertTrue(liveTrajCsv.contains("LIVE_REUSE_TAG"))
+            assertTrue(liveTrajCsv.contains(RuleEventRecorder.BULK_TRAJECTORY_CSV_SCHEMA_VERSION))
+
             val liveRulesJson = String(TelemetryProvider.readRulesJsonPayload(rulesFile), Charsets.UTF_8)
             assertTrue(liveRulesJson.contains("live_reuse_rule"))
 
@@ -444,9 +460,15 @@ class TelemetryProviderTest {
             TelemetryProvider.unregisterLiveInstances(ruleStore, recorder, paperBot)
         }
 
-        // Persist events and verify fallback disk path produces identical outcomes CSV
+        // Persist events and verify fallback disk path produces identical outcomes & trajectories CSV
         recorder.onScanBatch(listOf(row), forcePersist = true)
         val diskOutcomesCsv = String(TelemetryProvider.readOutcomesCsvPayload(eventsFile), Charsets.UTF_8)
         assertEquals(recorder.exportOutcomesCsv(), diskOutcomesCsv)
+
+        val diskTrajOut = ByteArrayOutputStream()
+        TelemetryProvider.writeTrajectoriesCsvToStream(eventsFile, diskTrajOut)
+        val memTrajOut = ByteArrayOutputStream()
+        recorder.streamBulkTrajectoriesCsv(memTrajOut)
+        assertEquals(memTrajOut.toString(Charsets.UTF_8.name()), diskTrajOut.toString(Charsets.UTF_8.name()))
     }
 }

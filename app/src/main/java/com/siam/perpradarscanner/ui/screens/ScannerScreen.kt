@@ -314,6 +314,7 @@ fun ScannerScreen(
             onResetDefaults = viewModel::resetDefaultRules,
             onExportCsv = viewModel::exportRuleOutcomesCsv,
             onExportOutcomeCsv = viewModel::exportSingleOutcomeCsv,
+            onExportBulkTrajectoriesCsvToStream = viewModel::exportBulkTrajectoriesCsvToStream,
             onExportBotTradesCsv = viewModel::exportPaperBotTradesCsv,
             onExportBotLedgerJsonl = viewModel::exportPaperBotLedgerJsonl,
             onClosePosition = viewModel::closePaperPosition,

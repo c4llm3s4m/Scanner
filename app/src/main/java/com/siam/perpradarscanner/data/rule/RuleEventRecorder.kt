@@ -12,9 +12,13 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import java.io.BufferedOutputStream
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
+import java.io.OutputStreamWriter
+import java.io.Writer
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -183,7 +187,10 @@ data class RecordedRuleEvent(
     val marketContext: MarketContextSnapshot? = null,
     val preTriggerSummary: TrajectoryContextSummary? = null,
     val triggerSource: String = "RECORD_ACTION",
-    val maxPostTriggerScans: Int? = null
+    val maxPostTriggerScans: Int? = null,
+    val requestedPreTriggerScans: Int? = null,
+    val preHistoryTrimmed: Boolean = false,
+    val postHistoryTrimmed: Boolean = false
 )
 
 @Serializable
@@ -216,7 +223,8 @@ data class TrackedOutcomeEvent(
     val mfeAtMs: Long? = null,
     val maeAtMs: Long? = null,
     val ruleSnapshotJson: String? = null,
-    val maxPostTriggerScans: Int? = null
+    val maxPostTriggerScans: Int? = null,
+    val postHistoryTrimmed: Boolean = false
 ) {
     val effectiveReturnPct: Double?
         get() = forwardReturnPct?.let {
@@ -261,6 +269,11 @@ data class OutcomeTrajectory(
         get() = (preTriggerPoints.size - 1).coerceAtLeast(0)
 }
 
+data class BulkTrajectoryExportResult(
+    val outcomeCount: Int,
+    val rowCount: Int
+)
+
 @Serializable
 private data class RuleEventsArchive(
     val recordedEvents: List<RecordedRuleEvent> = emptyList(),
@@ -270,6 +283,12 @@ private data class RuleEventsArchive(
 
 @Serializable
 private data class TrackedOutcomesOnlyArchive(
+    val trackedOutcomes: List<TrackedOutcomeEvent> = emptyList()
+)
+
+@Serializable
+private data class BulkTrajectoriesOnlyArchive(
+    val recordedEvents: List<RecordedRuleEvent> = emptyList(),
     val trackedOutcomes: List<TrackedOutcomeEvent> = emptyList()
 )
 
@@ -406,7 +425,8 @@ class RuleEventRecorder(
                 marketContext = marketContext,
                 preTriggerSummary = summary,
                 triggerSource = triggerSource,
-                maxPostTriggerScans = resolvedMaxPost
+                maxPostTriggerScans = resolvedMaxPost,
+                requestedPreTriggerScans = requestedPreScans
             )
 
             val updated = (listOf(created) + _recordedEvents.value).take(MAX_RECORDED_EVENTS)
@@ -712,6 +732,20 @@ class RuleEventRecorder(
         formatSingleOutcomeCsv(outcome, _recordedEvents.value)
     }
 
+    fun streamBulkTrajectoriesCsv(outputStream: OutputStream): BulkTrajectoryExportResult {
+        val (outcomes, events) = synchronized(lock) {
+            _trackedOutcomes.value to _recordedEvents.value
+        }
+        val writer = BufferedWriter(OutputStreamWriter(outputStream, Charsets.UTF_8), STREAM_BUFFER_BYTES)
+        val result = writeBulkTrajectoriesCsv(
+            writer = writer,
+            outcomes = outcomes,
+            recordedEvents = events
+        )
+        writer.flush()
+        return result
+    }
+
     fun exportTriggerPatternsJson(): String = synchronized(lock) {
         RuleJson.json.encodeToString(
             RuleEventsArchive(
@@ -809,7 +843,11 @@ class RuleEventRecorder(
                 excess -= drop
             }
             if (nextPrior !== evt.priorHistoryPoints || nextHist !== evt.historyPoints) {
-                events[idx] = evt.copy(priorHistoryPoints = nextPrior, historyPoints = nextHist)
+                events[idx] = evt.copy(
+                    priorHistoryPoints = nextPrior,
+                    historyPoints = nextHist,
+                    preHistoryTrimmed = true
+                )
             }
         }
 
@@ -821,7 +859,10 @@ class RuleEventRecorder(
                 val out = outcomes[idx]
                 if (out.postTriggerPoints.isNotEmpty()) {
                     val drop = minOf(excess, out.postTriggerPoints.size)
-                    outcomes[idx] = out.copy(postTriggerPoints = out.postTriggerPoints.drop(drop))
+                    outcomes[idx] = out.copy(
+                        postTriggerPoints = out.postTriggerPoints.drop(drop),
+                        postHistoryTrimmed = true
+                    )
                     excess -= drop
                 }
             }
@@ -834,7 +875,10 @@ class RuleEventRecorder(
                 val evt = events[idx]
                 if (evt.postTriggerPoints.isNotEmpty()) {
                     val drop = minOf(excess, evt.postTriggerPoints.size)
-                    events[idx] = evt.copy(postTriggerPoints = evt.postTriggerPoints.drop(drop))
+                    events[idx] = evt.copy(
+                        postTriggerPoints = evt.postTriggerPoints.drop(drop),
+                        postHistoryTrimmed = true
+                    )
                     excess -= drop
                 }
             }
@@ -909,10 +953,13 @@ class RuleEventRecorder(
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         const val OUTCOMES_CSV_SCHEMA_VERSION = "scanner_outcomes_v2"
         const val SINGLE_OUTCOME_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v1"
+        const val BULK_TRAJECTORY_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v2"
         const val HISTORY_SOURCE_RECORDED_EVENT = "RECORDED_EVENT"
         const val HISTORY_SOURCE_TRIGGER_FALLBACK = "TRIGGER_ONLY_FALLBACK"
         private const val EVENT_MATCH_TOLERANCE_MS = 2_000L
         private const val SPARSE_PRE_BACKFILL_WINDOW_MS = 30 * 60_000L
+        private const val BULK_TRIGGER_ONLY_OUTCOME_COLS = 27
+        private const val BULK_TRIGGER_ONLY_TAIL_COLS = 39
 
         private fun effectiveHorizonEndMs(outcome: TrackedOutcomeEvent): Long =
             if (outcome.isResolved && outcome.resolvedAtMs != null) {
@@ -1079,31 +1126,10 @@ class RuleEventRecorder(
 
         fun resolveOutcomeTrajectory(
             outcome: TrackedOutcomeEvent,
-            recordedEvents: List<RecordedRuleEvent> = emptyList()
+            recordedEvents: List<RecordedRuleEvent> = emptyList(),
+            allowNeighborBackfill: Boolean = true
         ): OutcomeTrajectory {
-            val candidates = recordedEvents.filter {
-                it.ruleId == outcome.ruleId &&
-                    it.symbol == outcome.symbol &&
-                    it.timeframe == outcome.timeframe
-            }
-            val exactMatches = candidates.filter { it.triggeredAtMs == outcome.triggeredAtMs }
-            val matchedEvent = if (exactMatches.isNotEmpty()) {
-                exactMatches.maxWithOrNull(
-                    compareBy<RecordedRuleEvent>(
-                        { it.priorHistoryPoints.size + it.historyPoints.size },
-                        { if (it.triggerSource == "RECORD_ACTION") 1 else 0 }
-                    )
-                )
-            } else {
-                candidates
-                    .filter { abs(it.triggeredAtMs - outcome.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS }
-                    .minWithOrNull(
-                        compareBy<RecordedRuleEvent>(
-                            { abs(it.triggeredAtMs - outcome.triggeredAtMs) },
-                            { -(it.priorHistoryPoints.size + it.historyPoints.size) }
-                        )
-                    )
-            }
+            val matchedEvent = matchRecordedEventForOutcome(outcome, recordedEvents)
 
             val dedupedPre = if (matchedEvent != null) {
                 val byTs = LinkedHashMap<Long, RecordedScanPoint>()
@@ -1119,6 +1145,7 @@ class RuleEventRecorder(
             }
 
             val enrichedPre = if (
+                allowNeighborBackfill &&
                 matchedEvent != null &&
                 dedupedPre.isNotEmpty() &&
                 dedupedPre.size < TelemetryHistoryBuffer.MAX_HISTORY_SCANS
@@ -1415,6 +1442,353 @@ class RuleEventRecorder(
                 sb.appendLine()
             }
             return sb.toString()
+        }
+
+        private fun matchRecordedEventForOutcome(
+            outcome: TrackedOutcomeEvent,
+            candidateEvents: List<RecordedRuleEvent>
+        ): RecordedRuleEvent? {
+            if (candidateEvents.isEmpty()) return null
+            val candidates = candidateEvents.filter {
+                it.ruleId == outcome.ruleId &&
+                    it.symbol == outcome.symbol &&
+                    it.timeframe == outcome.timeframe
+            }
+            if (candidates.isEmpty()) return null
+            val exactMatches = candidates.filter { it.triggeredAtMs == outcome.triggeredAtMs }
+            return if (exactMatches.isNotEmpty()) {
+                exactMatches.maxWithOrNull(
+                    compareBy<RecordedRuleEvent>(
+                        { it.priorHistoryPoints.size + it.historyPoints.size },
+                        { if (it.triggerSource == "RECORD_ACTION") 1 else 0 }
+                    )
+                )
+            } else {
+                candidates
+                    .filter { abs(it.triggeredAtMs - outcome.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS }
+                    .minWithOrNull(
+                        compareBy<RecordedRuleEvent>(
+                            { abs(it.triggeredAtMs - outcome.triggeredAtMs) },
+                            { -(it.priorHistoryPoints.size + it.historyPoints.size) }
+                        )
+                    )
+            }
+        }
+
+        @OptIn(ExperimentalSerializationApi::class)
+        fun streamBulkTrajectoriesCsvFromFile(
+            storageFile: File,
+            outputStream: OutputStream
+        ): BulkTrajectoryExportResult {
+            val writer = BufferedWriter(OutputStreamWriter(outputStream, Charsets.UTF_8), STREAM_BUFFER_BYTES)
+            val result = if (!storageFile.exists() || storageFile.length() == 0L) {
+                writeBulkTrajectoriesCsv(writer, emptyList(), emptyList())
+            } else {
+                val archive = runCatching {
+                    storageFile.inputStream().buffered(STREAM_BUFFER_BYTES).use { input ->
+                        RuleJson.json.decodeFromStream<BulkTrajectoriesOnlyArchive>(input)
+                    }
+                }.getOrNull()
+                if (archive == null) {
+                    writeBulkTrajectoriesCsv(writer, emptyList(), emptyList())
+                } else {
+                    val (outcomes, _) = normalizeLoadedOutcomes(archive.trackedOutcomes)
+                    val events = archive.recordedEvents.take(MAX_RECORDED_EVENTS)
+                    writeBulkTrajectoriesCsv(writer, outcomes, events)
+                }
+            }
+            writer.flush()
+            return result
+        }
+
+        fun writeBulkTrajectoriesCsv(
+            writer: Writer,
+            outcomes: List<TrackedOutcomeEvent>,
+            recordedEvents: List<RecordedRuleEvent> = emptyList()
+        ): BulkTrajectoryExportResult {
+            writer.append(
+                "outcomeId,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs," +
+                    "trackOutcomeMinutes,targetAtMs,isResolved,outcomeStatus," +
+                    "entryPrice,resolvedPrice,forwardReturnPct," +
+                    "expectedSide,directionalReturnPct,resolvedAtMs," +
+                    "maxFavorableExcursionPct,maxAdverseExcursionPct,mfeAtMs,maeAtMs,minutesToMfe,minutesToMae," +
+                    "minObservedPrice,maxObservedPrice," +
+                    "historySource,matchedEventId," +
+                    "requestedPreScans,actualPreScans,preCoverageStatus," +
+                    "requestedPostScans,actualPostScans,postCoverageStatus," +
+                    "matchedConditionsSummary," +
+                    "scanLabel,scanOffset,scanPhase,timestampMs,stepDeltaSec,livePrice," +
+                    "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio,volScale,change24hPct," +
+                    "confirmedStage,oiRegime,flowRegime,bearSubStage,pendingStage,pendingCount,warningFlags," +
+                    "isChoppy,isDeadMarket,isHighIntensity,isCleanBull,isCleanBear," +
+                    "isAPlusLong,isAPlusShort,isNearEarlyBull,isLeveragedStandoff," +
+                    "smpeRatio,smpeRegime,smpeDominance,longAccountPct,shortAccountPct," +
+                    "longCapitalDeltaPct,shortCapitalDeltaPct,deltaPct,priceDeltaPct,priceDelta20Pct," +
+                    "oiRegime20,oiPercentile50,fundingRatePct,markIndexBasisPct,leverageScore," +
+                    "globalLsRatio,crowdingSide,flowEfficiency,directionalEfficiency,effSlope,volSlope," +
+                    "persistenceCount,currentRegimeAgeBars,convictionBullPct,consensusState,intentState," +
+                    "invVsFlowBias,tradeabilityTier,totalConfidence,rawStruct,rawTact,flowScore," +
+                    "rawIntensityYardstick,latestRawMovePct,intensityRatio,quoteVolume24h,activeCandleOpen," +
+                    "exitClassification," +
+                    "preSummaryScanCount,preSummaryWindowMs,preSummaryPriceChangePct,preSummaryStructDelta," +
+                    "preSummaryTactDelta,preSummaryInvDelta,preSummaryCrowdDelta,preSummaryTradeDelta," +
+                    "preSummaryOiDeltaAccumPct,preSummaryVolScaleDelta,preSummaryStageTransitions," +
+                    "preSummaryMinTradeability,preSummaryMaxCrowding,preSummaryMaxEffortRatio," +
+                    "mktCapturedAtMs,mktUniverseSize,mktDeadMarketCount,mktChoppyCount," +
+                    "mktBullStageCount,mktBearStageCount,mktRotationStageCount," +
+                    "mktAPlusLongCount,mktAPlusShortCount,mktCleanBullCount,mktCleanBearCount," +
+                    "mktSqueezeRiskCount,mktLongTrapCount,mktLeveragedStandoffCount," +
+                    "mktMedianTradeability,mktMedianCrowding,mktMedianVolScale,mktMedianChange24hPct," +
+                    "mktBtcLivePrice,mktBtcConfirmedStage,mktBtcFlowRegime,mktBtcOiRegime," +
+                    "mktBtcChange24hPct,mktBtcFundingRatePct," +
+                    "ruleSnapshotJson,exportSchemaVersion\n"
+            )
+
+            val eventsByKey = HashMap<Triple<String, String, String>, MutableList<RecordedRuleEvent>>(recordedEvents.size)
+            for (evt in recordedEvents) {
+                eventsByKey
+                    .getOrPut(Triple(evt.ruleId, evt.symbol, evt.timeframe)) { ArrayList(2) }
+                    .add(evt)
+            }
+            val decodedRuleCache = HashMap<String, TelemetryRule?>()
+            val sb = StringBuilder(1024)
+            var totalRows = 0
+
+            for (outcome in outcomes) {
+                val keyEvents = eventsByKey[Triple(outcome.ruleId, outcome.symbol, outcome.timeframe)].orEmpty()
+                val matchedEvent = matchRecordedEventForOutcome(outcome, keyEvents)
+                val trajectory = resolveOutcomeTrajectory(
+                    outcome = outcome,
+                    recordedEvents = keyEvents,
+                    allowNeighborBackfill = false
+                )
+
+                val decodedRule = outcome.ruleSnapshotJson?.let { raw ->
+                    decodedRuleCache.getOrPut(raw) {
+                        runCatching { RuleJson.json.decodeFromString<TelemetryRule>(raw) }.getOrNull()
+                    }
+                }
+                val recAction = decodedRule?.actions?.filterIsInstance<RecordEventAction>()?.firstOrNull()
+                val tagAction = decodedRule?.actions?.filterIsInstance<TagEventAction>()?.firstOrNull()
+
+                val requestedPreScans: Int? = when {
+                    matchedEvent?.requestedPreTriggerScans != null -> matchedEvent.requestedPreTriggerScans
+                    decodedRule != null && recAction == null -> 0
+                    else -> null
+                }
+                val actualPreScans = (trajectory.preTriggerPoints.size - 1).coerceAtLeast(0)
+                val preTrimmed = matchedEvent?.preHistoryTrimmed == true
+                val preCoverageStatus = when {
+                    preTrimmed -> "MEMORY_TRIMMED"
+                    requestedPreScans == null -> "UNKNOWN_LEGACY"
+                    requestedPreScans == 0 && actualPreScans == 0 -> "INTENTIONALLY_OMITTED"
+                    actualPreScans >= requestedPreScans -> "COMPLETE"
+                    else -> "PARTIAL"
+                }
+
+                val requestedPostScans: Int? = outcome.maxPostTriggerScans
+                    ?: matchedEvent?.maxPostTriggerScans
+                    ?: recAction?.postTriggerScans
+                    ?: tagAction?.postTriggerScans
+                    ?: if (decodedRule != null) DEFAULT_POST_TRIGGER_SCANS else null
+                val actualPostScans = trajectory.postTriggerPoints.size
+                val postTrimmed = outcome.postHistoryTrimmed || matchedEvent?.postHistoryTrimmed == true
+                val postCoverageStatus = when {
+                    postTrimmed -> "MEMORY_TRIMMED"
+                    requestedPostScans == null -> "UNKNOWN_LEGACY"
+                    requestedPostScans == 0 && actualPostScans == 0 -> "INTENTIONALLY_OMITTED"
+                    !outcome.isResolved -> "INCOMPLETE_PENDING"
+                    actualPostScans >= requestedPostScans -> "COMPLETE"
+                    else -> "PARTIAL_MISSED_SCANS"
+                }
+
+                val outcomeStatus = if (outcome.isResolved) "RESOLVED" else "PENDING"
+                val matchedConditions = outcome.matchedConditionsSummary.joinToString(" | ")
+                val minutesToMfe = outcome.mfeAtMs?.let {
+                    ((it - outcome.triggeredAtMs).coerceAtLeast(0L)) / 60_000.0
+                }
+                val minutesToMae = outcome.maeAtMs?.let {
+                    ((it - outcome.triggeredAtMs).coerceAtLeast(0L)) / 60_000.0
+                }
+                val preSummary = outcome.preTriggerSummary
+                val mkt = outcome.marketContext
+
+                for (idx in trajectory.steps.indices) {
+                    val step = trajectory.steps[idx]
+                    val p = step.point
+                    val isTriggerRow = step.scanPhase == "TRIGGER"
+                    val stepDeltaSec: Double? = if (idx == 0) {
+                        null
+                    } else {
+                        ((p.timestampMs - trajectory.steps[idx - 1].point.timestampMs).coerceAtLeast(0L)) / 1000.0
+                    }
+
+                    sb.setLength(0)
+                    sb.append(csvCell(outcome.id)).append(',')
+                    sb.append(csvCell(outcome.ruleId)).append(',')
+                    sb.append(csvCell(outcome.ruleName)).append(',')
+                    sb.append(csvCell(outcome.tag)).append(',')
+                    sb.append(csvCell(outcome.symbol)).append(',')
+                    sb.append(csvCell(outcome.timeframe)).append(',')
+                    sb.append(outcome.triggeredAtMs).append(',')
+
+                    if (isTriggerRow) {
+                        sb.append(outcome.trackOutcomeMinutes).append(',')
+                        sb.append(outcome.targetAtMs).append(',')
+                        sb.append(outcome.isResolved).append(',')
+                        sb.append(outcomeStatus).append(',')
+                        sb.append(formatNum(outcome.entryPrice)).append(',')
+                        sb.append(outcome.resolvedPrice?.let { formatNum(it) } ?: "").append(',')
+                        sb.append(formatFixed4(outcome.forwardReturnPct)).append(',')
+                        sb.append(csvCell(outcome.expectedSide ?: "")).append(',')
+                        sb.append(formatFixed4(outcome.effectiveReturnPct)).append(',')
+                        sb.append(outcome.resolvedAtMs?.toString() ?: "").append(',')
+                        sb.append(formatFixed4(outcome.maxFavorableExcursionPct)).append(',')
+                        sb.append(formatFixed4(outcome.maxAdverseExcursionPct)).append(',')
+                        sb.append(outcome.mfeAtMs?.toString() ?: "").append(',')
+                        sb.append(outcome.maeAtMs?.toString() ?: "").append(',')
+                        sb.append(formatFixed4(minutesToMfe)).append(',')
+                        sb.append(formatFixed4(minutesToMae)).append(',')
+                        sb.append(outcome.minObservedPrice?.let { formatNum(it) } ?: "").append(',')
+                        sb.append(outcome.maxObservedPrice?.let { formatNum(it) } ?: "").append(',')
+                        sb.append(csvCell(trajectory.historySource)).append(',')
+                        sb.append(csvCell(trajectory.matchedEventId ?: "")).append(',')
+                        sb.append(requestedPreScans?.toString() ?: "").append(',')
+                        sb.append(actualPreScans).append(',')
+                        sb.append(preCoverageStatus).append(',')
+                        sb.append(requestedPostScans?.toString() ?: "").append(',')
+                        sb.append(actualPostScans).append(',')
+                        sb.append(postCoverageStatus).append(',')
+                        sb.append(csvCell(matchedConditions)).append(',')
+                    } else {
+                        repeat(BULK_TRIGGER_ONLY_OUTCOME_COLS) { sb.append(',') }
+                    }
+
+                    sb.append(csvCell(step.scanLabel)).append(',')
+                    sb.append(step.scanOffset).append(',')
+                    sb.append(csvCell(step.scanPhase)).append(',')
+                    sb.append(p.timestampMs).append(',')
+                    sb.append(stepDeltaSec?.let { formatNum(it) } ?: "").append(',')
+                    sb.append(formatNum(p.livePrice)).append(',')
+                    sb.append(p.struct).append(',')
+                    sb.append(p.tact).append(',')
+                    sb.append(p.inv).append(',')
+                    sb.append(p.crowd).append(',')
+                    sb.append(p.trade).append(',')
+                    sb.append(formatFixed4(p.oiDeltaPct)).append(',')
+                    sb.append(formatFixed4(p.oi20bPct)).append(',')
+                    sb.append(formatFixed4(p.effortRatio)).append(',')
+                    sb.append(formatFixed4(p.volScale)).append(',')
+                    sb.append(formatFixed4(p.change24hPct)).append(',')
+                    sb.append(csvCell(p.confirmedStage)).append(',')
+                    sb.append(csvCell(p.oiRegime)).append(',')
+                    sb.append(csvCell(p.flowRegime)).append(',')
+                    sb.append(csvCell(p.bearSubStage)).append(',')
+                    sb.append(csvCell(p.pendingStage ?: "")).append(',')
+                    sb.append(p.pendingCount).append(',')
+                    sb.append(csvCell(p.warningFlags.joinToString("|"))).append(',')
+                    sb.append(p.isChoppy).append(',')
+                    sb.append(p.isDeadMarket).append(',')
+                    sb.append(p.isHighIntensity).append(',')
+                    sb.append(p.isCleanBull).append(',')
+                    sb.append(p.isCleanBear).append(',')
+                    sb.append(p.isAPlusLong).append(',')
+                    sb.append(p.isAPlusShort).append(',')
+                    sb.append(p.isNearEarlyBull).append(',')
+                    sb.append(p.isLeveragedStandoff).append(',')
+                    sb.append(formatFixed4(p.smpeRatio)).append(',')
+                    sb.append(csvCell(p.smpeRegime)).append(',')
+                    sb.append(csvCell(p.smpeDominance)).append(',')
+                    sb.append(formatFixed4(p.longAccountPct)).append(',')
+                    sb.append(formatFixed4(p.shortAccountPct)).append(',')
+                    sb.append(formatFixed4(p.longCapitalDeltaPct)).append(',')
+                    sb.append(formatFixed4(p.shortCapitalDeltaPct)).append(',')
+                    sb.append(formatFixed4(p.deltaPct)).append(',')
+                    sb.append(formatFixed4(p.priceDeltaPct)).append(',')
+                    sb.append(formatFixed4(p.priceDelta20Pct)).append(',')
+                    sb.append(csvCell(p.oiRegime20)).append(',')
+                    sb.append(formatFixed4(p.oiPercentile50)).append(',')
+                    sb.append(formatFixed4(p.fundingRatePct)).append(',')
+                    sb.append(formatFixed4(p.markIndexBasisPct)).append(',')
+                    sb.append(p.leverageScore).append(',')
+                    sb.append(formatFixed4(p.globalLsRatio)).append(',')
+                    sb.append(csvCell(p.crowdingSide)).append(',')
+                    sb.append(formatFixed4(p.flowEfficiency)).append(',')
+                    sb.append(formatFixed4(p.directionalEfficiency)).append(',')
+                    sb.append(formatFixed4(p.effSlope)).append(',')
+                    sb.append(formatFixed4(p.volSlope)).append(',')
+                    sb.append(p.persistenceCount).append(',')
+                    sb.append(p.currentRegimeAgeBars).append(',')
+                    sb.append(p.convictionBullPct).append(',')
+                    sb.append(csvCell(p.consensusState)).append(',')
+                    sb.append(csvCell(p.intentState)).append(',')
+                    sb.append(csvCell(p.invVsFlowBias)).append(',')
+                    sb.append(csvCell(p.tradeabilityTier)).append(',')
+                    sb.append(p.totalConfidence).append(',')
+                    sb.append(p.rawStruct).append(',')
+                    sb.append(p.rawTact).append(',')
+                    sb.append(p.flowScore).append(',')
+                    sb.append(formatFixed4(p.rawIntensityYardstick)).append(',')
+                    sb.append(formatFixed4(p.latestRawMovePct)).append(',')
+                    sb.append(formatFixed4(p.intensityRatio)).append(',')
+                    sb.append(formatNum(p.quoteVolume24h)).append(',')
+                    sb.append(formatNum(p.activeCandleOpen)).append(',')
+                    sb.append(csvCell(p.exitClassification)).append(',')
+
+                    if (isTriggerRow) {
+                        sb.append(preSummary?.scanCount?.toString() ?: "").append(',')
+                        sb.append(preSummary?.windowDurationMs?.toString() ?: "").append(',')
+                        sb.append(formatFixed4(preSummary?.priceChangeOverWindowPct)).append(',')
+                        sb.append(preSummary?.structDelta?.toString() ?: "").append(',')
+                        sb.append(preSummary?.tactDelta?.toString() ?: "").append(',')
+                        sb.append(preSummary?.invDelta?.toString() ?: "").append(',')
+                        sb.append(preSummary?.crowdDelta?.toString() ?: "").append(',')
+                        sb.append(preSummary?.tradeDelta?.toString() ?: "").append(',')
+                        sb.append(formatFixed4(preSummary?.oiDeltaAccumPct)).append(',')
+                        sb.append(formatFixed4(preSummary?.volScaleDelta)).append(',')
+                        sb.append(preSummary?.stageTransitionCount?.toString() ?: "").append(',')
+                        sb.append(preSummary?.minTradeability?.toString() ?: "").append(',')
+                        sb.append(preSummary?.maxCrowding?.toString() ?: "").append(',')
+                        sb.append(formatFixed4(preSummary?.maxEffortRatio)).append(',')
+                        sb.append(mkt?.capturedAtMs?.toString() ?: "").append(',')
+                        sb.append(mkt?.universeSize?.toString() ?: "").append(',')
+                        sb.append(mkt?.deadMarketCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.choppyCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.bullStageCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.bearStageCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.rotationStageCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.aPlusLongCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.aPlusShortCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.cleanBullCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.cleanBearCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.squeezeRiskCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.longTrapCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.leveragedStandoffCount?.toString() ?: "").append(',')
+                        sb.append(mkt?.medianTradeability?.toString() ?: "").append(',')
+                        sb.append(mkt?.medianCrowding?.toString() ?: "").append(',')
+                        sb.append(formatFixed4(mkt?.medianVolScale)).append(',')
+                        sb.append(formatFixed4(mkt?.medianChange24hPct)).append(',')
+                        sb.append(mkt?.btcLivePrice?.let { formatNum(it) } ?: "").append(',')
+                        sb.append(csvCell(mkt?.btcConfirmedStage ?: "")).append(',')
+                        sb.append(csvCell(mkt?.btcFlowRegime ?: "")).append(',')
+                        sb.append(csvCell(mkt?.btcOiRegime ?: "")).append(',')
+                        sb.append(formatFixed4(mkt?.btcChange24hPct)).append(',')
+                        sb.append(formatFixed4(mkt?.btcFundingRatePct)).append(',')
+                        sb.append(csvCell(outcome.ruleSnapshotJson ?: "")).append(',')
+                    } else {
+                        repeat(BULK_TRIGGER_ONLY_TAIL_COLS) { sb.append(',') }
+                    }
+
+                    sb.append(BULK_TRAJECTORY_CSV_SCHEMA_VERSION).append('\n')
+                    writer.append(sb)
+                    totalRows++
+                }
+            }
+
+            return BulkTrajectoryExportResult(
+                outcomeCount = outcomes.size,
+                rowCount = totalRows
+            )
         }
 
         private fun csvCell(raw: String): String {

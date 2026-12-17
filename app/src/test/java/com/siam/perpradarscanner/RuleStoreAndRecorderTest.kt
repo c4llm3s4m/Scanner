@@ -1809,4 +1809,240 @@ class RuleStoreAndRecorderTest {
         assertTrue(finalEvents.any { it.id == evtMax25.id })
         assertTrue(finalOutcomes.first { it.id == postZeroOut.id }.isResolved)
     }
+
+    @Test
+    fun streamBulkTrajectoriesCsv_groupsByOutcomeId_writesT0OnlyMetadata_reportsCoverage_andHandlesLegacyRecords() {
+        val eventsFile = File(tempFolder.root, "bulk_trajectories_v2.json")
+        val recorder = RuleEventRecorder(eventsFile)
+        val buffer = TelemetryHistoryBuffer()
+        val baseTs = 80_000_000L
+
+        for (i in 0..4) {
+            buffer.record(
+                sampleRow(symbol = "ETHUSDT", timeframe = "5m", livePrice = 2000.0 + i * 10.0, updatedAtMs = baseTs + i * 60_000L)
+            )
+        }
+        val hist10 = buffer.history("ETHUSDT", "5m")
+        val ext5 = buffer.extendedHistory("ETHUSDT", "5m")
+        val t0Row = ext5.last()
+        val mktCtx = buffer.recordBatchMarketContext(listOf(t0Row))["5m"]!!
+
+        // 1) Outcome 1: pre=2, post=2, resolved -> COMPLETE / COMPLETE
+        val rule1 = RuleStore.defaultPresets()
+            .first { it.id == "preset_aplus_long_harvester" }
+            .copy(
+                id = "bulk_rule_1",
+                name = "Bulk, \"Complete\" Rule",
+                actions = listOf(
+                    RecordEventAction(tag = "A_PLUS_LONG", preTriggerScans = 2, postTriggerScans = 2),
+                    TagEventAction(tag = "A_PLUS_LONG", trackOutcomeMinutes = 10, postTriggerScans = 2)
+                )
+            )
+        recorder.recordSnapshotEvent(
+            rule = rule1,
+            action = rule1.actions[0] as RecordEventAction,
+            historySnapshots = hist10,
+            matchedConditionsSummary = listOf("Struct >= 80", "Stage == EARLY BULL"),
+            extendedHistorySnapshots = ext5,
+            marketContext = mktCtx,
+            persistImmediately = false
+        )!!
+        val out1 = recorder.registerOutcomeTag(
+            rule = rule1,
+            action = rule1.actions[1] as TagEventAction,
+            currentRow = t0Row,
+            extendedHistorySnapshots = ext5,
+            marketContext = mktCtx,
+            matchedConditionsSummary = listOf("Struct >= 80", "Stage == EARLY BULL"),
+            persistImmediately = false
+        )!!
+        recorder.onScanBatch(listOf(t0Row.copy(livePrice = 2060.0, updatedAtMs = t0Row.updatedAtMs + 2 * 60_000L)), forcePersist = false)
+        assertEquals(1, recorder.onLivePriceTick("ETHUSDT", 2080.0, nowMs = out1.targetAtMs))
+        recorder.onScanBatch(listOf(t0Row.copy(livePrice = 2085.0, updatedAtMs = out1.targetAtMs + 30_000L)), forcePersist = false)
+
+        // 2) Outcome 2: intentional pre=0, post=0 on SAME (ETHUSDT, 5m) -> MUST NOT backfill from rule1!
+        val t0Later = t0Row.copy(livePrice = 2090.0, updatedAtMs = out1.targetAtMs + 5 * 60_000L)
+        val rule2 = TelemetryRule(
+            id = "bulk_rule_zero",
+            name = "Bulk Zero Pre Post",
+            conditions = ConditionGroup(all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 50.0))),
+            actions = listOf(
+                RecordEventAction(tag = "ZERO_REC", preTriggerScans = 0, postTriggerScans = 0),
+                TagEventAction(tag = "ZERO_REC", trackOutcomeMinutes = 15, postTriggerScans = 0)
+            )
+        )
+        recorder.recordSnapshotEvent(
+            rule = rule2,
+            action = rule2.actions[0] as RecordEventAction,
+            historySnapshots = listOf(t0Later),
+            extendedHistorySnapshots = listOf(t0Row, t0Later),
+            persistImmediately = false
+        )!!
+        val out2 = recorder.registerOutcomeTag(
+            rule = rule2,
+            action = rule2.actions[1] as TagEventAction,
+            currentRow = t0Later,
+            persistImmediately = false
+        )!!
+
+        // 3) Outcome 3: unresolved pending outcome with default post=12 and 1 captured post scan
+        val rule3 = TelemetryRule(
+            id = "bulk_rule_pending",
+            name = "Bulk Pending Rule",
+            conditions = ConditionGroup(all = listOf(NumericCondition(NumericField.TRADE, NumericOp.GTE, 50.0))),
+            actions = listOf(TagEventAction(tag = "PENDING_LONG", trackOutcomeMinutes = 30))
+        )
+        val solT0 = sampleRow(symbol = "SOLUSDT", timeframe = "15m", livePrice = 100.0, updatedAtMs = baseTs + 10 * 60_000L)
+        val out3 = recorder.registerOutcomeTag(
+            rule = rule3,
+            action = rule3.actions.single() as TagEventAction,
+            currentRow = solT0,
+            persistImmediately = false
+        )!!
+        recorder.onScanBatch(listOf(solT0.copy(livePrice = 102.0, updatedAtMs = solT0.updatedAtMs + 60_000L)), forcePersist = false)
+
+        val baos = java.io.ByteArrayOutputStream()
+        val exportResult = recorder.streamBulkTrajectoriesCsv(baos)
+        assertEquals(3, exportResult.outcomeCount)
+        assertEquals(8, exportResult.rowCount) // out1 (2 pre + t0 + 2 post = 5) + out2 (t0 = 1) + out3 (t0 + 1 post = 2)
+
+        val records = parseRfc4180Csv(baos.toString(Charsets.UTF_8.name()))
+        assertEquals(9, records.size) // header + 8 rows
+        val headers = records[0]
+        val colIdx = headers.withIndex().associate { (i, name) -> name to i }
+
+        // Every row must align strictly with header column count and declare v2 schema
+        for (rowIdx in 1 until records.size) {
+            assertEquals("Row $rowIdx col mismatch", headers.size, records[rowIdx].size)
+            assertEquals(RuleEventRecorder.BULK_TRAJECTORY_CSV_SCHEMA_VERSION, records[rowIdx][colIdx.getValue("exportSchemaVersion")])
+        }
+
+        // Note outcomes are stored newest-first: out3 (2 rows), out2 (1 row), out1 (5 rows)
+        val out3Rows = records.drop(1).filter { it[colIdx.getValue("outcomeId")] == out3.id }
+        assertEquals(listOf("t0", "t+1"), out3Rows.map { it[colIdx.getValue("scanLabel")] })
+        assertEquals("PENDING", out3Rows[0][colIdx.getValue("outcomeStatus")])
+        assertEquals("INCOMPLETE_PENDING", out3Rows[0][colIdx.getValue("postCoverageStatus")])
+        assertEquals("INTENTIONALLY_OMITTED", out3Rows[0][colIdx.getValue("preCoverageStatus")]) // Tag-only rule -> requestedPre=0
+        assertEquals("0", out3Rows[0][colIdx.getValue("requestedPreScans")])
+        assertEquals("12", out3Rows[0][colIdx.getValue("requestedPostScans")])
+        assertEquals("1", out3Rows[0][colIdx.getValue("actualPostScans")])
+        assertEquals("", out3Rows[0][colIdx.getValue("resolvedPrice")])
+        assertEquals("", out3Rows[1][colIdx.getValue("outcomeStatus")]) // blank on t+1
+        assertEquals("", out3Rows[1][colIdx.getValue("ruleSnapshotJson")]) // blank on t+1
+
+        val out2Rows = records.drop(1).filter { it[colIdx.getValue("outcomeId")] == out2.id }
+        assertEquals(1, out2Rows.size) // Strict per-event only: NO neighbor backfill from out1
+        assertEquals("t0", out2Rows[0][colIdx.getValue("scanLabel")])
+        assertEquals("0", out2Rows[0][colIdx.getValue("requestedPreScans")])
+        assertEquals("0", out2Rows[0][colIdx.getValue("actualPreScans")])
+        assertEquals("INTENTIONALLY_OMITTED", out2Rows[0][colIdx.getValue("preCoverageStatus")])
+        assertEquals("0", out2Rows[0][colIdx.getValue("requestedPostScans")])
+        assertEquals("0", out2Rows[0][colIdx.getValue("actualPostScans")])
+        assertEquals("INTENTIONALLY_OMITTED", out2Rows[0][colIdx.getValue("postCoverageStatus")])
+
+        val out1Rows = records.drop(1).filter { it[colIdx.getValue("outcomeId")] == out1.id }
+        assertEquals(listOf("t-2", "t-1", "t0", "t+1", "t+2"), out1Rows.map { it[colIdx.getValue("scanLabel")] })
+        // PRE_TRIGGER and POST_TRIGGER rows must leave heavy & outcome-level metadata blank
+        for (nonTrigger in listOf(out1Rows[0], out1Rows[1], out1Rows[3], out1Rows[4])) {
+            assertEquals("", nonTrigger[colIdx.getValue("isResolved")])
+            assertEquals("", nonTrigger[colIdx.getValue("outcomeStatus")])
+            assertEquals("", nonTrigger[colIdx.getValue("forwardReturnPct")])
+            assertEquals("", nonTrigger[colIdx.getValue("requestedPreScans")])
+            assertEquals("", nonTrigger[colIdx.getValue("matchedConditionsSummary")])
+            assertEquals("", nonTrigger[colIdx.getValue("preSummaryScanCount")])
+            assertEquals("", nonTrigger[colIdx.getValue("mktUniverseSize")])
+            assertEquals("", nonTrigger[colIdx.getValue("ruleSnapshotJson")])
+        }
+        // TRIGGER (t0) row has complete outcome, coverage, preSummary, marketContext, and ruleSnapshotJson
+        val out1T0 = out1Rows[2]
+        assertEquals("TRIGGER", out1T0[colIdx.getValue("scanPhase")])
+        assertEquals("RESOLVED", out1T0[colIdx.getValue("outcomeStatus")])
+        assertEquals("2", out1T0[colIdx.getValue("requestedPreScans")])
+        assertEquals("2", out1T0[colIdx.getValue("actualPreScans")])
+        assertEquals("COMPLETE", out1T0[colIdx.getValue("preCoverageStatus")])
+        assertEquals("2", out1T0[colIdx.getValue("requestedPostScans")])
+        assertEquals("2", out1T0[colIdx.getValue("actualPostScans")])
+        assertEquals("COMPLETE", out1T0[colIdx.getValue("postCoverageStatus")])
+        assertEquals(mktCtx.universeSize.toString(), out1T0[colIdx.getValue("mktUniverseSize")])
+        assertEquals("5", out1T0[colIdx.getValue("preSummaryScanCount")])
+        assertTrue(out1T0[colIdx.getValue("ruleSnapshotJson")].contains("bulk_rule_1"))
+
+        // Existing exports remain untouched
+        val outcomesV2 = parseRfc4180Csv(recorder.exportOutcomesCsv())
+        assertEquals(30, outcomesV2[0].size)
+        assertEquals(RuleEventRecorder.OUTCOMES_CSV_SCHEMA_VERSION, outcomesV2[1][29])
+        val singleV1 = parseRfc4180Csv(recorder.exportSingleOutcomeCsv(out1.id)!!)
+        assertEquals(RuleEventRecorder.SINGLE_OUTCOME_CSV_SCHEMA_VERSION, singleV1[1].last())
+
+        // 4) Memory-trimmed coverage status + legacy JSON without ruleSnapshotJson
+        val trimmedFile = File(tempFolder.root, "trimmed_and_legacy.json")
+        trimmedFile.writeText(
+            """
+            {
+              "recordedEvents": [],
+              "trackedOutcomes": [
+                {
+                  "id": "legacy_v2_out",
+                  "ruleId": "old_rule",
+                  "ruleName": "Legacy Rule",
+                  "tag": "LEGACY_TAG",
+                  "symbol": "BTCUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 50000000,
+                  "entryPrice": 40000.0,
+                  "trackOutcomeMinutes": 30,
+                  "targetAtMs": 51800000,
+                  "triggerFeatures": {
+                    "timestampMs": 50000000,
+                    "livePrice": 40000.0,
+                    "struct": 75, "tact": 70, "inv": 70, "crowd": 25, "trade": 75,
+                    "oiDeltaPct": 1.0, "oi20bPct": 2.0, "effortRatio": 1.2, "volScale": 1.0,
+                    "change24hPct": 3.0, "confirmedStage": "EARLY BULL", "oiRegime": "NEW LONGS", "flowRegime": "EXPANSIVE BUYING"
+                  },
+                  "resolvedPrice": 41200.0,
+                  "forwardReturnPct": 3.0,
+                  "isResolved": true
+                }
+              ]
+            }
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+        val trimmedRecorder = RuleEventRecorder(trimmedFile, maxAggregateScanPoints = 5)
+        val bigRule = TelemetryRule(
+            id = "trim_rule",
+            name = "Trim Rule",
+            conditions = ConditionGroup(all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 50.0))),
+            actions = listOf(
+                RecordEventAction(tag = "TRIM", preTriggerScans = 4, postTriggerScans = 2),
+                TagEventAction(tag = "TRIM", trackOutcomeMinutes = 10, postTriggerScans = 2)
+            )
+        )
+        trimmedRecorder.recordSnapshotEvent(
+            rule = bigRule,
+            action = bigRule.actions[0] as RecordEventAction,
+            historySnapshots = hist10,
+            extendedHistorySnapshots = ext5,
+            persistImmediately = false
+        )
+        val trimmedOut = trimmedRecorder.registerOutcomeTag(
+            rule = bigRule,
+            action = bigRule.actions[1] as TagEventAction,
+            currentRow = t0Row,
+            persistImmediately = true
+        )!!
+        // Legacy JSON outcome stays persisted -> stream directly from disk too
+        val diskBaos = java.io.ByteArrayOutputStream()
+        RuleEventRecorder.streamBulkTrajectoriesCsvFromFile(trimmedFile, diskBaos)
+        val trimmedRows = parseRfc4180Csv(diskBaos.toString(Charsets.UTF_8.name()))
+        val tCol = trimmedRows[0].withIndex().associate { (i, name) -> name to i }
+        val trimOutRow = trimmedRows.drop(1).first { it[tCol.getValue("outcomeId")] == trimmedOut.id && it[tCol.getValue("scanPhase")] == "TRIGGER" }
+        assertEquals("MEMORY_TRIMMED", trimOutRow[tCol.getValue("preCoverageStatus")])
+        val legacyRow = trimmedRows.drop(1).first { it[tCol.getValue("outcomeId")] == "legacy_v2_out" }
+        assertEquals("UNKNOWN_LEGACY", legacyRow[tCol.getValue("preCoverageStatus")])
+        assertEquals("UNKNOWN_LEGACY", legacyRow[tCol.getValue("postCoverageStatus")])
+        assertEquals("", legacyRow[tCol.getValue("requestedPreScans")])
+        assertEquals("", legacyRow[tCol.getValue("requestedPostScans")])
+        assertEquals("", legacyRow[tCol.getValue("mfeAtMs")])
+    }
 }

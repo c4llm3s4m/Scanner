@@ -35,6 +35,7 @@ import com.siam.perpradarscanner.data.network.MarkPriceWsTick
 import com.siam.perpradarscanner.data.network.MiniTickerWsTick
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
 import com.siam.perpradarscanner.data.rule.AlertAction
+import com.siam.perpradarscanner.data.rule.BulkTrajectoryExportResult
 import com.siam.perpradarscanner.data.rule.CompilerBackendMode
 import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
 import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
@@ -57,6 +58,7 @@ import com.siam.perpradarscanner.service.ScannerForegroundService
 import com.siam.perpradarscanner.telemetry.TelemetryProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import java.io.OutputStream
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -1222,6 +1224,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportSingleOutcomeCsv(outcomeId: String): String? =
         ruleEventRecorder.exportSingleOutcomeCsv(outcomeId)
+
+    fun exportBulkTrajectoriesCsvToStream(outputStream: OutputStream): BulkTrajectoryExportResult =
+        ruleEventRecorder.streamBulkTrajectoriesCsv(outputStream)
 
     fun exportTriggerPatternsJson(): String = ruleEventRecorder.exportTriggerPatternsJson()
 
