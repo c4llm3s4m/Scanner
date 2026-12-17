@@ -1343,6 +1343,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 anyRecorderMutation = true
 
                 val summaryText = result.matchedConditionsSummary.joinToString(" • ")
+                val pairedTagPostScans = result.actionsToTrigger
+                    .filterIsInstance<TagEventAction>()
+                    .firstOrNull()
+                    ?.postTriggerScans
                 var triggerObservationId: String? = null
                 var recordedExplicitSnapshot = false
                 for (action in result.actionsToTrigger) {
@@ -1366,7 +1370,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                 extendedHistorySnapshots = extendedHistory,
                                 marketContext = marketContext,
                                 triggerSource = "RECORD_ACTION",
-                                persistImmediately = false
+                                persistImmediately = false,
+                                postTriggerScansOverride = action.postTriggerScans ?: pairedTagPostScans
                             )
                             if (recorded != null) {
                                 recordedExplicitSnapshot = true
@@ -1399,14 +1404,16 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         rule = rule,
                         action = RecordEventAction(
                             tag = autoTag,
-                            includeHistoryScans = TelemetryHistoryBuffer.MAX_HISTORY_SCANS
+                            includeHistoryScans = TelemetryHistoryBuffer.MAX_HISTORY_SCANS,
+                            postTriggerScans = pairedTagPostScans
                         ),
                         historySnapshots = history,
                         matchedConditionsSummary = result.matchedConditionsSummary,
                         extendedHistorySnapshots = extendedHistory,
                         marketContext = marketContext,
                         triggerSource = "AUTO_TRIGGER",
-                        persistImmediately = false
+                        persistImmediately = false,
+                        postTriggerScansOverride = pairedTagPostScans
                     )
                 }
                 for (action in result.actionsToTrigger) {

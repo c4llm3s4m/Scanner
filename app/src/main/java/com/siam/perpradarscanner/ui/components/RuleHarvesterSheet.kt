@@ -1974,8 +1974,20 @@ private fun formatCompactConditionNumber(value: Double): String {
 }
 
 private fun formatActionBadge(action: RuleAction): Pair<String, Color> = when (action) {
-    is RecordEventAction -> "RECORD ${action.includeHistoryScans}b" to CyanAbsorption
-    is TagEventAction -> "TAG +${action.trackOutcomeMinutes}m" to GoldNeutral
+    is RecordEventAction -> {
+        val label = if (action.preTriggerScans != null || action.postTriggerScans != null) {
+            val prePart = "pre=${action.preTriggerScans ?: RuleEventRecorder.DEFAULT_PRE_TRIGGER_SCANS}b"
+            val postPart = action.postTriggerScans?.let { " post=${it}b" } ?: ""
+            "RECORD $prePart$postPart"
+        } else {
+            "RECORD ${action.includeHistoryScans}b"
+        }
+        label to CyanAbsorption
+    }
+    is TagEventAction -> {
+        val postSuffix = action.postTriggerScans?.let { " • ${it}p" } ?: ""
+        "TAG +${action.trackOutcomeMinutes}m$postSuffix" to GoldNeutral
+    }
     is AlertAction -> "ALERT" to EmeraldBull
     is PaperBotAction -> "PAPER BOT ${action.side} ${action.maxLeverage}x" to AccentBlue
 }

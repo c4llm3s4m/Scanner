@@ -182,4 +182,156 @@ class LiteRtRuleCompilerTest {
         compiler.clearLastError()
         assertEquals(null, compiler.status.value.lastError)
     }
+
+    @Test
+    fun compileDeterministicFallback_parsesPrePostTrackDirectives_andRejectsOutOfRangeWithoutClamping() {
+        val preZero = compiler.compileDeterministicFallback("Alert when 15m EARLY BULL, pre 0b")
+            as RuleCompileResult.Success
+        val preZeroRec = preZero.rule.actions.filterIsInstance<RecordEventAction>().single()
+        assertEquals(0, preZeroRec.preTriggerScans)
+        assertEquals(null, preZeroRec.postTriggerScans)
+        assertTrue(preZero.rule.actions.none { it is TagEventAction })
+
+        val preFive = compiler.compileDeterministicFallback("Alert when 15m EARLY BULL, pre 5b")
+            as RuleCompileResult.Success
+        assertEquals(5, preFive.rule.actions.filterIsInstance<RecordEventAction>().single().preTriggerScans)
+
+        val recordTenPre = compiler.compileDeterministicFallback(
+            "When 5m A+ long, record 10 pre-trigger scans, track outcome 60m"
+        ) as RuleCompileResult.Success
+        assertEquals(10, recordTenPre.rule.actions.filterIsInstance<RecordEventAction>().single().preTriggerScans)
+        assertEquals(60, recordTenPre.rule.actions.filterIsInstance<TagEventAction>().single().trackOutcomeMinutes)
+
+        val postOver = compiler.compileDeterministicFallback("Alert when 5m EARLY BULL, post 12b over 30m")
+            as RuleCompileResult.Success
+        assertTrue(postOver.rule.actions.none { it is RecordEventAction })
+        val postTag = postOver.rule.actions.filterIsInstance<TagEventAction>().single()
+        assertEquals(30, postTag.trackOutcomeMinutes)
+        assertEquals(12, postTag.postTriggerScans)
+
+        val postDefaultHorizon = compiler.compileDeterministicFallback("Alert when 5m EARLY BULL, post 8b")
+            as RuleCompileResult.Success
+        val postDefaultTag = postDefaultHorizon.rule.actions.filterIsInstance<TagEventAction>().single()
+        assertEquals(30, postDefaultTag.trackOutcomeMinutes)
+        assertEquals(8, postDefaultTag.postTriggerScans)
+
+        val combined = compiler.compileDeterministicFallback("Alert when 15m EARLY BULL, pre 5b, post 15b over 45m")
+            as RuleCompileResult.Success
+        val combRec = combined.rule.actions.filterIsInstance<RecordEventAction>().single()
+        val combTag = combined.rule.actions.filterIsInstance<TagEventAction>().single()
+        assertEquals(5, combRec.preTriggerScans)
+        assertEquals(15, combRec.postTriggerScans)
+        assertEquals(45, combTag.trackOutcomeMinutes)
+        assertEquals(15, combTag.postTriggerScans)
+
+        // Explicit out-of-range directives MUST fail cleanly (never silently clamp)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, pre 31b") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, pre -1b") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Record 50b when EARLY BULL") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, post 16b") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, post -1b") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, track outcome 2000m") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, track outcome 0m") is RuleCompileResult.Failure)
+    }
+
+    @Test
+    fun compileDeterministicFallback_parsesMultiScanHistoricalComparisons_andRejectsUnsupportedLookbacks() {
+        val deltaPrompt = "Alert when 15m EARLY BULL, struct delta >= 15 over 5b, oi delta <= -1.5 over 4 scans"
+        val deltaRes = compiler.compileDeterministicFallback(deltaPrompt) as RuleCompileResult.Success
+        val conds = deltaRes.rule.conditions.all
+        assertTrue(conds.contains(NumericCondition(NumericField.STRUCT, NumericOp.DELTA_GTE, 15.0, lookbackScans = 5)))
+        assertTrue(conds.contains(NumericCondition(NumericField.OI_DELTA_PCT, NumericOp.DELTA_LTE, -1.5, lookbackScans = 4)))
+        // Ensure multi-scan "oi delta <= -1.5 over 4 scans" was masked before single-bar OI_DELTA_PCT extraction
+        assertEquals(1, conds.count { it is NumericCondition && it.field == NumericField.OI_DELTA_PCT })
+        // Multi-scan historical conditions must NOT force pre-trigger persistence
+        assertTrue(deltaRes.rule.actions.none { it is RecordEventAction })
+
+        val becamePrompt = "Alert when 5m OI became LONG EXIT within 3b, a+ long became true over 3b"
+        val becameRes = compiler.compileDeterministicFallback(becamePrompt) as RuleCompileResult.Success
+        val becameConds = becameRes.rule.conditions.all
+        assertTrue(becameConds.contains(EnumCondition(EnumField.OI_REGIME, EnumOp.BECAME, "LONG EXIT", lookbackScans = 3)))
+        assertTrue(
+            becameConds.contains(
+                BooleanCondition(
+                    BooleanField.IS_A_PLUS_LONG,
+                    com.siam.perpradarscanner.data.rule.BooleanOp.BECAME,
+                    true,
+                    lookbackScans = 3
+                )
+            )
+        )
+        assertEquals(
+            1,
+            becameConds.count { it is BooleanCondition && it.field == BooleanField.IS_A_PLUS_LONG }
+        )
+
+        // Unsupported lookbacks & ambiguous rolling stats must be rejected
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, struct delta >= 10 over 15b") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, trade >= 70, t-12") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, struct rolling average >= 70") is RuleCompileResult.Failure)
+        assertTrue(compiler.compileDeterministicFallback("Alert when EARLY BULL, struct delta > 15 over 5b") is RuleCompileResult.Failure)
+    }
+
+    @Test
+    fun parseAndValidateRuleJson_rejectsOutOfRangeRecordingOverridesAndLookbacks() {
+        val badPreJson = """
+            {
+              "id": "bad_pre",
+              "name": "Bad Pre",
+              "conditions": {"all": [{"type": "boolean", "field": "IS_A_PLUS_LONG", "op": "IS", "value": true}]},
+              "actions": [{"type": "record_event", "tag": "X", "preTriggerScans": 31}]
+            }
+        """.trimIndent()
+        assertTrue(compiler.parseAndValidateRuleJson(badPreJson) is RuleCompileResult.Failure)
+
+        val badPostJson = """
+            {
+              "id": "bad_post",
+              "name": "Bad Post",
+              "conditions": {"all": [{"type": "boolean", "field": "IS_A_PLUS_LONG", "op": "IS", "value": true}]},
+              "actions": [{"type": "tag_event", "tag": "X", "trackOutcomeMinutes": 30, "postTriggerScans": 16}]
+            }
+        """.trimIndent()
+        assertTrue(compiler.parseAndValidateRuleJson(badPostJson) is RuleCompileResult.Failure)
+
+        val badTrackJson = """
+            {
+              "id": "bad_track",
+              "name": "Bad Track",
+              "conditions": {"all": [{"type": "boolean", "field": "IS_A_PLUS_LONG", "op": "IS", "value": true}]},
+              "actions": [{"type": "tag_event", "tag": "X", "trackOutcomeMinutes": 1441}]
+            }
+        """.trimIndent()
+        assertTrue(compiler.parseAndValidateRuleJson(badTrackJson) is RuleCompileResult.Failure)
+
+        val badNumericLookback = """
+            {
+              "id": "bad_lb_num",
+              "name": "Bad Num LB",
+              "conditions": {"all": [{"type": "numeric", "field": "STRUCT", "op": "DELTA_GTE", "value": 5.0, "lookbackScans": 10}]},
+              "actions": [{"type": "alert", "title": "Alert"}]
+            }
+        """.trimIndent()
+        assertTrue(compiler.parseAndValidateRuleJson(badNumericLookback) is RuleCompileResult.Failure)
+
+        val badEnumLookback = """
+            {
+              "id": "bad_lb_enum",
+              "name": "Bad Enum LB",
+              "conditions": {"all": [{"type": "enum", "field": "OI_REGIME", "op": "BECAME", "value": "LONG EXIT", "lookbackScans": 0}]},
+              "actions": [{"type": "alert", "title": "Alert"}]
+            }
+        """.trimIndent()
+        assertTrue(compiler.parseAndValidateRuleJson(badEnumLookback) is RuleCompileResult.Failure)
+
+        val badBoolLookback = """
+            {
+              "id": "bad_lb_bool",
+              "name": "Bad Bool LB",
+              "conditions": {"all": [{"type": "boolean", "field": "IS_A_PLUS_LONG", "op": "BECAME", "value": true, "lookbackScans": 10}]},
+              "actions": [{"type": "alert", "title": "Alert"}]
+            }
+        """.trimIndent()
+        assertTrue(compiler.parseAndValidateRuleJson(badBoolLookback) is RuleCompileResult.Failure)
+    }
 }

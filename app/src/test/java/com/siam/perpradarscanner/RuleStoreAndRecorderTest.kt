@@ -263,8 +263,9 @@ class RuleStoreAndRecorderTest {
             matchedConditionsSummary = listOf("A+ Long Signal == true")
         )
         assertNotNull(recorded)
-        assertEquals(2, recorded?.historyPoints?.size)
-        assertEquals(98.5, recorded?.historyPoints?.first()?.livePrice ?: 0.0, 1e-9)
+        // Ordinary rules default to 0 historical pre-trigger scans (t0 only), even when legacy includeHistoryScans=10
+        assertEquals(1, recorded?.historyPoints?.size)
+        assertTrue(recorded?.priorHistoryPoints?.isEmpty() == true)
         assertEquals(100.0, recorded?.historyPoints?.last()?.livePrice ?: 0.0, 1e-9)
 
         val outcome = recorder.registerOutcomeTag(rule, tagAction, r2)
@@ -1058,8 +1059,9 @@ class RuleStoreAndRecorderTest {
             triggerSource = "AUTO_TRIGGER",
             persistImmediately = false
         )!!
-        assertEquals(RuleEventRecorder.MAX_PERSISTED_PRE_TRIGGER_SCANS, evt.historyPoints.size)
+        assertEquals(1, evt.historyPoints.size)
         assertTrue(evt.priorHistoryPoints.isEmpty())
+        assertEquals(t0Row.updatedAtMs, evt.historyPoints.single().timestampMs)
         assertEquals("AUTO_TRIGGER", evt.triggerSource)
         assertEquals(marketCtx, evt.marketContext)
         assertEquals(15, evt.preTriggerSummary?.scanCount)
@@ -1190,7 +1192,7 @@ class RuleStoreAndRecorderTest {
 
         val recordedEvent = recorder.recordSnapshotEvent(
             rule = quotedRule,
-            action = RecordEventAction(tag = "A_PLUS_LONG", includeHistoryScans = 10),
+            action = RecordEventAction(tag = "A_PLUS_LONG", includeHistoryScans = 10, preTriggerScans = 1),
             historySnapshots = history10,
             matchedConditionsSummary = matchedSummary,
             extendedHistorySnapshots = extHistory12,
@@ -1217,7 +1219,7 @@ class RuleStoreAndRecorderTest {
 
         val singleCsv = recorder.exportSingleOutcomeCsv(outcome.id)!!
         val rows = parseRfc4180Csv(singleCsv)
-        // Header + 2 Option-A pre/trigger (t-1, t0) + 2 post-trigger (t+1, t+2) = 5 rows
+        // Header + 2 explicit pre/trigger (t-1, t0) + 2 post-trigger (t+1, t+2) = 5 rows
         assertEquals(5, rows.size)
 
         val headers = rows[0]
@@ -1481,7 +1483,7 @@ class RuleStoreAndRecorderTest {
         }
 
         val beforeTarget = recorder.trackedOutcomes.value.single()
-        assertEquals(RuleEventRecorder.MAX_POST_TRIGGER_SCANS - 1, beforeTarget.postTriggerPoints.size)
+        assertEquals(RuleEventRecorder.DEFAULT_POST_TRIGGER_SCANS - 1, beforeTarget.postTriggerPoints.size)
         assertTrue(beforeTarget.postTriggerPoints.last().timestampMs > t0Ms + 25 * 60_000L)
 
         // Resolve via 1s live tick right at +30m before the next scan batch lands
@@ -1496,7 +1498,7 @@ class RuleStoreAndRecorderTest {
         recorder.onScanBatch(listOf(t0Row.copy(livePrice = 107.0, updatedAtMs = outcome.targetAtMs + 60_000L)), forcePersist = true)
 
         val finalOutcome = recorder.trackedOutcomes.value.single()
-        assertEquals(RuleEventRecorder.MAX_POST_TRIGGER_SCANS, finalOutcome.postTriggerPoints.size)
+        assertEquals(RuleEventRecorder.DEFAULT_POST_TRIGGER_SCANS, finalOutcome.postTriggerPoints.size)
         assertEquals(closingTs, finalOutcome.postTriggerPoints.last().timestampMs)
         // Strict chronological ordering
         val timestamps = finalOutcome.postTriggerPoints.map { it.timestampMs }
@@ -1692,5 +1694,119 @@ class RuleStoreAndRecorderTest {
         assertEquals("", legacyCsv[1][lIdx.getValue("ruleSnapshotJson")])
         assertEquals("", legacyCsv[1][lIdx.getValue("mktUniverseSize")])
         assertEquals("", legacyCsv[1][lIdx.getValue("preSummaryScanCount")])
+    }
+
+    @Test
+    fun perRulePreAndPostOverrides_andMultiScanLookbackWithoutPersistingPreHistory_andAggregateBounds() {
+        val eventsFile = File(tempFolder.root, "selective_recording.json")
+        val recorder = RuleEventRecorder(eventsFile, maxAggregateScanPoints = 40)
+        val buffer = TelemetryHistoryBuffer()
+        val evaluator = RuleEvaluator()
+        val t0Base = 70_000_000L
+
+        for (i in 0..24) {
+            buffer.record(
+                sampleRow(symbol = "ETHUSDT", timeframe = "5m", livePrice = 2000.0 + i, updatedAtMs = t0Base + i * 60_000L).let {
+                    it.copy(card8 = it.card8.copy(structuralDirectionScore = 60 + i))
+                }
+            )
+        }
+        val history10 = buffer.history("ETHUSDT", "5m")
+        val extHistory25 = buffer.extendedHistory("ETHUSDT", "5m")
+        val t0Row = extHistory25.last()
+
+        // 1) Lookback evaluation (5 scans back) triggers cleanly while default recording saves 0 pre-trigger scans (t0 only)
+        val lookbackRule = TelemetryRule(
+            id = "lb_zero_pre",
+            name = "Lookback Zero Pre",
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.DELTA_GTE, 5.0, lookbackScans = 5))
+            ),
+            actions = listOf(RecordEventAction(tag = "LB_ZERO", includeHistoryScans = 10, preTriggerScans = 0))
+        )
+        val matchRes = evaluator.evaluate(lookbackRule, history10)
+        assertTrue(matchRes.matched)
+        val zeroEvt = recorder.recordSnapshotEvent(
+            rule = lookbackRule,
+            action = lookbackRule.actions.single() as RecordEventAction,
+            historySnapshots = history10,
+            matchedConditionsSummary = matchRes.matchedConditionsSummary,
+            extendedHistorySnapshots = extHistory25,
+            persistImmediately = false
+        )!!
+        assertEquals(1, zeroEvt.historyPoints.size)
+        assertTrue(zeroEvt.priorHistoryPoints.isEmpty())
+        assertEquals(t0Row.updatedAtMs, zeroEvt.historyPoints.single().timestampMs)
+
+        // 2) Explicit preTriggerScans = 15 retains 15 pre + t0 (16 total: 6 in priorHistoryPoints + 10 in historyPoints)
+        val overrideRule = TelemetryRule(
+            id = "override_15_pre",
+            name = "Override Pre 15 Post 15",
+            conditions = ConditionGroup(all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 60.0))),
+            actions = listOf(
+                RecordEventAction(tag = "OVR_15", preTriggerScans = 15, postTriggerScans = 15),
+                TagEventAction(tag = "OVR_15", trackOutcomeMinutes = 30, postTriggerScans = 15)
+            )
+        )
+        val evt15 = recorder.recordSnapshotEvent(
+            rule = overrideRule,
+            action = overrideRule.actions.first() as RecordEventAction,
+            historySnapshots = history10,
+            extendedHistorySnapshots = extHistory25,
+            persistImmediately = false
+        )!!
+        assertEquals(10, evt15.historyPoints.size)
+        assertEquals(6, evt15.priorHistoryPoints.size)
+        assertEquals(15, evt15.maxPostTriggerScans)
+
+        // 3) postTriggerScans = 0 skips post snapshots while still resolving on ticks
+        val postZeroOut = recorder.registerOutcomeTag(
+            rule = overrideRule,
+            action = TagEventAction(tag = "POST_ZERO", trackOutcomeMinutes = 10, postTriggerScans = 0),
+            currentRow = t0Row.copy(symbol = "XRPUSDT", livePrice = 0.50),
+            persistImmediately = false
+        )!!
+        recorder.onScanBatch(
+            listOf(t0Row.copy(symbol = "XRPUSDT", livePrice = 0.55, updatedAtMs = t0Row.updatedAtMs + 60_000L)),
+            forcePersist = false
+        )
+        assertTrue(recorder.trackedOutcomes.value.first { it.id == postZeroOut.id }.postTriggerPoints.isEmpty())
+        assertEquals(1, recorder.onLivePriceTick("XRPUSDT", 0.56, nowMs = postZeroOut.targetAtMs))
+        assertTrue(recorder.trackedOutcomes.value.first { it.id == postZeroOut.id }.isResolved)
+
+        // 4) postTriggerScans = 15 captures up to 15 spaced scans over 30m
+        val post15Out = recorder.registerOutcomeTag(
+            rule = overrideRule,
+            action = TagEventAction(tag = "OVR_15", trackOutcomeMinutes = 30, postTriggerScans = 15),
+            currentRow = t0Row.copy(symbol = "SOLUSDT", livePrice = 100.0),
+            persistImmediately = false
+        )!!
+        for (m in 1..30) {
+            recorder.onScanBatch(
+                listOf(t0Row.copy(symbol = "SOLUSDT", livePrice = 100.0 + m, updatedAtMs = t0Row.updatedAtMs + m * 60_000L)),
+                forcePersist = false
+            )
+        }
+        val solOut = recorder.trackedOutcomes.value.first { it.id == post15Out.id }
+        assertEquals(15, solOut.postTriggerPoints.size)
+
+        // 5) Aggregate memory cap (40) enforced without ever dropping t0 on events or outcomes
+        val evtMax25 = recorder.recordSnapshotEvent(
+            rule = overrideRule,
+            action = RecordEventAction(tag = "BIG_25", preTriggerScans = 25),
+            historySnapshots = history10.map { it.copy(symbol = "BTCUSDT") },
+            extendedHistorySnapshots = extHistory25.map { it.copy(symbol = "BTCUSDT") },
+            persistImmediately = true
+        )!!
+        val finalEvents = recorder.recordedEvents.value
+        val finalOutcomes = recorder.trackedOutcomes.value
+        val totalRemainingPoints =
+            finalEvents.sumOf { it.priorHistoryPoints.size + it.historyPoints.size + it.postTriggerPoints.size } +
+                finalOutcomes.sumOf { 1 + it.postTriggerPoints.size }
+        assertTrue("Expected totalPoints <= 40, got $totalRemainingPoints", totalRemainingPoints <= 40)
+        // t0 preserved on all events even after aggregate trimming
+        assertTrue(finalEvents.all { it.historyPoints.isNotEmpty() })
+        assertTrue(finalEvents.any { it.id == evtMax25.id })
+        assertTrue(finalOutcomes.first { it.id == postZeroOut.id }.isResolved)
     }
 }

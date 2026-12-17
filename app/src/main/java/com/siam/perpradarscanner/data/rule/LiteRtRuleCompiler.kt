@@ -93,6 +93,80 @@ class LiteRtRuleCompiler() {
             )
         }
 
+        val maxLookback = TelemetryHistoryBuffer.MAX_HISTORY_SCANS - 1
+        val allConds = decodedRule.conditions.all + decodedRule.conditions.any
+        for (cond in allConds) {
+            when (cond) {
+                is NumericCondition -> {
+                    val minLb = if (cond.op == NumericOp.DELTA_GTE || cond.op == NumericOp.DELTA_LTE) 1 else 0
+                    if (cond.lookbackScans !in minLb..maxLookback) {
+                        return RuleCompileResult.Failure(
+                            reason = "Unsupported numeric lookbackScans=${cond.lookbackScans} on ${cond.field.name}: supported range is $minLb..$maxLookback scans.",
+                            rawOutput = rawOutput
+                        )
+                    }
+                }
+                is EnumCondition -> {
+                    if ((cond.op == EnumOp.BECAME || cond.op == EnumOp.CHANGED_FROM_TO) &&
+                        cond.lookbackScans !in 1..maxLookback
+                    ) {
+                        return RuleCompileResult.Failure(
+                            reason = "Unsupported enum lookbackScans=${cond.lookbackScans} on ${cond.field.name}: supported range is 1..$maxLookback scans.",
+                            rawOutput = rawOutput
+                        )
+                    }
+                }
+                is BooleanCondition -> {
+                    if (cond.op == BooleanOp.BECAME && cond.lookbackScans !in 1..maxLookback) {
+                        return RuleCompileResult.Failure(
+                            reason = "Unsupported boolean lookbackScans=${cond.lookbackScans} on ${cond.field.name}: supported range is 1..$maxLookback scans.",
+                            rawOutput = rawOutput
+                        )
+                    }
+                }
+            }
+        }
+
+        for (action in decodedRule.actions) {
+            when (action) {
+                is RecordEventAction -> {
+                    action.preTriggerScans?.let { pre ->
+                        if (pre !in 0..RuleEventRecorder.MAX_PRE_TRIGGER_SCANS) {
+                            return RuleCompileResult.Failure(
+                                reason = "Invalid preTriggerScans=$pre: supported range is 0..${RuleEventRecorder.MAX_PRE_TRIGGER_SCANS}.",
+                                rawOutput = rawOutput
+                            )
+                        }
+                    }
+                    action.postTriggerScans?.let { post ->
+                        if (post !in 0..RuleEventRecorder.MAX_POST_TRIGGER_SCANS) {
+                            return RuleCompileResult.Failure(
+                                reason = "Invalid postTriggerScans=$post: supported range is 0..${RuleEventRecorder.MAX_POST_TRIGGER_SCANS}.",
+                                rawOutput = rawOutput
+                            )
+                        }
+                    }
+                }
+                is TagEventAction -> {
+                    if (action.trackOutcomeMinutes !in 1..RuleEventRecorder.MAX_TRACK_OUTCOME_MINUTES) {
+                        return RuleCompileResult.Failure(
+                            reason = "Invalid trackOutcomeMinutes=${action.trackOutcomeMinutes}: supported range is 1..${RuleEventRecorder.MAX_TRACK_OUTCOME_MINUTES}.",
+                            rawOutput = rawOutput
+                        )
+                    }
+                    action.postTriggerScans?.let { post ->
+                        if (post !in 0..RuleEventRecorder.MAX_POST_TRIGGER_SCANS) {
+                            return RuleCompileResult.Failure(
+                                reason = "Invalid postTriggerScans=$post: supported range is 0..${RuleEventRecorder.MAX_POST_TRIGGER_SCANS}.",
+                                rawOutput = rawOutput
+                            )
+                        }
+                    }
+                }
+                is AlertAction, is PaperBotAction -> Unit
+            }
+        }
+
         val normalizedTimeframe = decodedRule.timeframeFilter
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
@@ -205,87 +279,170 @@ class LiteRtRuleCompiler() {
             allConditions.add(BooleanCondition(BooleanField.LONG_TRAP, BooleanOp.IS, true))
         }
 
+        // Reject unsupported historical lookbacks or ambiguous rolling stats rather than silently ignoring them
+        val unsupportedStatKeyword = Regex("""\b(?:rolling\s+(?:avg|average|mean)|moving\s+average|sma|ema)\b""").find(lower)
+        if (unsupportedStatKeyword != null) {
+            return RuleCompileResult.Failure(
+                reason = "Unsupported historical aggregation '${unsupportedStatKeyword.value}'. Use explicit scan-over-scan deltas (e.g., 'struct delta >= 15 over 5b') within 1..${TelemetryHistoryBuffer.MAX_HISTORY_SCANS - 1} scans."
+            )
+        }
+        val maxLookback = TelemetryHistoryBuffer.MAX_HISTORY_SCANS - 1
+        val lookbackRefRegex = Regex("""\b(?:over|within|past|last)\s+(-?\d+)\s*(?:b|bars?|scans?)\b|\bt\s*-\s*(\d+)\b""")
+        for (lbMatch in lookbackRefRegex.findAll(lower)) {
+            val rawLb = lbMatch.groupValues[1].ifEmpty { lbMatch.groupValues[2] }.toIntOrNull()
+            if (rawLb != null && rawLb !in 1..maxLookback) {
+                return RuleCompileResult.Failure(
+                    reason = "Unsupported lookback ($rawLb scans): live evaluator supports 1..$maxLookback scans back (10-scan buffer)."
+                )
+            }
+        }
+
+        // Parse multi-scan numeric delta conditions BEFORE single-bar checks and mask matched spans
+        var workingNumericLower = lower
+        val deltaMatches = MULTI_SCAN_DELTA_REGEX.findAll(lower).toList()
+        for (dm in deltaMatches) {
+            val fieldToken = dm.groupValues[1].trim()
+            val opToken = dm.groupValues[2].trim()
+            val threshold = dm.groupValues[3].toDoubleOrNull()
+                ?: return RuleCompileResult.Failure("Invalid numeric threshold in '${dm.value}'.")
+            val lookback = dm.groupValues[4].toIntOrNull()
+                ?: return RuleCompileResult.Failure("Invalid lookback scan count in '${dm.value}'.")
+            if (lookback !in 1..maxLookback) {
+                return RuleCompileResult.Failure(
+                    reason = "Unsupported lookback ($lookback scans): live evaluator supports 1..$maxLookback scans back."
+                )
+            }
+            val field = resolveDeltaField(fieldToken)
+                ?: return RuleCompileResult.Failure("Unsupported delta field '$fieldToken' in '${dm.value}'.")
+            val op = when (opToken) {
+                ">=", "at least", "above", "rose by", "up" -> NumericOp.DELTA_GTE
+                "<=", "below", "under", "fell by", "down" -> NumericOp.DELTA_LTE
+                else -> return RuleCompileResult.Failure(
+                    reason = "Unsupported delta operator '$opToken' in '${dm.value}'. Use '>=' or '<=' for multi-scan deltas."
+                )
+            }
+            allConditions.add(NumericCondition(field = field, op = op, value = threshold, lookbackScans = lookback))
+            val blank = " ".repeat(dm.value.length)
+            workingNumericLower = workingNumericLower.replaceRange(dm.range, blank)
+        }
+
         // Numeric field patterns
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""(?:trade|tradeability)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
             NumericField.TRADE
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""(?:struct|structural)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
             NumericField.STRUCT
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""(?:tact|tactical)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
             NumericField.TACT
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""(?:inv|inventory)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
             NumericField.INV
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""(?:crowd|crowding)\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
             NumericField.CROWD
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""(?:24h(?:\s*(?:change|chg))?|change\s*24h)\s*(>=|<=|>|<|==|=|at least|above|below|under)?\s*(-?\d+(?:\.\d+)?)\s*%?"""),
             NumericField.CHANGE_24H_PCT,
             defaultOp = NumericOp.GTE
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""effort(?:\s*ratio)?\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)"""),
             NumericField.EFFORT_RATIO
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""oi\s*(?:delta|chg)(?:\s*%)?\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)\s*%?"""),
             NumericField.OI_DELTA_PCT
         )?.let { allConditions.add(it) }
 
         extractNumericCondition(
-            lower,
+            workingNumericLower,
             Regex("""oi\s*20b(?:\s*%)?\s*(>=|<=|>|<|==|=|at least|above|below|under)\s*(-?\d+(?:\.\d+)?)\s*%?"""),
             NumericField.OI_20B_PCT
         )?.let { allConditions.add(it) }
 
-        // OI Regime transitions & checks
+        // Multi-scan boolean BECAME over N scans (e.g., "a+ long became true over 3b")
+        val boolBecameMatches = Regex(
+            """(a\+\s*long|a\s*plus\s*long|a\+\s*short|a\s*plus\s*short|clean\s+bull|clean\s+bear|short\s+trap|long\s+trap)\s+became\s+(true|false)(?:\s+(?:over|within|in)\s+(\d+)\s*(?:b|bars?|scans?))?"""
+        ).findAll(lower)
+        for (bm in boolBecameMatches) {
+            val bField = when {
+                bm.groupValues[1].contains("a+") || bm.groupValues[1].contains("a plus") ->
+                    if (bm.groupValues[1].contains("short")) BooleanField.IS_A_PLUS_SHORT else BooleanField.IS_A_PLUS_LONG
+                bm.groupValues[1].contains("clean bull") -> BooleanField.IS_CLEAN_BULL
+                bm.groupValues[1].contains("clean bear") -> BooleanField.IS_CLEAN_BEAR
+                bm.groupValues[1].contains("short trap") -> BooleanField.SHORT_TRAP
+                else -> BooleanField.LONG_TRAP
+            }
+            val bVal = bm.groupValues[2] == "true"
+            val lb = bm.groupValues[3].toIntOrNull() ?: 1
+            if (lb !in 1..maxLookback) {
+                return RuleCompileResult.Failure(
+                    reason = "Unsupported lookback ($lb scans) on boolean BECAME: supported range is 1..$maxLookback scans."
+                )
+            }
+            allConditions.removeAll { it is BooleanCondition && it.field == bField && it.op == BooleanOp.IS }
+            allConditions.add(BooleanCondition(field = bField, op = BooleanOp.BECAME, value = bVal, lookbackScans = lb))
+        }
+
+        // OI Regime transitions & checks (optional "over/within Nb" lookback)
         val changedOiMatch = Regex(
-            """oi(?:\s*regime)?\s*(?:changed\s+)?from\s+(new shorts|new longs|long exit|short exit|neutral)\s+to\s+(new shorts|new longs|long exit|short exit|neutral)"""
+            """oi(?:\s*regime)?\s*(?:changed\s+)?from\s+(new shorts|new longs|long exit|short exit|neutral)\s+to\s+(new shorts|new longs|long exit|short exit|neutral)(?:\s+(?:over|within|in)\s+(\d+)\s*(?:b|bars?|scans?))?"""
         ).find(lower)
         if (changedOiMatch != null) {
+            val lb = changedOiMatch.groupValues[3].toIntOrNull() ?: 1
+            if (lb !in 1..maxLookback) {
+                return RuleCompileResult.Failure(
+                    reason = "Unsupported lookback ($lb scans) on OI transition: supported range is 1..$maxLookback scans."
+                )
+            }
             allConditions.add(
                 EnumCondition(
                     field = EnumField.OI_REGIME,
                     op = EnumOp.CHANGED_FROM_TO,
                     value = changedOiMatch.groupValues[2].uppercase(Locale.US),
                     fromValue = changedOiMatch.groupValues[1].uppercase(Locale.US),
-                    lookbackScans = 1
+                    lookbackScans = lb
                 )
             )
         } else {
             val becameOiMatch = Regex(
-                """oi(?:\s*regime)?\s*(?:became|flipped\s+to|->|to)\s*(long exit|short exit|new longs|new shorts|neutral)"""
+                """oi(?:\s*regime)?\s*(?:became|flipped\s+to|->|to)\s*(long exit|short exit|new longs|new shorts|neutral)(?:\s+(?:over|within|in)\s+(\d+)\s*(?:b|bars?|scans?))?"""
             ).find(lower)
             if (becameOiMatch != null) {
+                val lb = becameOiMatch.groupValues[2].toIntOrNull() ?: 1
+                if (lb !in 1..maxLookback) {
+                    return RuleCompileResult.Failure(
+                        reason = "Unsupported lookback ($lb scans) on OI transition: supported range is 1..$maxLookback scans."
+                    )
+                }
                 allConditions.add(
                     EnumCondition(
                         field = EnumField.OI_REGIME,
                         op = EnumOp.BECAME,
                         value = becameOiMatch.groupValues[1].uppercase(Locale.US),
-                        lookbackScans = 1
+                        lookbackScans = lb
                     )
                 )
             } else {
@@ -306,24 +463,95 @@ class LiteRtRuleCompiler() {
 
         if (allConditions.isEmpty()) {
             return RuleCompileResult.Failure(
-                reason = "Could not recognize telemetry conditions. Try phrases like 'EARLY BULL', 'DISTRIBUTION', 'trade >= 70', 'crowd <= 35', 'OI became LONG EXIT', or 'A+ long'."
+                reason = "Could not recognize telemetry conditions. Try phrases like 'EARLY BULL', 'DISTRIBUTION', 'trade >= 70', 'struct delta >= 15 over 5b', 'OI became LONG EXIT', or 'A+ long'."
             )
         }
 
-        // Actions detection
+        // Actions & explicit recording directive validation (never silently clamp explicit recording directives)
         val actions = ArrayList<RuleAction>()
         val baseTag = buildTagFromPrompt(lower, allConditions)
 
-        val recordMatch = Regex("""\brecord(?:\s+(\d+)\s*b(?:ars?)?)?\b""").find(lower)
-        if (recordMatch != null) {
-            val bars = recordMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 10) ?: 10
-            actions.add(RecordEventAction(tag = baseTag, includeHistoryScans = bars))
+        val explicitPreMatch = Regex("""\bpre(?:[-_\s]?trigger)?\s+(-?\d+)\s*(?:b|bars?|scans?)?\b""").find(lower)
+            ?: Regex("""\brecord\s+(-?\d+)\s+pre(?:[-_\s]?trigger)?(?:\s+(?:b|bars?|scans?))?\b""").find(lower)
+        val explicitPreScans: Int? = if (explicitPreMatch != null) {
+            val n = explicitPreMatch.groupValues[1].toIntOrNull()
+                ?: return RuleCompileResult.Failure("Invalid pre-trigger scan count in '${explicitPreMatch.value}'.")
+            if (n !in 0..RuleEventRecorder.MAX_PRE_TRIGGER_SCANS) {
+                return RuleCompileResult.Failure(
+                    reason = "Invalid pre-trigger scan count ($n): supported range is 0..${RuleEventRecorder.MAX_PRE_TRIGGER_SCANS} scans."
+                )
+            }
+            n
+        } else {
+            null
         }
 
-        val tagMatch = Regex("""\b(?:tag|track|outcome)\s*\+?(\d+)\s*m\b""").find(lower)
-        if (tagMatch != null) {
-            val mins = tagMatch.groupValues[1].toIntOrNull()?.coerceIn(1, 1440) ?: 30
-            actions.add(TagEventAction(tag = baseTag, trackOutcomeMinutes = mins))
+        val explicitPostMatch = Regex("""\bpost(?:[-_\s]?trigger)?\s+(-?\d+)\s*(?:b|bars?|scans?)?\b""").find(lower)
+        val explicitPostScans: Int? = if (explicitPostMatch != null) {
+            val n = explicitPostMatch.groupValues[1].toIntOrNull()
+                ?: return RuleCompileResult.Failure("Invalid post-trigger scan count in '${explicitPostMatch.value}'.")
+            if (n !in 0..RuleEventRecorder.MAX_POST_TRIGGER_SCANS) {
+                return RuleCompileResult.Failure(
+                    reason = "Invalid post-trigger scan count ($n): supported range is 0..${RuleEventRecorder.MAX_POST_TRIGGER_SCANS} scans."
+                )
+            }
+            n
+        } else {
+            null
+        }
+
+        val legacyRecordMatch = if (explicitPreMatch == null) {
+            Regex("""\brecord(?:\s+(-?\d+)\s*(?:b|bars?|scans?))?\b""").find(lower)
+        } else {
+            null
+        }
+        val legacyRecordBars: Int? = if (legacyRecordMatch != null && legacyRecordMatch.groupValues[1].isNotEmpty()) {
+            val n = legacyRecordMatch.groupValues[1].toIntOrNull()
+                ?: return RuleCompileResult.Failure("Invalid record bar count in '${legacyRecordMatch.value}'.")
+            if (n !in 1..RuleEventRecorder.MAX_PRE_TRIGGER_SCANS) {
+                return RuleCompileResult.Failure(
+                    reason = "Invalid record scan count ($n): supported range is 1..${RuleEventRecorder.MAX_PRE_TRIGGER_SCANS} scans."
+                )
+            }
+            n
+        } else {
+            null
+        }
+
+        val explicitTrackMatch = Regex("""\b(?:tag|track(?:\s+outcome)?|outcome)\s*\+?(-?\d+)\s*m(?:in(?:utes?)?)?\b""").find(lower)
+            ?: if (explicitPostMatch != null) Regex("""\bover\s+(-?\d+)\s*m(?:in(?:utes?)?)?\b""").find(lower) else null
+        val trackMinutes: Int? = if (explicitTrackMatch != null) {
+            val mins = explicitTrackMatch.groupValues[1].toIntOrNull()
+                ?: return RuleCompileResult.Failure("Invalid track outcome duration in '${explicitTrackMatch.value}'.")
+            if (mins !in 1..RuleEventRecorder.MAX_TRACK_OUTCOME_MINUTES) {
+                return RuleCompileResult.Failure(
+                    reason = "Invalid track outcome duration (${mins}m): supported range is 1..${RuleEventRecorder.MAX_TRACK_OUTCOME_MINUTES} minutes."
+                )
+            }
+            mins
+        } else {
+            null
+        }
+
+        if (explicitPreScans != null || legacyRecordMatch != null) {
+            actions.add(
+                RecordEventAction(
+                    tag = baseTag,
+                    includeHistoryScans = legacyRecordBars ?: 10,
+                    preTriggerScans = explicitPreScans,
+                    postTriggerScans = explicitPostScans
+                )
+            )
+        }
+
+        if (trackMinutes != null || explicitPostScans != null) {
+            actions.add(
+                TagEventAction(
+                    tag = baseTag,
+                    trackOutcomeMinutes = trackMinutes ?: 30,
+                    postTriggerScans = explicitPostScans
+                )
+            )
         }
 
         val explicitLev = Regex("""(\d+)\s*x\b""").find(lower)?.groupValues?.get(1)?.toIntOrNull()
@@ -451,5 +679,24 @@ class LiteRtRuleCompiler() {
         val endIdx = unfenced.lastIndexOf(endChar)
         if (endIdx <= startIdx) return null
         return unfenced.substring(startIdx, endIdx + 1).trim()
+    }
+
+    private fun resolveDeltaField(token: String): NumericField? = when (token.replace(Regex("\\s+"), " ").trim()) {
+        "struct", "structural" -> NumericField.STRUCT
+        "tact", "tactical" -> NumericField.TACT
+        "inv", "inventory" -> NumericField.INV
+        "crowd", "crowding" -> NumericField.CROWD
+        "trade", "tradeability" -> NumericField.TRADE
+        "effort", "effort ratio" -> NumericField.EFFORT_RATIO
+        "oi", "oi delta", "oi chg" -> NumericField.OI_DELTA_PCT
+        "oi 20b", "oi20b" -> NumericField.OI_20B_PCT
+        "24h", "24h change", "24h chg", "change 24h" -> NumericField.CHANGE_24H_PCT
+        else -> null
+    }
+
+    companion object {
+        private val MULTI_SCAN_DELTA_REGEX = Regex(
+            """\b(oi\s*20b|oi\s*(?:delta|chg)|oi|struct(?:ural)?|tact(?:ical)?|inv(?:entory)?|crowd(?:ing)?|trade(?:ability)?|effort(?:\s*ratio)?|24h(?:\s*(?:change|chg))?|change\s*24h)\s+(?:delta|chg|change)\s*(>=|<=|>|<|==|=|at least|above|below|under|rose by|fell by|up|down)\s*(-?\d+(?:\.\d+)?)\s*%?\s+(?:over|within|past|last)\s+(-?\d+)\s*(?:b|bars?|scans?)\b"""
+        )
     }
 }

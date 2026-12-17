@@ -182,7 +182,8 @@ data class RecordedRuleEvent(
     val postTriggerPoints: List<RecordedScanPoint> = emptyList(),
     val marketContext: MarketContextSnapshot? = null,
     val preTriggerSummary: TrajectoryContextSummary? = null,
-    val triggerSource: String = "RECORD_ACTION"
+    val triggerSource: String = "RECORD_ACTION",
+    val maxPostTriggerScans: Int? = null
 )
 
 @Serializable
@@ -214,7 +215,8 @@ data class TrackedOutcomeEvent(
     val maxObservedPrice: Double? = null,
     val mfeAtMs: Long? = null,
     val maeAtMs: Long? = null,
-    val ruleSnapshotJson: String? = null
+    val ruleSnapshotJson: String? = null,
+    val maxPostTriggerScans: Int? = null
 ) {
     val effectiveReturnPct: Double?
         get() = forwardReturnPct?.let {
@@ -273,7 +275,8 @@ private data class TrackedOutcomesOnlyArchive(
 
 class RuleEventRecorder(
     internal val storageFile: File,
-    private val readOnly: Boolean = false
+    private val readOnly: Boolean = false,
+    internal val maxAggregateScanPoints: Int = MAX_AGGREGATE_SCAN_POINTS
 ) {
 
     constructor(context: Context, readOnly: Boolean = false) :
@@ -356,27 +359,38 @@ class RuleEventRecorder(
         extendedHistorySnapshots: List<ScannerRowState> = historySnapshots,
         marketContext: MarketContextSnapshot? = null,
         triggerSource: String = "RECORD_ACTION",
-        persistImmediately: Boolean = true
+        persistImmediately: Boolean = true,
+        postTriggerScansOverride: Int? = action.postTriggerScans
     ): RecordedRuleEvent? {
         var snapshotToPersist: PersistSnapshot? = null
         val event = synchronized(lock) {
             if (readOnly || historySnapshots.isEmpty()) return@synchronized null
             val current = historySnapshots.last()
-            val effectiveHistory = if (historySnapshots.size <= MAX_PERSISTED_PRE_TRIGGER_SCANS) {
-                historySnapshots
-            } else {
-                historySnapshots.takeLast(MAX_PERSISTED_PRE_TRIGGER_SCANS)
-            }
-            val points = effectiveHistory.map { RecordedScanPoint.fromRow(it) }
+            val requestedPreScans = action.preTriggerScans
+                ?.coerceIn(0, MAX_PRE_TRIGGER_SCANS)
+                ?: DEFAULT_PRE_TRIGGER_SCANS
+            val requestedTotalScans = requestedPreScans + 1 // always includes t0
 
-            val summarySource = when {
-                extendedHistorySnapshots.size >= historySnapshots.size ->
-                    extendedHistorySnapshots.takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
-                else -> historySnapshots
-            }.map { RecordedScanPoint.fromRow(it) }
+            val sourceHistory = if (extendedHistorySnapshots.size >= historySnapshots.size) {
+                extendedHistorySnapshots
+            } else {
+                historySnapshots
+            }
+            val selectedPoints = sourceHistory
+                .takeLast(requestedTotalScans)
+                .map { RecordedScanPoint.fromRow(it) }
+            val recentCap = TelemetryHistoryBuffer.MAX_HISTORY_SCANS
+            val historyPoints = selectedPoints.takeLast(recentCap)
+            val priorCount = (selectedPoints.size - historyPoints.size).coerceAtLeast(0)
+            val priorPoints = if (priorCount > 0) selectedPoints.take(priorCount) else emptyList()
+
+            val summarySource = sourceHistory
+                .takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
+                .map { RecordedScanPoint.fromRow(it) }
             val summary = buildTrajectoryContextSummary(summarySource)
 
             val triggeredAt = if (current.updatedAtMs > 0L) current.updatedAtMs else System.currentTimeMillis()
+            val resolvedMaxPost = postTriggerScansOverride?.coerceIn(0, MAX_POST_TRIGGER_SCANS)
             val created = RecordedRuleEvent(
                 id = "evt_${triggeredAt}_${idCounter.getAndIncrement()}",
                 ruleId = rule.id,
@@ -386,16 +400,18 @@ class RuleEventRecorder(
                 timeframe = current.timeframe,
                 triggeredAtMs = triggeredAt,
                 matchedConditionsSummary = matchedConditionsSummary,
-                historyPoints = points,
-                priorHistoryPoints = emptyList(),
+                historyPoints = historyPoints,
+                priorHistoryPoints = priorPoints,
                 postTriggerPoints = emptyList(),
                 marketContext = marketContext,
                 preTriggerSummary = summary,
-                triggerSource = triggerSource
+                triggerSource = triggerSource,
+                maxPostTriggerScans = resolvedMaxPost
             )
 
             val updated = (listOf(created) + _recordedEvents.value).take(MAX_RECORDED_EVENTS)
             _recordedEvents.value = updated
+            enforceAggregateMemoryBoundsLocked()
             if (persistImmediately) {
                 snapshotToPersist = captureSnapshotLocked()
             }
@@ -418,7 +434,7 @@ class RuleEventRecorder(
         val tracked = synchronized(lock) {
             if (readOnly || currentRow.livePrice <= 0.0) return@synchronized null
             val triggeredAt = if (currentRow.updatedAtMs > 0L) currentRow.updatedAtMs else System.currentTimeMillis()
-            val minutes = action.trackOutcomeMinutes.coerceAtLeast(1)
+            val minutes = action.trackOutcomeMinutes.coerceIn(1, MAX_TRACK_OUTCOME_MINUTES)
             val targetAt = triggeredAt + minutes * 60_000L
 
             val snapshot = RecordedScanPoint.fromRow(currentRow)
@@ -432,6 +448,7 @@ class RuleEventRecorder(
             val preSummary = buildTrajectoryContextSummary(summaryPoints)
 
             val ruleSnapshotJson = runCatching { RuleJson.json.encodeToString(rule) }.getOrNull()
+            val resolvedMaxPost = action.postTriggerScans?.coerceIn(0, MAX_POST_TRIGGER_SCANS)
             val created = TrackedOutcomeEvent(
                 id = "out_${triggeredAt}_${idCounter.getAndIncrement()}",
                 ruleId = rule.id,
@@ -456,12 +473,14 @@ class RuleEventRecorder(
                 maxObservedPrice = currentRow.livePrice,
                 mfeAtMs = triggeredAt,
                 maeAtMs = triggeredAt,
-                ruleSnapshotJson = ruleSnapshotJson
+                ruleSnapshotJson = ruleSnapshotJson,
+                maxPostTriggerScans = resolvedMaxPost
             )
 
             val updated = (listOf(created) + _trackedOutcomes.value).take(MAX_TRACKED_OUTCOMES)
             _trackedOutcomes.value = updated
-            rebuildPendingIndex(updated)
+            enforceAggregateMemoryBoundsLocked()
+            rebuildPendingIndex(_trackedOutcomes.value)
             if (persistImmediately) {
                 snapshotToPersist = captureSnapshotLocked()
             }
@@ -541,7 +560,8 @@ class RuleEventRecorder(
             val updatedEvents = currentEvents.map { evt ->
                 val pairedTriggers = outcomeTriggersByKey[Triple(evt.ruleId, evt.symbol, evt.timeframe)]
                 val hasPairedOutcome = pairedTriggers?.any { abs(it - evt.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS } == true
-                if (hasPairedOutcome || evt.postTriggerPoints.size >= MAX_POST_TRIGGER_SCANS) {
+                val maxPost = (evt.maxPostTriggerScans ?: DEFAULT_POST_TRIGGER_SCANS).coerceIn(0, MAX_POST_TRIGGER_SCANS)
+                if (hasPairedOutcome || evt.postTriggerPoints.size >= maxPost) {
                     evt
                 } else {
                     val row = rowByKey[evt.symbol to evt.timeframe]
@@ -551,7 +571,8 @@ class RuleEventRecorder(
                             triggeredAtMs = evt.triggeredAtMs,
                             horizonEndMs = evt.triggeredAtMs + DEFAULT_EVENT_POST_HORIZON_MS,
                             existingPoints = evt.postTriggerPoints,
-                            candidateTs = candidateTs
+                            candidateTs = candidateTs,
+                            maxPostScans = maxPost
                         )
                     ) {
                         count++
@@ -567,6 +588,7 @@ class RuleEventRecorder(
 
             val updatedOutcomes = currentOutcomes.map { outcome ->
                 val row = rowByKey[outcome.symbol to outcome.timeframe]
+                val maxPost = (outcome.maxPostTriggerScans ?: DEFAULT_POST_TRIGGER_SCANS).coerceIn(0, MAX_POST_TRIGGER_SCANS)
                 if (row == null || row.updatedAtMs <= 0L) {
                     outcome
                 } else if (outcome.isResolved) {
@@ -576,7 +598,8 @@ class RuleEventRecorder(
                             triggeredAtMs = outcome.triggeredAtMs,
                             horizonEndMs = horizonEndMs,
                             existingPoints = outcome.postTriggerPoints,
-                            candidateTs = row.updatedAtMs
+                            candidateTs = row.updatedAtMs,
+                            maxPostScans = maxPost
                         )
                     ) {
                         count++
@@ -592,7 +615,8 @@ class RuleEventRecorder(
                             triggeredAtMs = outcome.triggeredAtMs,
                             horizonEndMs = outcome.targetAtMs,
                             existingPoints = outcome.postTriggerPoints,
-                            candidateTs = row.updatedAtMs
+                            candidateTs = row.updatedAtMs,
+                            maxPostScans = maxPost
                         )
                     ) {
                         nextOutcome = nextOutcome.copy(
@@ -609,6 +633,9 @@ class RuleEventRecorder(
                 _trackedOutcomes.value = updatedOutcomes
             }
 
+            if (count > 0) {
+                enforceAggregateMemoryBoundsLocked()
+            }
             if (count > 0 || forcePersist) {
                 snapshotToPersist = captureSnapshotLocked()
             }
@@ -755,6 +782,72 @@ class RuleEventRecorder(
         return inferExpectedSideFromText(tag = tag, ruleName = rule.name)
     }
 
+    private fun enforceAggregateMemoryBoundsLocked() {
+        val events = _recordedEvents.value.toMutableList()
+        val outcomes = _trackedOutcomes.value.toMutableList()
+        val totalPoints =
+            events.sumOf { it.priorHistoryPoints.size + it.historyPoints.size + it.postTriggerPoints.size } +
+                outcomes.sumOf { 1 + it.postTriggerPoints.size }
+
+        var excess = totalPoints - maxAggregateScanPoints
+        if (excess <= 0) return
+
+        // 1. Trim oldest pre-trigger history (preserving t0 = last point of historyPoints)
+        for (idx in events.indices.reversed()) {
+            if (excess <= 0) break
+            val evt = events[idx]
+            var nextPrior = evt.priorHistoryPoints
+            var nextHist = evt.historyPoints
+            if (nextPrior.isNotEmpty()) {
+                val drop = minOf(excess, nextPrior.size)
+                nextPrior = nextPrior.drop(drop)
+                excess -= drop
+            }
+            if (excess > 0 && nextHist.size > 1) {
+                val drop = minOf(excess, nextHist.size - 1)
+                nextHist = nextHist.drop(drop)
+                excess -= drop
+            }
+            if (nextPrior !== evt.priorHistoryPoints || nextHist !== evt.historyPoints) {
+                events[idx] = evt.copy(priorHistoryPoints = nextPrior, historyPoints = nextHist)
+            }
+        }
+
+        // 2. Trim oldest post-trigger snapshots from oldest outcomes (resolved first, preserving t0 & outcome metrics)
+        if (excess > 0) {
+            val order = outcomes.indices.reversed().sortedBy { if (outcomes[it].isResolved) 0 else 1 }
+            for (idx in order) {
+                if (excess <= 0) break
+                val out = outcomes[idx]
+                if (out.postTriggerPoints.isNotEmpty()) {
+                    val drop = minOf(excess, out.postTriggerPoints.size)
+                    outcomes[idx] = out.copy(postTriggerPoints = out.postTriggerPoints.drop(drop))
+                    excess -= drop
+                }
+            }
+        }
+
+        // 3. Trim oldest standalone event post-trigger snapshots if still needed
+        if (excess > 0) {
+            for (idx in events.indices.reversed()) {
+                if (excess <= 0) break
+                val evt = events[idx]
+                if (evt.postTriggerPoints.isNotEmpty()) {
+                    val drop = minOf(excess, evt.postTriggerPoints.size)
+                    events[idx] = evt.copy(postTriggerPoints = evt.postTriggerPoints.drop(drop))
+                    excess -= drop
+                }
+            }
+        }
+
+        if (events != _recordedEvents.value) {
+            _recordedEvents.value = events
+        }
+        if (outcomes != _trackedOutcomes.value) {
+            _trackedOutcomes.value = outcomes
+        }
+    }
+
     private fun captureSnapshotLocked(): PersistSnapshot = PersistSnapshot(
         version = ++stateVersion,
         archive = RuleEventsArchive(
@@ -805,9 +898,12 @@ class RuleEventRecorder(
         const val MAX_RECORDED_EVENTS = 1000
         const val MAX_TRACKED_OUTCOMES = 2500
         const val MAX_EVALUATION_TRACES = 500
-        const val MAX_PERSISTED_PRE_TRIGGER_SCANS = 2
-        const val MAX_POST_TRIGGER_SCANS = 12
-        private const val MAX_INTERMEDIATE_POST_SCANS = MAX_POST_TRIGGER_SCANS - 1
+        const val DEFAULT_PRE_TRIGGER_SCANS = 0
+        const val MAX_PRE_TRIGGER_SCANS = 30
+        const val DEFAULT_POST_TRIGGER_SCANS = 12
+        const val MAX_POST_TRIGGER_SCANS = 15
+        const val MAX_TRACK_OUTCOME_MINUTES = 1440
+        const val MAX_AGGREGATE_SCAN_POINTS = 45_000
         private const val DEFAULT_EVENT_POST_HORIZON_MS = 30 * 60_000L
         private const val RESOLUTION_CAPTURE_GRACE_MS = 10 * 60_000L
         private const val STREAM_BUFFER_BYTES = 64 * 1024
@@ -828,30 +924,35 @@ class RuleEventRecorder(
         private fun postTriggerBucket(
             triggeredAtMs: Long,
             horizonMs: Long,
-            timestampMs: Long
-        ): Int = (((timestampMs - triggeredAtMs).coerceAtLeast(0L) * MAX_INTERMEDIATE_POST_SCANS) / horizonMs)
+            timestampMs: Long,
+            intermediateSlots: Int
+        ): Int = (((timestampMs - triggeredAtMs).coerceAtLeast(0L) * intermediateSlots) / horizonMs)
             .toInt()
-            .coerceIn(0, MAX_INTERMEDIATE_POST_SCANS - 1)
+            .coerceIn(0, intermediateSlots - 1)
 
         private fun shouldCapturePostTriggerPoint(
             triggeredAtMs: Long,
             horizonEndMs: Long,
             existingPoints: List<RecordedScanPoint>,
-            candidateTs: Long
+            candidateTs: Long,
+            maxPostScans: Int = DEFAULT_POST_TRIGGER_SCANS
         ): Boolean {
+            val effectiveCap = maxPostScans.coerceIn(0, MAX_POST_TRIGGER_SCANS)
+            if (effectiveCap == 0) return false
             if (candidateTs <= triggeredAtMs) return false
             val lastPostTs = existingPoints.lastOrNull()?.timestampMs ?: triggeredAtMs
             if (candidateTs <= lastPostTs) return false
-            if (existingPoints.size >= MAX_POST_TRIGGER_SCANS) return false
+            if (existingPoints.size >= effectiveCap) return false
             return if (candidateTs >= horizonEndMs) {
                 candidateTs <= horizonEndMs + RESOLUTION_CAPTURE_GRACE_MS &&
                     existingPoints.none { it.timestampMs >= horizonEndMs }
             } else {
-                if (existingPoints.size >= MAX_INTERMEDIATE_POST_SCANS) return false
+                val intermediateSlots = effectiveCap - 1
+                if (intermediateSlots <= 0 || existingPoints.size >= intermediateSlots) return false
                 val horizonMs = (horizonEndMs - triggeredAtMs).coerceAtLeast(1L)
-                val candidateBucket = postTriggerBucket(triggeredAtMs, horizonMs, candidateTs)
+                val candidateBucket = postTriggerBucket(triggeredAtMs, horizonMs, candidateTs, intermediateSlots)
                 val lastBucket = existingPoints.lastOrNull()?.let {
-                    postTriggerBucket(triggeredAtMs, horizonMs, it.timestampMs)
+                    postTriggerBucket(triggeredAtMs, horizonMs, it.timestampMs, intermediateSlots)
                 } ?: -1
                 candidateBucket > lastBucket
             }

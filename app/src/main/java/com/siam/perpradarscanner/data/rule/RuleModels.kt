@@ -83,14 +83,17 @@ data class AlertAction(
 @SerialName("record_event")
 data class RecordEventAction(
     val tag: String,
-    val includeHistoryScans: Int = 10
+    val includeHistoryScans: Int = 10,
+    val preTriggerScans: Int? = null,
+    val postTriggerScans: Int? = null
 ) : RuleAction
 
 @Serializable
 @SerialName("tag_event")
 data class TagEventAction(
     val tag: String,
-    val trackOutcomeMinutes: Int = 30
+    val trackOutcomeMinutes: Int = 30,
+    val postTriggerScans: Int? = null
 ) : RuleAction
 
 @Serializable
