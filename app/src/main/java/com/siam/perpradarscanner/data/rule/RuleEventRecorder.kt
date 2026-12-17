@@ -211,7 +211,10 @@ data class TrackedOutcomeEvent(
     val maxFavorableExcursionPct: Double? = null,
     val maxAdverseExcursionPct: Double? = null,
     val minObservedPrice: Double? = null,
-    val maxObservedPrice: Double? = null
+    val maxObservedPrice: Double? = null,
+    val mfeAtMs: Long? = null,
+    val maeAtMs: Long? = null,
+    val ruleSnapshotJson: String? = null
 ) {
     val effectiveReturnPct: Double?
         get() = forwardReturnPct?.let {
@@ -359,21 +362,19 @@ class RuleEventRecorder(
         val event = synchronized(lock) {
             if (readOnly || historySnapshots.isEmpty()) return@synchronized null
             val current = historySnapshots.last()
-            val scanLimit = action.includeHistoryScans.coerceAtLeast(1)
-            val points = historySnapshots
-                .takeLast(scanLimit)
-                .map { RecordedScanPoint.fromRow(it) }
-
-            val fullExtendedPoints = if (extendedHistorySnapshots.size > points.size) {
-                extendedHistorySnapshots
-                    .takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
-                    .map { RecordedScanPoint.fromRow(it) }
+            val effectiveHistory = if (historySnapshots.size <= MAX_PERSISTED_PRE_TRIGGER_SCANS) {
+                historySnapshots
             } else {
-                points
+                historySnapshots.takeLast(MAX_PERSISTED_PRE_TRIGGER_SCANS)
             }
-            val priorCount = (fullExtendedPoints.size - points.size).coerceAtLeast(0)
-            val priorPoints = if (priorCount > 0) fullExtendedPoints.take(priorCount) else emptyList()
-            val summary = buildTrajectoryContextSummary(fullExtendedPoints)
+            val points = effectiveHistory.map { RecordedScanPoint.fromRow(it) }
+
+            val summarySource = when {
+                extendedHistorySnapshots.size >= historySnapshots.size ->
+                    extendedHistorySnapshots.takeLast(TelemetryHistoryBuffer.EXTENDED_HISTORY_SCANS)
+                else -> historySnapshots
+            }.map { RecordedScanPoint.fromRow(it) }
+            val summary = buildTrajectoryContextSummary(summarySource)
 
             val triggeredAt = if (current.updatedAtMs > 0L) current.updatedAtMs else System.currentTimeMillis()
             val created = RecordedRuleEvent(
@@ -386,7 +387,7 @@ class RuleEventRecorder(
                 triggeredAtMs = triggeredAt,
                 matchedConditionsSummary = matchedConditionsSummary,
                 historyPoints = points,
-                priorHistoryPoints = priorPoints,
+                priorHistoryPoints = emptyList(),
                 postTriggerPoints = emptyList(),
                 marketContext = marketContext,
                 preTriggerSummary = summary,
@@ -430,6 +431,7 @@ class RuleEventRecorder(
             }
             val preSummary = buildTrajectoryContextSummary(summaryPoints)
 
+            val ruleSnapshotJson = runCatching { RuleJson.json.encodeToString(rule) }.getOrNull()
             val created = TrackedOutcomeEvent(
                 id = "out_${triggeredAt}_${idCounter.getAndIncrement()}",
                 ruleId = rule.id,
@@ -451,7 +453,10 @@ class RuleEventRecorder(
                 maxFavorableExcursionPct = 0.0,
                 maxAdverseExcursionPct = 0.0,
                 minObservedPrice = currentRow.livePrice,
-                maxObservedPrice = currentRow.livePrice
+                maxObservedPrice = currentRow.livePrice,
+                mfeAtMs = triggeredAt,
+                maeAtMs = triggeredAt,
+                ruleSnapshotJson = ruleSnapshotJson
             )
 
             val updated = (listOf(created) + _trackedOutcomes.value).take(MAX_TRACKED_OUTCOMES)
@@ -524,14 +529,31 @@ class RuleEventRecorder(
         val updatedCount = synchronized(lock) {
             var count = 0
 
+            val currentOutcomes = _trackedOutcomes.value
+            val outcomeTriggersByKey = HashMap<Triple<String, String, String>, MutableList<Long>>()
+            for (outcome in currentOutcomes) {
+                outcomeTriggersByKey
+                    .getOrPut(Triple(outcome.ruleId, outcome.symbol, outcome.timeframe)) { ArrayList(2) }
+                    .add(outcome.triggeredAtMs)
+            }
+
             val currentEvents = _recordedEvents.value
             val updatedEvents = currentEvents.map { evt ->
-                if (evt.postTriggerPoints.size >= MAX_POST_TRIGGER_SCANS) {
+                val pairedTriggers = outcomeTriggersByKey[Triple(evt.ruleId, evt.symbol, evt.timeframe)]
+                val hasPairedOutcome = pairedTriggers?.any { abs(it - evt.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS } == true
+                if (hasPairedOutcome || evt.postTriggerPoints.size >= MAX_POST_TRIGGER_SCANS) {
                     evt
                 } else {
                     val row = rowByKey[evt.symbol to evt.timeframe]
-                    val lastPointTs = evt.postTriggerPoints.lastOrNull()?.timestampMs ?: evt.triggeredAtMs
-                    if (row != null && row.updatedAtMs > lastPointTs) {
+                    val candidateTs = row?.updatedAtMs ?: 0L
+                    if (row != null &&
+                        shouldCapturePostTriggerPoint(
+                            triggeredAtMs = evt.triggeredAtMs,
+                            horizonEndMs = evt.triggeredAtMs + DEFAULT_EVENT_POST_HORIZON_MS,
+                            existingPoints = evt.postTriggerPoints,
+                            candidateTs = candidateTs
+                        )
+                    ) {
                         count++
                         evt.copy(postTriggerPoints = evt.postTriggerPoints + RecordedScanPoint.fromRow(row))
                     } else {
@@ -543,30 +565,44 @@ class RuleEventRecorder(
                 _recordedEvents.value = updatedEvents
             }
 
-            val currentOutcomes = _trackedOutcomes.value
             val updatedOutcomes = currentOutcomes.map { outcome ->
-                if (outcome.isResolved) {
+                val row = rowByKey[outcome.symbol to outcome.timeframe]
+                if (row == null || row.updatedAtMs <= 0L) {
                     outcome
-                } else {
-                    val row = rowByKey[outcome.symbol to outcome.timeframe]
-                    if (row == null) {
-                        outcome
+                } else if (outcome.isResolved) {
+                    val horizonEndMs = effectiveHorizonEndMs(outcome)
+                    if (row.updatedAtMs >= horizonEndMs &&
+                        shouldCapturePostTriggerPoint(
+                            triggeredAtMs = outcome.triggeredAtMs,
+                            horizonEndMs = horizonEndMs,
+                            existingPoints = outcome.postTriggerPoints,
+                            candidateTs = row.updatedAtMs
+                        )
+                    ) {
+                        count++
+                        outcome.copy(
+                            postTriggerPoints = outcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
+                        )
                     } else {
-                        var nextOutcome = updateOutcomeExcursions(outcome, row.livePrice)
-                        val lastPostTs = outcome.postTriggerPoints.lastOrNull()?.timestampMs ?: outcome.triggeredAtMs
-                        if (outcome.postTriggerPoints.size < MAX_POST_TRIGGER_SCANS &&
-                            row.updatedAtMs > lastPostTs &&
-                            row.updatedAtMs <= outcome.targetAtMs
-                        ) {
-                            nextOutcome = nextOutcome.copy(
-                                postTriggerPoints = outcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
-                            )
-                            count++
-                        } else if (nextOutcome != outcome) {
-                            count++
-                        }
-                        nextOutcome
+                        outcome
                     }
+                } else {
+                    var nextOutcome = updateOutcomeExcursions(outcome, row.livePrice, row.updatedAtMs)
+                    if (shouldCapturePostTriggerPoint(
+                            triggeredAtMs = outcome.triggeredAtMs,
+                            horizonEndMs = outcome.targetAtMs,
+                            existingPoints = outcome.postTriggerPoints,
+                            candidateTs = row.updatedAtMs
+                        )
+                    ) {
+                        nextOutcome = nextOutcome.copy(
+                            postTriggerPoints = outcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
+                        )
+                        count++
+                    } else if (nextOutcome != outcome) {
+                        count++
+                    }
+                    nextOutcome
                 }
             }
             if (updatedOutcomes != currentOutcomes) {
@@ -599,7 +635,7 @@ class RuleEventRecorder(
                 if (outcome.isResolved || outcome.symbol != symbol) {
                     outcome
                 } else {
-                    val withExcursion = updateOutcomeExcursions(outcome, livePrice)
+                    val withExcursion = updateOutcomeExcursions(outcome, livePrice, nowMs)
                     if (withExcursion != outcome) {
                         anyExcursionChanged = true
                     }
@@ -661,7 +697,8 @@ class RuleEventRecorder(
 
     private fun updateOutcomeExcursions(
         outcome: TrackedOutcomeEvent,
-        livePrice: Double
+        livePrice: Double,
+        observedAtMs: Long
     ): TrackedOutcomeEvent {
         if (livePrice <= 0.0 || !livePrice.isFinite() || outcome.entryPrice <= 0.0) {
             return outcome
@@ -678,13 +715,19 @@ class RuleEventRecorder(
         val nextMax = if (prevMax == null) livePrice else maxOf(prevMax, livePrice)
         val prevMfe = outcome.maxFavorableExcursionPct ?: 0.0
         val prevMae = outcome.maxAdverseExcursionPct ?: 0.0
-        val nextMfe = maxOf(prevMfe, directionalRetPct)
-        val nextMae = minOf(prevMae, directionalRetPct)
+        val hasNewMfe = directionalRetPct > prevMfe
+        val hasNewMae = directionalRetPct < prevMae
+        val nextMfe = if (hasNewMfe) directionalRetPct else prevMfe
+        val nextMae = if (hasNewMae) directionalRetPct else prevMae
+        val nextMfeAtMs = if (hasNewMfe) observedAtMs else outcome.mfeAtMs
+        val nextMaeAtMs = if (hasNewMae) observedAtMs else outcome.maeAtMs
         return if (
             nextMin == outcome.minObservedPrice &&
             nextMax == outcome.maxObservedPrice &&
             nextMfe == outcome.maxFavorableExcursionPct &&
-            nextMae == outcome.maxAdverseExcursionPct
+            nextMae == outcome.maxAdverseExcursionPct &&
+            nextMfeAtMs == outcome.mfeAtMs &&
+            nextMaeAtMs == outcome.maeAtMs
         ) {
             outcome
         } else {
@@ -692,7 +735,9 @@ class RuleEventRecorder(
                 minObservedPrice = nextMin,
                 maxObservedPrice = nextMax,
                 maxFavorableExcursionPct = nextMfe,
-                maxAdverseExcursionPct = nextMae
+                maxAdverseExcursionPct = nextMae,
+                mfeAtMs = nextMfeAtMs,
+                maeAtMs = nextMaeAtMs
             )
         }
     }
@@ -760,7 +805,11 @@ class RuleEventRecorder(
         const val MAX_RECORDED_EVENTS = 1000
         const val MAX_TRACKED_OUTCOMES = 2500
         const val MAX_EVALUATION_TRACES = 500
-        const val MAX_POST_TRIGGER_SCANS = 6
+        const val MAX_PERSISTED_PRE_TRIGGER_SCANS = 2
+        const val MAX_POST_TRIGGER_SCANS = 12
+        private const val MAX_INTERMEDIATE_POST_SCANS = MAX_POST_TRIGGER_SCANS - 1
+        private const val DEFAULT_EVENT_POST_HORIZON_MS = 30 * 60_000L
+        private const val RESOLUTION_CAPTURE_GRACE_MS = 10 * 60_000L
         private const val STREAM_BUFFER_BYTES = 64 * 1024
         const val OUTCOMES_CSV_SCHEMA_VERSION = "scanner_outcomes_v2"
         const val SINGLE_OUTCOME_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v1"
@@ -768,6 +817,45 @@ class RuleEventRecorder(
         const val HISTORY_SOURCE_TRIGGER_FALLBACK = "TRIGGER_ONLY_FALLBACK"
         private const val EVENT_MATCH_TOLERANCE_MS = 2_000L
         private const val SPARSE_PRE_BACKFILL_WINDOW_MS = 30 * 60_000L
+
+        private fun effectiveHorizonEndMs(outcome: TrackedOutcomeEvent): Long =
+            if (outcome.isResolved && outcome.resolvedAtMs != null) {
+                minOf(outcome.targetAtMs, outcome.resolvedAtMs)
+            } else {
+                outcome.targetAtMs
+            }
+
+        private fun postTriggerBucket(
+            triggeredAtMs: Long,
+            horizonMs: Long,
+            timestampMs: Long
+        ): Int = (((timestampMs - triggeredAtMs).coerceAtLeast(0L) * MAX_INTERMEDIATE_POST_SCANS) / horizonMs)
+            .toInt()
+            .coerceIn(0, MAX_INTERMEDIATE_POST_SCANS - 1)
+
+        private fun shouldCapturePostTriggerPoint(
+            triggeredAtMs: Long,
+            horizonEndMs: Long,
+            existingPoints: List<RecordedScanPoint>,
+            candidateTs: Long
+        ): Boolean {
+            if (candidateTs <= triggeredAtMs) return false
+            val lastPostTs = existingPoints.lastOrNull()?.timestampMs ?: triggeredAtMs
+            if (candidateTs <= lastPostTs) return false
+            if (existingPoints.size >= MAX_POST_TRIGGER_SCANS) return false
+            return if (candidateTs >= horizonEndMs) {
+                candidateTs <= horizonEndMs + RESOLUTION_CAPTURE_GRACE_MS &&
+                    existingPoints.none { it.timestampMs >= horizonEndMs }
+            } else {
+                if (existingPoints.size >= MAX_INTERMEDIATE_POST_SCANS) return false
+                val horizonMs = (horizonEndMs - triggeredAtMs).coerceAtLeast(1L)
+                val candidateBucket = postTriggerBucket(triggeredAtMs, horizonMs, candidateTs)
+                val lastBucket = existingPoints.lastOrNull()?.let {
+                    postTriggerBucket(triggeredAtMs, horizonMs, it.timestampMs)
+                } ?: -1
+                candidateBucket > lastBucket
+            }
+        }
 
         private fun inferExpectedSideFromText(tag: String, ruleName: String): String? {
             val combined = "$tag $ruleName".uppercase(Locale.US)
@@ -857,6 +945,35 @@ class RuleEventRecorder(
             }.getOrNull() ?: return formatOutcomesCsv(emptyList())
             val (outcomes, _) = normalizeLoadedOutcomes(archive.trackedOutcomes)
             return formatOutcomesCsv(outcomes)
+        }
+
+        fun resolveEventPostTriggerPoints(
+            event: RecordedRuleEvent,
+            trackedOutcomes: List<TrackedOutcomeEvent> = emptyList(),
+            triggerTs: Long = event.historyPoints.lastOrNull()?.timestampMs
+                ?: event.priorHistoryPoints.lastOrNull()?.timestampMs
+                ?: event.triggeredAtMs
+        ): List<RecordedScanPoint> {
+            val postByTs = LinkedHashMap<Long, RecordedScanPoint>()
+            for (pt in event.postTriggerPoints) {
+                if (pt.timestampMs > triggerTs) {
+                    postByTs[pt.timestampMs] = pt
+                }
+            }
+            val matchedOutcome = trackedOutcomes.firstOrNull { out ->
+                out.ruleId == event.ruleId &&
+                    out.symbol == event.symbol &&
+                    out.timeframe == event.timeframe &&
+                    abs(out.triggeredAtMs - event.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS
+            }
+            if (matchedOutcome != null) {
+                for (pt in matchedOutcome.postTriggerPoints) {
+                    if (pt.timestampMs > triggerTs && pt.timestampMs !in postByTs) {
+                        postByTs[pt.timestampMs] = pt
+                    }
+                }
+            }
+            return postByTs.values.sortedBy { it.timestampMs }
         }
 
         fun resolveOutcomeTrajectory(
@@ -1007,14 +1124,23 @@ class RuleEventRecorder(
         ): String {
             val trajectory = resolveOutcomeTrajectory(outcome, recordedEvents)
             val matchedConditions = outcome.matchedConditionsSummary.joinToString(" | ")
+            val minutesToMfe = outcome.mfeAtMs?.let {
+                ((it - outcome.triggeredAtMs).coerceAtLeast(0L)) / 60_000.0
+            }
+            val minutesToMae = outcome.maeAtMs?.let {
+                ((it - outcome.triggeredAtMs).coerceAtLeast(0L)) / 60_000.0
+            }
+            val preSummary = outcome.preTriggerSummary
+            val mkt = outcome.marketContext
             val sb = StringBuilder()
             sb.appendLine(
                 "outcomeId,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes," +
                     "targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct," +
                     "expectedSide,directionalReturnPct,resolvedAtMs," +
-                    "maxFavorableExcursionPct,maxAdverseExcursionPct,minObservedPrice,maxObservedPrice," +
+                    "maxFavorableExcursionPct,maxAdverseExcursionPct,mfeAtMs,maeAtMs,minutesToMfe,minutesToMae," +
+                    "minObservedPrice,maxObservedPrice," +
                     "historySource,matchedEventId,matchedConditionsSummary," +
-                    "scanLabel,scanOffset,scanPhase,timestampMs,livePrice," +
+                    "scanLabel,scanOffset,scanPhase,timestampMs,stepDeltaSec,livePrice," +
                     "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio,volScale,change24hPct," +
                     "confirmedStage,oiRegime,flowRegime,bearSubStage,pendingStage,pendingCount,warningFlags," +
                     "isChoppy,isDeadMarket,isHighIntensity,isCleanBull,isCleanBear," +
@@ -1026,10 +1152,28 @@ class RuleEventRecorder(
                     "persistenceCount,currentRegimeAgeBars,convictionBullPct,consensusState,intentState," +
                     "invVsFlowBias,tradeabilityTier,totalConfidence,rawStruct,rawTact,flowScore," +
                     "rawIntensityYardstick,latestRawMovePct,intensityRatio,quoteVolume24h,activeCandleOpen," +
-                    "exitClassification,exportSchemaVersion"
+                    "exitClassification," +
+                    "preSummaryScanCount,preSummaryWindowMs,preSummaryPriceChangePct,preSummaryStructDelta," +
+                    "preSummaryTactDelta,preSummaryInvDelta,preSummaryCrowdDelta,preSummaryTradeDelta," +
+                    "preSummaryOiDeltaAccumPct,preSummaryVolScaleDelta,preSummaryStageTransitions," +
+                    "preSummaryMinTradeability,preSummaryMaxCrowding,preSummaryMaxEffortRatio," +
+                    "mktCapturedAtMs,mktUniverseSize,mktDeadMarketCount,mktChoppyCount," +
+                    "mktBullStageCount,mktBearStageCount,mktRotationStageCount," +
+                    "mktAPlusLongCount,mktAPlusShortCount,mktCleanBullCount,mktCleanBearCount," +
+                    "mktSqueezeRiskCount,mktLongTrapCount,mktLeveragedStandoffCount," +
+                    "mktMedianTradeability,mktMedianCrowding,mktMedianVolScale,mktMedianChange24hPct," +
+                    "mktBtcLivePrice,mktBtcConfirmedStage,mktBtcFlowRegime,mktBtcOiRegime," +
+                    "mktBtcChange24hPct,mktBtcFundingRatePct," +
+                    "ruleSnapshotJson,exportSchemaVersion"
             )
-            for (step in trajectory.steps) {
+            for (idx in trajectory.steps.indices) {
+                val step = trajectory.steps[idx]
                 val p = step.point
+                val stepDeltaSec: Double? = if (idx == 0) {
+                    null
+                } else {
+                    ((p.timestampMs - trajectory.steps[idx - 1].point.timestampMs).coerceAtLeast(0L)) / 1000.0
+                }
                 sb.append(csvCell(outcome.id)).append(',')
                 sb.append(csvCell(outcome.ruleId)).append(',')
                 sb.append(csvCell(outcome.ruleName)).append(',')
@@ -1048,6 +1192,10 @@ class RuleEventRecorder(
                 sb.append(outcome.resolvedAtMs?.toString() ?: "").append(',')
                 sb.append(formatFixed4(outcome.maxFavorableExcursionPct)).append(',')
                 sb.append(formatFixed4(outcome.maxAdverseExcursionPct)).append(',')
+                sb.append(outcome.mfeAtMs?.toString() ?: "").append(',')
+                sb.append(outcome.maeAtMs?.toString() ?: "").append(',')
+                sb.append(formatFixed4(minutesToMfe)).append(',')
+                sb.append(formatFixed4(minutesToMae)).append(',')
                 sb.append(outcome.minObservedPrice?.let { formatNum(it) } ?: "").append(',')
                 sb.append(outcome.maxObservedPrice?.let { formatNum(it) } ?: "").append(',')
                 sb.append(csvCell(trajectory.historySource)).append(',')
@@ -1057,6 +1205,7 @@ class RuleEventRecorder(
                 sb.append(step.scanOffset).append(',')
                 sb.append(csvCell(step.scanPhase)).append(',')
                 sb.append(p.timestampMs).append(',')
+                sb.append(stepDeltaSec?.let { formatNum(it) } ?: "").append(',')
                 sb.append(formatNum(p.livePrice)).append(',')
                 sb.append(p.struct).append(',')
                 sb.append(p.tact).append(',')
@@ -1122,6 +1271,45 @@ class RuleEventRecorder(
                 sb.append(formatNum(p.quoteVolume24h)).append(',')
                 sb.append(formatNum(p.activeCandleOpen)).append(',')
                 sb.append(csvCell(p.exitClassification)).append(',')
+                sb.append(preSummary?.scanCount?.toString() ?: "").append(',')
+                sb.append(preSummary?.windowDurationMs?.toString() ?: "").append(',')
+                sb.append(formatFixed4(preSummary?.priceChangeOverWindowPct)).append(',')
+                sb.append(preSummary?.structDelta?.toString() ?: "").append(',')
+                sb.append(preSummary?.tactDelta?.toString() ?: "").append(',')
+                sb.append(preSummary?.invDelta?.toString() ?: "").append(',')
+                sb.append(preSummary?.crowdDelta?.toString() ?: "").append(',')
+                sb.append(preSummary?.tradeDelta?.toString() ?: "").append(',')
+                sb.append(formatFixed4(preSummary?.oiDeltaAccumPct)).append(',')
+                sb.append(formatFixed4(preSummary?.volScaleDelta)).append(',')
+                sb.append(preSummary?.stageTransitionCount?.toString() ?: "").append(',')
+                sb.append(preSummary?.minTradeability?.toString() ?: "").append(',')
+                sb.append(preSummary?.maxCrowding?.toString() ?: "").append(',')
+                sb.append(formatFixed4(preSummary?.maxEffortRatio)).append(',')
+                sb.append(mkt?.capturedAtMs?.toString() ?: "").append(',')
+                sb.append(mkt?.universeSize?.toString() ?: "").append(',')
+                sb.append(mkt?.deadMarketCount?.toString() ?: "").append(',')
+                sb.append(mkt?.choppyCount?.toString() ?: "").append(',')
+                sb.append(mkt?.bullStageCount?.toString() ?: "").append(',')
+                sb.append(mkt?.bearStageCount?.toString() ?: "").append(',')
+                sb.append(mkt?.rotationStageCount?.toString() ?: "").append(',')
+                sb.append(mkt?.aPlusLongCount?.toString() ?: "").append(',')
+                sb.append(mkt?.aPlusShortCount?.toString() ?: "").append(',')
+                sb.append(mkt?.cleanBullCount?.toString() ?: "").append(',')
+                sb.append(mkt?.cleanBearCount?.toString() ?: "").append(',')
+                sb.append(mkt?.squeezeRiskCount?.toString() ?: "").append(',')
+                sb.append(mkt?.longTrapCount?.toString() ?: "").append(',')
+                sb.append(mkt?.leveragedStandoffCount?.toString() ?: "").append(',')
+                sb.append(mkt?.medianTradeability?.toString() ?: "").append(',')
+                sb.append(mkt?.medianCrowding?.toString() ?: "").append(',')
+                sb.append(formatFixed4(mkt?.medianVolScale)).append(',')
+                sb.append(formatFixed4(mkt?.medianChange24hPct)).append(',')
+                sb.append(mkt?.btcLivePrice?.let { formatNum(it) } ?: "").append(',')
+                sb.append(csvCell(mkt?.btcConfirmedStage ?: "")).append(',')
+                sb.append(csvCell(mkt?.btcFlowRegime ?: "")).append(',')
+                sb.append(csvCell(mkt?.btcOiRegime ?: "")).append(',')
+                sb.append(formatFixed4(mkt?.btcChange24hPct)).append(',')
+                sb.append(formatFixed4(mkt?.btcFundingRatePct)).append(',')
+                sb.append(csvCell(outcome.ruleSnapshotJson ?: "")).append(',')
                 sb.append(SINGLE_OUTCOME_CSV_SCHEMA_VERSION)
                 sb.appendLine()
             }

@@ -327,6 +327,7 @@ fun RuleHarvesterSheet(
 
                 RuleHarvesterTab.EVENTS -> EventsTabContent(
                     events = recordedEvents,
+                    trackedOutcomes = trackedOutcomes,
                     expandedEventIds = expandedEventIds,
                     onToggleExpand = { id ->
                         val current = expandedEventIds[id] ?: false
@@ -907,6 +908,7 @@ private fun RuleCard(
 @Composable
 private fun EventsTabContent(
     events: List<RecordedRuleEvent>,
+    trackedOutcomes: List<TrackedOutcomeEvent>,
     expandedEventIds: Map<String, Boolean>,
     onToggleExpand: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -938,11 +940,12 @@ private fun EventsTabContent(
                 byTs.values.sortedBy { it.timestampMs }
             }
             val triggerTs = prePoints.lastOrNull()?.timestampMs ?: event.triggeredAtMs
-            val postPoints = remember(event, triggerTs) {
-                event.postTriggerPoints
-                    .filter { it.timestampMs > triggerTs }
-                    .distinctBy { it.timestampMs }
-                    .sortedBy { it.timestampMs }
+            val postPoints = remember(event, trackedOutcomes, triggerTs) {
+                RuleEventRecorder.resolveEventPostTriggerPoints(
+                    event = event,
+                    trackedOutcomes = trackedOutcomes,
+                    triggerTs = triggerTs
+                )
             }
             val allPoints = remember(prePoints, postPoints) { prePoints + postPoints }
             val triggerIdx = (prePoints.size - 1).coerceAtLeast(0)
