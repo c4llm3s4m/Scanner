@@ -58,6 +58,10 @@ class TelemetryProviderTest {
             "text/csv",
             TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/trajectories")
         )
+        assertEquals(
+            "application/json",
+            TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/bot_archive")
+        )
 
         assertEquals(
             TelemetryProvider.TelemetryRoute.RULES,
@@ -74,6 +78,10 @@ class TelemetryProviderTest {
         assertEquals(
             TelemetryProvider.TelemetryRoute.TRAJECTORIES,
             TelemetryProvider.resolveRoute(TelemetryProvider.TRAJECTORIES_URI_STRING)
+        )
+        assertEquals(
+            TelemetryProvider.TelemetryRoute.BOT_ARCHIVE,
+            TelemetryProvider.resolveRoute(TelemetryProvider.BOT_ARCHIVE_URI_STRING)
         )
 
         assertNull(TelemetryProvider.getTypeForUriString("content://com.siam.perpradarscanner.telemetry/unknown"))
@@ -344,17 +352,126 @@ class TelemetryProviderTest {
 
         val lines = csvText.trimEnd().lines()
         assertEquals(2, lines.size)
-        val headers = lines[0].split(",")
-        assertEquals(37, headers.size)
-        assertTrue(lines[0].startsWith("id,ruleId,ruleName,symbol,timeframe,side,leverage,marginUsd,entryPrice,exitPrice,"))
-        assertTrue(lines[0].contains("maxAdverseExcursionPct,maxFavorableExcursionPct"))
-        assertTrue(lines[0].contains(",openedAtMs,closedAtMs,entryCount,feesPaidUsd,fundingPaidUsd,netRealizedPnlPct,"))
-        assertTrue(lines[0].endsWith(",paperBotConfigVersion,exportSchemaVersion"))
-        assertTrue(lines[1].contains(",preset_dist_fade,Distribution Fade Sniper,ETHUSDT,5m,SHORT,3,"))
-        assertTrue(lines[1].contains(",2000,1940,TAKE_PROFIT,9.0000,"))
-        assertTrue(lines[1].contains(",-3.0000,9.0000,"))
-        assertTrue(lines[1].contains(",1,0.3750,0.0000,8.7000,375.0000,10.8750,,paperbot_net_v2,"))
+        assertEquals(
+            listOf(
+                "id", "ruleId", "ruleName", "symbol", "timeframe", "side", "leverage", "marginUsd",
+                "entryPrice", "exitPrice", "exitReason", "realizedPnlPct", "realizedPnlUsd",
+                "maxAdverseExcursionPct", "maxFavorableExcursionPct",
+                "contradictionScore", "contradictionStreak", "invalidationThreshold", "invalidationConfirmationScans",
+                "openedAtMs", "closedAtMs", "entryCount", "feesPaidUsd", "fundingPaidUsd", "netRealizedPnlPct",
+                "finalNotionalUsd", "netRealizedPnlUsd", "dcaEventsJson", "accountingMethodologyVersion",
+                "accountEpochId", "triggerObservationId", "signalTimestampMs", "triggerStage",
+                "triggerOiRegime", "triggerFlowRegime", "paperBotConfigVersion", "exportSchemaVersion"
+            ),
+            lines[0].split(",")
+        )
+        // disableDca = true default -> margin=250, notional=750, entryFee=0.375; exit 1940 -> exitNotional=727.5, exitFee=0.36375 -> fees=0.7388, net=21.7613, netPct=8.7045%
+        assertTrue(lines[1].contains(",preset_dist_fade,Distribution Fade Sniper,ETHUSDT,5m,SHORT,3,250.0000,2000,1940,TAKE_PROFIT,9.0000,22.5000,-3.0000,9.0000,"))
+        assertTrue(lines[1].contains(",1,0.7388,0.0000,8.7045,750.0000,21.7613,,paperbot_net_v2,"))
         assertTrue(lines[1].endsWith(",1000000,DISTRIBUTION,LONG EXIT,ABSORPTION,paperbot_cfg_v2,paperbot_trades_v2"))
+    }
+
+    @Test
+    fun readBotArchiveJsonPayload_exposesTriggerTelemetryAndMarketContext_andManifestEnforcesPermission() {
+        val positionsFile = File(tempFolder.root, PaperBotEngine.FILE_NAME)
+        val engine = PaperBotEngine(positionsFile)
+
+        val rule = TelemetryRule(
+            id = "archive_probe_rule",
+            name = "Archive Probe",
+            enabled = true,
+            conditions = ConditionGroup(
+                all = listOf(EnumCondition(field = EnumField.CONFIRMED_STAGE, op = EnumOp.EQ, value = "DISTRIBUTION"))
+            ),
+            actions = listOf(PaperBotAction(side = "SHORT", maxLeverage = 3, stopLossPct = 2.0, takeProfitPct = 3.0))
+        )
+        val row = ScannerRowState(
+            symbol = "ETHUSDT",
+            timeframe = "5m",
+            livePrice = 2000.0,
+            activeCandleOpen = 1980.0,
+            priceChange24hPct = 15.0,
+            quoteVolume24h = 500_000_000.0,
+            isPinned = false,
+            card3 = Card3SmpeState(capitalRatio = 1.25),
+            card6 = Card6OiFlowRegimeState(activeRegime = "LONG EXIT", oiDeltaPercent = -0.7, oiDelta20Pct = -1.1),
+            card7 = Card7OrderFlowRegimeState(activeRegime = "ABSORPTION", deltaPct = -6.0, debugState = WyckoffDebugState(effortRatio = 1.4)),
+            card8 = Card8FlowConsensusState(
+                structuralDirectionScore = 34,
+                tacticalDirectionScore = 28,
+                inventoryScore = 36,
+                crowdingRiskScore = 61,
+                tradeabilityScore = 44,
+                tradeabilityTier = "MODERATE",
+                campaignStage = "DISTRIBUTION"
+            ),
+            valtState = ValtVolatilityState(volScaleFactor = 1.1, isDeadMarket = false),
+            confirmedStage = "DISTRIBUTION",
+            confirmedBearSubStage = BearSubStage.NONE,
+            pendingStage = null,
+            pendingBearSubStage = null,
+            pendingCount = 0,
+            warningFlags = emptyList(),
+            isChoppy = false,
+            cleanBullChecklist = CleanGateChecklist(isClean = false),
+            cleanBearChecklist = CleanGateChecklist(isClean = false),
+            isAPlusLongSignal = false,
+            isAPlusShortSignal = false,
+            isNearEarlyBull = false,
+            updatedAtMs = 2_000_000L
+        )
+        val marketContext = com.siam.perpradarscanner.data.rule.MarketContextSnapshot(
+            capturedAtMs = 2_000_000L,
+            timeframe = "5m",
+            universeSize = 20,
+            deadMarketCount = 2,
+            choppyCount = 3,
+            bullStageCount = 6,
+            bearStageCount = 5,
+            rotationStageCount = 9,
+            aPlusLongCount = 1,
+            aPlusShortCount = 1,
+            cleanBullCount = 2,
+            cleanBearCount = 2,
+            squeezeRiskCount = 1,
+            longTrapCount = 0,
+            leveragedStandoffCount = 1,
+            medianTradeability = 52,
+            medianCrowding = 45,
+            medianVolScale = 1.1,
+            medianChange24hPct = 3.5,
+            btcLivePrice = 65_000.0,
+            btcConfirmedStage = "RANGEBOUND / ROTATION",
+            btcFlowRegime = "BALANCED FLOW",
+            btcOiRegime = "NEW LONGS",
+            btcChange24hPct = 1.8,
+            btcFundingRatePct = 0.01
+        )
+        assertNotNull(
+            engine.openPosition(
+                rule = rule,
+                action = rule.actions.single() as PaperBotAction,
+                currentRow = row,
+                marketContext = marketContext
+            )
+        )
+
+        val jsonText = String(TelemetryProvider.readBotArchiveJsonPayload(positionsFile), Charsets.UTF_8)
+        assertTrue(jsonText.contains("\"triggerTelemetry\""))
+        assertTrue(jsonText.contains("\"triggerMarketContext\""))
+        assertTrue(jsonText.contains("\"universeSize\":20"))
+        assertTrue(jsonText.contains("\"btcLivePrice\":65000.0"))
+        assertTrue(jsonText.contains("\"tradeabilityTier\":\"MODERATE\""))
+
+        // Verify TelemetryProvider declaration in AndroidManifest.xml enforces READ_TELEMETRY permission for all routes including /bot_archive
+        val manifestFile = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml")
+        ).firstOrNull { it.exists() }
+        assertNotNull("Expected AndroidManifest.xml in project workspace", manifestFile)
+        val manifestXml = manifestFile!!.readText(Charsets.UTF_8)
+        assertTrue(manifestXml.contains("android:name=\".telemetry.TelemetryProvider\""))
+        assertTrue(manifestXml.contains("android:readPermission=\"com.siam.perpradarscanner.permission.READ_TELEMETRY\""))
     }
 
     @Test

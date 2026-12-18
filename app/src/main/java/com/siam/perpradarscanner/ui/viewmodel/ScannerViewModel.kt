@@ -22,6 +22,7 @@ import com.siam.perpradarscanner.data.model.SortColumn
 import com.siam.perpradarscanner.data.model.StageTransitionEvent
 import com.siam.perpradarscanner.data.model.SymbolDetailExtra
 import com.siam.perpradarscanner.data.model.SymbolSession
+import com.siam.perpradarscanner.data.model.SymbolWindowHistory
 import com.siam.perpradarscanner.data.model.Ticker24hrResponse
 import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.UniversePreset
@@ -33,11 +34,13 @@ import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
 import com.siam.perpradarscanner.data.network.MarketWsBatch
 import com.siam.perpradarscanner.data.network.MarkPriceWsTick
 import com.siam.perpradarscanner.data.network.MiniTickerWsTick
+import com.siam.perpradarscanner.data.network.ScanCycleTelemetryCache
 import com.siam.perpradarscanner.data.pref.ScannerPreferences
 import com.siam.perpradarscanner.data.rule.AlertAction
 import com.siam.perpradarscanner.data.rule.BulkTrajectoryExportResult
 import com.siam.perpradarscanner.data.rule.CompilerBackendMode
 import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
+import com.siam.perpradarscanner.data.rule.MultiTimeframeScheduler
 import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
@@ -49,6 +52,8 @@ import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
 import com.siam.perpradarscanner.data.rule.RuleEvaluationTrace
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
+import com.siam.perpradarscanner.data.rule.RuleSkipStats
+import com.siam.perpradarscanner.data.rule.RuleSkipTracker
 import com.siam.perpradarscanner.data.rule.RuleStore
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryHistoryBuffer
@@ -65,6 +70,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,6 +78,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 data class ScannerUiState(
     val timeframe: String = "5m",
+    val activeScanTimeframes: List<String> = listOf("5m"),
     val preset: UniversePreset = UniversePreset.TOP_20_VOL,
     val cadence: ScanCadence = ScanCadence.SEC_45,
     val pinnedSymbols: Set<String> = emptySet(),
@@ -106,7 +113,10 @@ data class ScannerUiState(
     val valtMoveMode: ValtMoveMode = ValtMoveMode.FULL_CANDLE,
     val alertsEnabled: Boolean = true,
     val cleanSignalsOnly: Boolean = true,
-    val bgScanEnabled: Boolean = false
+    val bgScanEnabled: Boolean = false,
+    val botMaxConcurrentPositions: Int = PaperBotEngine.DEFAULT_MAX_CONCURRENT_POSITIONS,
+    val botMaxOpenPositionsPerRule: Int = PaperBotEngine.DEFAULT_MAX_POSITIONS_PER_RULE,
+    val botDisableDca: Boolean = PaperBotEngine.DEFAULT_DISABLE_DCA
 )
 
 class ScannerViewModel(application: Application) : AndroidViewModel(application) {
@@ -156,14 +166,17 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val client = BinanceFuturesClient()
     private val rateLimiter = client.rateLimiter
     private val wsClient = BinanceMarkPriceWsClient(scope = viewModelScope)
-    private val sessions = ConcurrentHashMap<String, SymbolSession>()
-    private val rowCache = ConcurrentHashMap<String, ScannerRowState>()
+    private val sessions = ConcurrentHashMap<Pair<String, String>, SymbolSession>()
+    private val symbolWindowHistories = ConcurrentHashMap<String, SymbolWindowHistory>()
+    private val rowCache = ConcurrentHashMap<Pair<String, String>, ScannerRowState>()
+    private val lastBgScanCompletedAtMs = ConcurrentHashMap<String, Long>()
     private val latestWsTicks = ConcurrentHashMap<String, MarkPriceWsTick>()
     private val latestLastPrices = ConcurrentHashMap<String, Double>()
     private val hysteresisTracker = StageHysteresisTracker()
     private val alertTracker = SignalAlertNotifier.TransitionAlertTracker()
     private val telemetryHistoryBuffer = TelemetryHistoryBuffer()
     private val ruleEvaluator = RuleEvaluator()
+    private val ruleSkipTracker = RuleSkipTracker()
     private val ruleStore = RuleStore(application)
     private val ruleEventRecorder = RuleEventRecorder(application)
     private val paperBotEngine = PaperBotEngine(application, client.exchangeInfoCache)
@@ -173,6 +186,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private var detailExtraJob: Job? = null
 
     val rules: StateFlow<List<TelemetryRule>> = ruleStore.rules
+    private val _ruleSkipStats = MutableStateFlow<Map<String, RuleSkipStats>>(emptyMap())
+    val ruleSkipStats: StateFlow<Map<String, RuleSkipStats>> = _ruleSkipStats.asStateFlow()
     val recordedEvents: StateFlow<List<RecordedRuleEvent>> = ruleEventRecorder.recordedEvents
     val trackedOutcomes: StateFlow<List<TrackedOutcomeEvent>> = ruleEventRecorder.trackedOutcomes
     val evaluationTraces: StateFlow<List<RuleEvaluationTrace>> = ruleEventRecorder.evaluationTraces
@@ -180,6 +195,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     val closedPaperPositions: StateFlow<List<PaperBotPosition>> = paperBotEngine.closedPositions
     val paperEquityUsd: StateFlow<Double> = paperBotEngine.virtualEquityUsd
     val paperAccountEpoch: StateFlow<PaperBotAccountEpoch> = paperBotEngine.accountEpoch
+    val paperBotLastSkipReason: StateFlow<String?> = paperBotEngine.lastSkipReason
     val compilerStatus: StateFlow<RuleCompilerStatus> = ruleCompiler.status
 
     private val _compiledDraftRule = MutableStateFlow<RuleCompileResult.Success?>(null)
@@ -194,8 +210,15 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             val initialTf = prefs.getTimeframe().let { tf ->
                 supported.firstOrNull { it.equals(tf, ignoreCase = true) } ?: Timeframe.TF_5M.apiValue
             }
+            val initialActiveTfs = MultiTimeframeScheduler.computeActiveTimeframes(
+                uiTimeframe = initialTf,
+                rules = ruleStore.rules.value,
+                openPositions = paperBotEngine.openPositions.value,
+                trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
+            )
             ScannerUiState(
                 timeframe = initialTf,
+                activeScanTimeframes = initialActiveTfs,
                 preset = prefs.getPreset(),
                 cadence = prefs.getCadence(),
                 pinnedSymbols = prefs.getPinnedSymbols(),
@@ -203,13 +226,19 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 valtMoveMode = prefs.getValtMoveMode(),
                 alertsEnabled = prefs.isAlertsEnabled(),
                 cleanSignalsOnly = prefs.getCleanSignalsOnly(),
-                bgScanEnabled = prefs.isBgScanEnabled()
+                bgScanEnabled = prefs.isBgScanEnabled(),
+                botMaxConcurrentPositions = prefs.getBotMaxConcurrentPositions(),
+                botMaxOpenPositionsPerRule = prefs.getBotMaxOpenPositionsPerRule(),
+                botDisableDca = prefs.isBotDisableDca()
             )
         }
     )
     val uiState: StateFlow<ScannerUiState> = _uiState.asStateFlow()
 
     init {
+        paperBotEngine.maxConcurrentPositions = _uiState.value.botMaxConcurrentPositions
+        paperBotEngine.maxOpenPositionsPerRule = _uiState.value.botMaxOpenPositionsPerRule
+        paperBotEngine.disableDca = _uiState.value.botDisableDca
         TelemetryProvider.registerLiveInstances(
             ruleStore = ruleStore,
             ruleEventRecorder = ruleEventRecorder,
@@ -219,13 +248,15 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         observeRateLimiter()
         observeWebSocketPrices()
         observeForegroundServiceState()
+        observeActiveTimeframeDrivers()
         wsClient.start()
         startCadenceTimerLoop()
         if (_uiState.value.bgScanEnabled) {
             val started = ScannerForegroundService.startOrUpdate(
                 context = getApplication(),
                 timeframe = _uiState.value.timeframe,
-                cadenceLabel = _uiState.value.cadence.label
+                cadenceLabel = _uiState.value.cadence.label,
+                activeTimeframes = _uiState.value.activeScanTimeframes
             )
             if (!started) {
                 prefs.setBgScanEnabled(false)
@@ -233,6 +264,46 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         triggerScanNow()
+    }
+
+    private fun observeActiveTimeframeDrivers() {
+        viewModelScope.launch {
+            combine(
+                ruleStore.rules,
+                paperBotEngine.openPositions,
+                ruleEventRecorder.trackedOutcomes
+            ) { currentRules, openPos, outcomes ->
+                Triple(currentRules, openPos, outcomes)
+            }.collect { (currentRules, openPos, outcomes) ->
+                val uiStateSnapshot = _uiState.value
+                val updatedActiveTfs = MultiTimeframeScheduler.computeActiveTimeframes(
+                    uiTimeframe = uiStateSnapshot.timeframe,
+                    rules = currentRules,
+                    openPositions = openPos,
+                    trackedOutcomes = outcomes
+                )
+                if (updatedActiveTfs != uiStateSnapshot.activeScanTimeframes) {
+                    _uiState.update { state ->
+                        val nextActive = MultiTimeframeScheduler.computeActiveTimeframes(
+                            uiTimeframe = state.timeframe,
+                            rules = currentRules,
+                            openPositions = openPos,
+                            trackedOutcomes = outcomes
+                        )
+                        state.copy(activeScanTimeframes = nextActive)
+                    }
+                    if (_uiState.value.bgScanEnabled) {
+                        val latest = _uiState.value
+                        ScannerForegroundService.startOrUpdate(
+                            context = getApplication(),
+                            timeframe = latest.timeframe,
+                            cadenceLabel = latest.cadence.label,
+                            activeTimeframes = latest.activeScanTimeframes
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun observeForegroundServiceState() {
@@ -269,8 +340,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         for (tick in ticks) {
             val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
             val hasPendingOutcome = ruleEventRecorder.hasPendingOutcome(tick.symbol)
-            if (!rowCache.containsKey(tick.symbol) &&
-                !sessions.containsKey(tick.symbol) &&
+            val hasSymbolCache = hasCachedSymbol(tick.symbol)
+            if (!hasSymbolCache &&
                 !hasOpenBot &&
                 !hasPendingOutcome
             ) {
@@ -278,9 +349,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
             latestWsTicks[tick.symbol] = tick
             val effectivePrice = latestLastPrices[tick.symbol]?.takeIf { it > 0.0 } ?: tick.markPrice
-            sessions[tick.symbol]?.let { session ->
-                session.livePrice = effectivePrice
-                session.premiumIndex = tick.toPremiumIndexResponse()
+            val premiumResp = tick.toPremiumIndexResponse()
+            for ((key, session) in sessions) {
+                if (key.first == tick.symbol) {
+                    session.livePrice = effectivePrice
+                    session.premiumIndex = premiumResp
+                }
             }
             if (effectivePrice > 0.0 && hasPendingOutcome) {
                 dueOutcomePrices.add(tick.symbol to effectivePrice)
@@ -321,18 +395,20 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         for (tick in ticks) {
             val hasOpenBot = paperBotEngine.hasOpenPosition(tick.symbol)
             val hasPendingOutcome = ruleEventRecorder.hasPendingOutcome(tick.symbol)
-            if (!rowCache.containsKey(tick.symbol) &&
-                !sessions.containsKey(tick.symbol) &&
+            val hasSymbolCache = hasCachedSymbol(tick.symbol)
+            if (!hasSymbolCache &&
                 !hasOpenBot &&
                 !hasPendingOutcome
             ) {
                 continue
             }
             latestLastPrices[tick.symbol] = tick.lastPrice
-            sessions[tick.symbol]?.let { session ->
-                session.livePrice = tick.lastPrice
-                if (tick.quoteVolume24h > 0.0) {
-                    session.quoteVolume24h = tick.quoteVolume24h
+            for ((key, session) in sessions) {
+                if (key.first == tick.symbol) {
+                    session.livePrice = tick.lastPrice
+                    if (tick.quoteVolume24h > 0.0) {
+                        session.quoteVolume24h = tick.quoteVolume24h
+                    }
                 }
             }
             if (tick.lastPrice > 0.0 && hasPendingOutcome) {
@@ -367,12 +443,17 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun hasCachedSymbol(symbol: String): Boolean =
+        rowCache.keys.any { it.first == symbol } || sessions.keys.any { it.first == symbol }
+
     private fun resolveFundingContext(symbol: String): Pair<Double?, Long?> {
         val wsTick = latestWsTicks[symbol]
         if (wsTick != null) {
             return wsTick.lastFundingRate to wsTick.nextFundingTimeMs
         }
-        val prem = sessions[symbol]?.premiumIndex
+        val uiTf = _uiState.value.timeframe
+        val prem = sessions[symbol to uiTf]?.premiumIndex
+            ?: sessions.entries.firstOrNull { it.key.first == symbol && it.value.premiumIndex != null }?.value?.premiumIndex
         if (prem != null && prem.nextFundingTime > 0L) {
             val rate = prem.lastFundingRate.toDoubleOrNull()?.takeIf { it.isFinite() }
             return rate to prem.nextFundingTime
@@ -385,23 +466,31 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         newPrice: Double,
         newQuoteVolume24h: Double = 0.0
     ): Boolean {
-        val existingRow = rowCache[symbol] ?: return false
-        val updatedRow = applyPriceTickToRow(
-            existingRow = existingRow,
-            newPrice = newPrice,
-            newQuoteVolume24h = newQuoteVolume24h
-        ) ?: return false
-        rowCache[symbol] = updatedRow
-        return true
+        val uiTf = _uiState.value.timeframe
+        var uiRowUpdated = false
+        for ((key, existingRow) in rowCache) {
+            if (key.first != symbol) continue
+            val updatedRow = applyPriceTickToRow(
+                existingRow = existingRow,
+                newPrice = newPrice,
+                newQuoteVolume24h = newQuoteVolume24h
+            ) ?: continue
+            rowCache[key] = updatedRow
+            if (key.second.equals(uiTf, ignoreCase = true)) {
+                uiRowUpdated = true
+            }
+        }
+        return uiRowUpdated
     }
 
     private fun emitInPlacePriceUpdates(updatedSymbols: Set<String>) {
         _uiState.update { state ->
+            val tf = state.timeframe
             val updatedAll = state.allRows.map { row ->
-                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+                if (row.symbol in updatedSymbols) rowCache[row.symbol to tf] ?: row else row
             }
             val mappedFiltered = state.filteredRows.map { row ->
-                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+                if (row.symbol in updatedSymbols) rowCache[row.symbol to tf] ?: row else row
             }
             val updatedFiltered = if (state.sortColumn == SortColumn.PRICE) {
                 sortRows(mappedFiltered, SortColumn.PRICE, state.sortAscending)
@@ -409,10 +498,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 mappedFiltered
             }
             val updatedBullSpotlights = state.earlyBullSpotlights.map { row ->
-                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+                if (row.symbol in updatedSymbols) rowCache[row.symbol to tf] ?: row else row
             }
             val updatedBearSpotlights = state.earlyBearSpotlights.map { row ->
-                if (row.symbol in updatedSymbols) rowCache[row.symbol] ?: row else row
+                if (row.symbol in updatedSymbols) rowCache[row.symbol to tf] ?: row else row
             }
             state.copy(
                 allRows = updatedAll,
@@ -497,28 +586,36 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
         prefs.setTimeframe(canonicalTf)
         scanJob?.cancel()
-        sessions.values.forEach { it.clearForTimeframeSwitch(canonicalTf) }
-        rowCache.clear()
+
+        val warmRows = rowCache.entries
+            .filter { it.key.second.equals(canonicalTf, ignoreCase = true) }
+            .map { it.value }
+        val updatedActiveTfs = MultiTimeframeScheduler.computeActiveTimeframes(
+            uiTimeframe = canonicalTf,
+            rules = ruleStore.rules.value,
+            openPositions = paperBotEngine.openPositions.value,
+            trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
+        )
 
         _uiState.update { state ->
-            state.copy(
-                timeframe = canonicalTf,
-                targetVolPct = prefs.getTargetVolPct(canonicalTf),
-                isScanning = false,
-                scanProgressCompleted = 0,
-                scanProgressTotal = 0,
-                allRows = emptyList(),
-                filteredRows = emptyList(),
-                filterCounts = emptyMap(),
-                earlyBullSpotlights = emptyList(),
-                earlyBearSpotlights = emptyList()
+            recomputeDerivedLists(
+                state.copy(
+                    timeframe = canonicalTf,
+                    activeScanTimeframes = updatedActiveTfs,
+                    targetVolPct = prefs.getTargetVolPct(canonicalTf),
+                    isScanning = false,
+                    scanProgressCompleted = 0,
+                    scanProgressTotal = 0,
+                    allRows = warmRows
+                )
             )
         }
         if (_uiState.value.bgScanEnabled) {
             ScannerForegroundService.startOrUpdate(
                 context = getApplication(),
                 timeframe = canonicalTf,
-                cadenceLabel = _uiState.value.cadence.label
+                cadenceLabel = _uiState.value.cadence.label,
+                activeTimeframes = updatedActiveTfs
             )
         }
         launchScanCycle()
@@ -558,10 +655,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             )
         }
         if (_uiState.value.bgScanEnabled) {
+            val latest = _uiState.value
             ScannerForegroundService.startOrUpdate(
                 context = getApplication(),
-                timeframe = _uiState.value.timeframe,
-                cadenceLabel = cadence.label
+                timeframe = latest.timeframe,
+                cadenceLabel = cadence.label,
+                activeTimeframes = latest.activeScanTimeframes
             )
         }
     }
@@ -588,7 +687,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             val started = ScannerForegroundService.startOrUpdate(
                 context = getApplication(),
                 timeframe = state.timeframe,
-                cadenceLabel = state.cadence.label
+                cadenceLabel = state.cadence.label,
+                activeTimeframes = state.activeScanTimeframes
             )
             prefs.setBgScanEnabled(started)
             _uiState.update { it.copy(bgScanEnabled = started) }
@@ -669,83 +769,98 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    private fun recomputeRowValt(
+        existing: ScannerRowState,
+        targetVolPct: Double,
+        moveMode: ValtMoveMode
+    ): ScannerRowState {
+        val session = sessions[existing.symbol to existing.timeframe]
+        val newValt = if (session != null && session.klines.isNotEmpty()) {
+            ValtEngine.evaluate(
+                session = session,
+                timeframe = existing.timeframe,
+                targetVolPct = targetVolPct,
+                moveMode = moveMode
+            )
+        } else {
+            val spec = ValtEngine.defaultSpecForTimeframe(existing.timeframe)
+            val safeTarget = targetVolPct.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
+            val newScale = (existing.valtState.rawIntensityYardstick / safeTarget).coerceIn(0.0, 1.0)
+            existing.valtState.copy(
+                moveMode = moveMode,
+                targetVolPct = safeTarget,
+                highIntensityPct = spec.highIntensityPct,
+                volScaleFactor = newScale,
+                isDeadMarket = newScale < 1.0,
+                isHighIntensity = existing.valtState.rawIntensityYardstick >= spec.highIntensityPct
+            )
+        }
+
+        val newFlags = ScannerEvaluator.computeWarningFlags(
+            card6 = existing.card6,
+            card7 = existing.card7,
+            card8 = existing.card8,
+            stageOverride = existing.confirmedStage,
+            valtState = newValt
+        )
+        val newCleanBull = ScannerEvaluator.evaluateCleanEarlyBull(
+            confirmedStage = existing.confirmedStage,
+            card6 = existing.card6,
+            card7 = existing.card7,
+            card8 = existing.card8,
+            warningFlags = newFlags,
+            valtState = newValt,
+            timeframe = existing.timeframe
+        )
+        val newCleanBear = ScannerEvaluator.evaluateCleanEarlyBear(
+            confirmedStage = existing.confirmedStage,
+            card6 = existing.card6,
+            card7 = existing.card7,
+            card8 = existing.card8,
+            warningFlags = newFlags,
+            valtState = newValt,
+            timeframe = existing.timeframe,
+            confirmedBearSubStage = existing.confirmedBearSubStage
+        )
+        val newIsAPlusLong = ScannerEvaluator.evaluateAPlusLongSignal(
+            confirmedStage = existing.confirmedStage,
+            card6 = existing.card6,
+            card7 = existing.card7,
+            card8 = existing.card8,
+            warningFlags = newFlags,
+            valtState = newValt
+        )
+        val newIsAPlusShort = ScannerEvaluator.evaluateAPlusShortSignal(
+            confirmedStage = existing.confirmedStage,
+            confirmedBearSubStage = existing.confirmedBearSubStage,
+            card6 = existing.card6,
+            card7 = existing.card7,
+            card8 = existing.card8,
+            warningFlags = newFlags,
+            valtState = newValt
+        )
+        return existing.copy(
+            valtState = newValt,
+            warningFlags = newFlags,
+            cleanBullChecklist = newCleanBull,
+            cleanBearChecklist = newCleanBear,
+            isAPlusLongSignal = newIsAPlusLong,
+            isAPlusShortSignal = newIsAPlusShort
+        )
+    }
+
     private fun recomputeAllRowsValt(targetVolPct: Double, moveMode: ValtMoveMode) {
+        // Keep cached background TF rows aligned with updated VALT moveMode / per-TF target settings
+        for ((key, existing) in rowCache) {
+            if (!key.second.equals(_uiState.value.timeframe, ignoreCase = true)) {
+                val tfTarget = prefs.getTargetVolPct(existing.timeframe)
+                rowCache[key] = recomputeRowValt(existing, tfTarget, moveMode)
+            }
+        }
         _uiState.update { state ->
             val updatedRows = state.allRows.map { existing ->
-                val session = sessions[existing.symbol]
-                val newValt = if (session != null && session.klines.isNotEmpty()) {
-                    ValtEngine.evaluate(
-                        session = session,
-                        timeframe = existing.timeframe,
-                        targetVolPct = targetVolPct,
-                        moveMode = moveMode
-                    )
-                } else {
-                    val spec = ValtEngine.defaultSpecForTimeframe(existing.timeframe)
-                    val safeTarget = targetVolPct.coerceIn(ValtEngine.MIN_TARGET_VOL_PCT, ValtEngine.MAX_TARGET_VOL_PCT)
-                    val newScale = (existing.valtState.rawIntensityYardstick / safeTarget).coerceIn(0.0, 1.0)
-                    existing.valtState.copy(
-                        moveMode = moveMode,
-                        targetVolPct = safeTarget,
-                        highIntensityPct = spec.highIntensityPct,
-                        volScaleFactor = newScale,
-                        isDeadMarket = newScale < 1.0,
-                        isHighIntensity = existing.valtState.rawIntensityYardstick >= spec.highIntensityPct
-                    )
-                }
-
-                val newFlags = ScannerEvaluator.computeWarningFlags(
-                    card6 = existing.card6,
-                    card7 = existing.card7,
-                    card8 = existing.card8,
-                    stageOverride = existing.confirmedStage,
-                    valtState = newValt
-                )
-                val newCleanBull = ScannerEvaluator.evaluateCleanEarlyBull(
-                    confirmedStage = existing.confirmedStage,
-                    card6 = existing.card6,
-                    card7 = existing.card7,
-                    card8 = existing.card8,
-                    warningFlags = newFlags,
-                    valtState = newValt,
-                    timeframe = existing.timeframe
-                )
-                val newCleanBear = ScannerEvaluator.evaluateCleanEarlyBear(
-                    confirmedStage = existing.confirmedStage,
-                    card6 = existing.card6,
-                    card7 = existing.card7,
-                    card8 = existing.card8,
-                    warningFlags = newFlags,
-                    valtState = newValt,
-                    timeframe = existing.timeframe,
-                    confirmedBearSubStage = existing.confirmedBearSubStage
-                )
-                val newIsAPlusLong = ScannerEvaluator.evaluateAPlusLongSignal(
-                    confirmedStage = existing.confirmedStage,
-                    card6 = existing.card6,
-                    card7 = existing.card7,
-                    card8 = existing.card8,
-                    warningFlags = newFlags,
-                    valtState = newValt
-                )
-                val newIsAPlusShort = ScannerEvaluator.evaluateAPlusShortSignal(
-                    confirmedStage = existing.confirmedStage,
-                    confirmedBearSubStage = existing.confirmedBearSubStage,
-                    card6 = existing.card6,
-                    card7 = existing.card7,
-                    card8 = existing.card8,
-                    warningFlags = newFlags,
-                    valtState = newValt
-                )
-                val updated = existing.copy(
-                    valtState = newValt,
-                    warningFlags = newFlags,
-                    cleanBullChecklist = newCleanBull,
-                    cleanBearChecklist = newCleanBear,
-                    isAPlusLongSignal = newIsAPlusLong,
-                    isAPlusShortSignal = newIsAPlusShort
-                )
-                rowCache[existing.symbol] = updated
+                val updated = recomputeRowValt(existing, targetVolPct, moveMode)
+                rowCache[existing.symbol to existing.timeframe] = updated
                 updated
             }
             recomputeDerivedLists(
@@ -767,8 +882,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         }
         prefs.setPinnedSymbols(updatedPinned)
 
-        rowCache[symbol]?.let { existing ->
-            rowCache[symbol] = existing.copy(isPinned = symbol in updatedPinned)
+        for ((key, existing) in rowCache) {
+            if (key.first == symbol) {
+                rowCache[key] = existing.copy(isPinned = symbol in updatedPinned)
+            }
         }
 
         _uiState.update { state ->
@@ -790,6 +907,11 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         if (clean !in currentPinned) {
             val updatedPinned = currentPinned + clean
             prefs.setPinnedSymbols(updatedPinned)
+            for ((key, existing) in rowCache) {
+                if (key.first == clean) {
+                    rowCache[key] = existing.copy(isPinned = true)
+                }
+            }
             _uiState.update { state ->
                 val updatedRows = state.allRows.map { row ->
                     if (row.symbol == clean) row.copy(isPinned = true) else row
@@ -922,18 +1044,51 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
 
-                // Prune stale unpinned sessions (> 15 minutes unseen)
-                val nowCutoff = System.currentTimeMillis() - SESSION_STALE_MS
-                val staleKeys = sessions.entries
-                    .filter { (sym, sess) -> sym !in validPinned && sess.lastSeenMs < nowCutoff }
-                    .map { it.key }
-                staleKeys.forEach { sym ->
-                    sessions.remove(sym)
-                    rowCache.remove(sym)
+                val cycleStartMs = System.currentTimeMillis()
+                val activeTfs = MultiTimeframeScheduler.computeActiveTimeframes(
+                    uiTimeframe = tf,
+                    rules = ruleStore.rules.value,
+                    openPositions = paperBotEngine.openPositions.value,
+                    trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
+                )
+                val dueBgTfs = activeTfs.filter { candidateTf ->
+                    !candidateTf.equals(tf, ignoreCase = true) &&
+                        MultiTimeframeScheduler.isBackgroundTimeframeDue(
+                            timeframe = candidateTf,
+                            lastCompletedAtMs = lastBgScanCompletedAtMs[candidateTf] ?: 0L,
+                            nowMs = cycleStartMs
+                        )
                 }
 
-                // Remove unpinned rows not in active scanQueue from visible list at cycle start?
-                // Keep existing rows while updating, then trim rows outside scanQueue at completion.
+                // Prune stale unpinned sessions unless protected by an open position/outcome or slower BG cadence
+                val protectedKeys = buildSet {
+                    paperBotEngine.openPositions.value.filter { it.isOpen }.forEach { add(it.symbol to it.timeframe) }
+                    ruleEventRecorder.trackedOutcomes.value.filter { !it.isResolved }.forEach { add(it.symbol to it.timeframe) }
+                }
+                val staleKeys = sessions.entries
+                    .filter { (key, sess) ->
+                        val (sym, sessTf) = key
+                        val staleCutoff = cycleStartMs - MultiTimeframeScheduler.staleCutoffForTimeframeMs(
+                            timeframe = sessTf,
+                            defaultStaleMs = SESSION_STALE_MS
+                        )
+                        sym !in validPinned &&
+                            key !in protectedKeys &&
+                            sess.lastSeenMs < staleCutoff
+                    }
+                    .map { it.key }
+                staleKeys.forEach { key ->
+                    sessions.remove(key)
+                    rowCache.remove(key)
+                }
+                val activeHistorySymbols = sessions.keys.map { it.first }.toHashSet()
+                symbolWindowHistories.keys.filter { it !in activeHistorySymbols }.forEach {
+                    symbolWindowHistories.remove(it)
+                }
+
+                val cycleCache = ScanCycleTelemetryCache()
+
+                // 1) Primary UI timeframe scan
                 var completed = 0
                 val progressLock = Any()
 
@@ -949,14 +1104,16 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                     symbol = sym,
                                     timeframe = tf,
                                     ticker = ticker,
-                                    isPinned = sym in _uiState.value.pinnedSymbols
+                                    isPinned = sym in _uiState.value.pinnedSymbols,
+                                    cycleCache = cycleCache,
+                                    isUiTimeframe = true
                                 )
                             }
                             synchronized(progressLock) {
                                 completed++
                             }
                             _uiState.update { state ->
-                                val activeRows = scanQueue.mapNotNull { rowCache[it] }
+                                val activeRows = scanQueue.mapNotNull { rowCache[it to tf] }
                                 val next = state.copy(
                                     scanProgressCompleted = completed,
                                     allRows = activeRows
@@ -969,15 +1126,18 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val finalQueueSet = scanQueue.toHashSet()
-                rowCache.keys.filter { it !in finalQueueSet }.forEach { rowCache.remove(it) }
+                rowCache.keys
+                    .filter { it.second.equals(tf, ignoreCase = true) && it.first !in finalQueueSet }
+                    .forEach { rowCache.remove(it) }
 
                 val completedAt = System.currentTimeMillis()
-                val finalRows = scanQueue.mapNotNull { rowCache[it] }
+                val finalRows = scanQueue.mapNotNull { rowCache[it to tf] }
                 _uiState.update { state ->
                     val cadenceSec = state.cadence.seconds
                     recomputeDerivedLists(
                         state.copy(
                             isScanning = false,
+                            activeScanTimeframes = activeTfs,
                             lastScanCompletedAtMs = completedAt,
                             nextScanCountdownSec = if (state.cadence == ScanCadence.MANUAL) 0 else cadenceSec,
                             allRows = finalRows
@@ -985,7 +1145,55 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 withContext(Dispatchers.IO) {
-                    evaluateTelemetryRulesForBatch(finalRows)
+                    evaluateTelemetryRulesForBatch(finalRows, uiTimeframe = tf)
+                }
+
+                // 2) Secondary due background timeframe scans (isolated state, shared REST cycleCache)
+                for (bgTf in dueBgTfs) {
+                    if (computePauseRemainingSec(rateLimiter.telemetry.value) > 0) {
+                        break
+                    }
+                    val bgQueue = MultiTimeframeScheduler.buildTimeframeScanQueue(
+                        baseQueue = scanQueue,
+                        timeframe = bgTf,
+                        validSymbolSet = validSymbolSet,
+                        openPositions = paperBotEngine.openPositions.value,
+                        trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
+                    )
+                    if (bgQueue.isEmpty()) continue
+
+                    coroutineScope {
+                        val bgJobs = bgQueue.map { sym ->
+                            launch {
+                                rateLimiter.withSymbolSlot {
+                                    val stagger = rateLimiter.interSymbolStaggerMs()
+                                    if (stagger > 0L) delay(stagger)
+
+                                    val ticker = tickerBySymbol[sym]
+                                    scanSingleSymbol(
+                                        symbol = sym,
+                                        timeframe = bgTf,
+                                        ticker = ticker,
+                                        isPinned = sym in _uiState.value.pinnedSymbols,
+                                        cycleCache = cycleCache,
+                                        isUiTimeframe = false
+                                    )
+                                }
+                            }
+                        }
+                        bgJobs.forEach { it.join() }
+                    }
+
+                    val bgQueueSet = bgQueue.toHashSet()
+                    rowCache.keys
+                        .filter { it.second.equals(bgTf, ignoreCase = true) && it.first !in bgQueueSet }
+                        .forEach { rowCache.remove(it) }
+
+                    val bgRows = bgQueue.mapNotNull { rowCache[it to bgTf] }
+                    lastBgScanCompletedAtMs[bgTf] = System.currentTimeMillis()
+                    withContext(Dispatchers.IO) {
+                        evaluateTelemetryRulesForBatch(bgRows, uiTimeframe = tf)
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -1006,9 +1214,13 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         symbol: String,
         timeframe: String,
         ticker: Ticker24hrResponse?,
-        isPinned: Boolean
+        isPinned: Boolean,
+        cycleCache: ScanCycleTelemetryCache,
+        isUiTimeframe: Boolean
     ) {
-        val bundle = runCatching { client.fetchSymbolTelemetry(symbol, timeframe) }.getOrNull() ?: return
+        val bundle = runCatching {
+            client.fetchSymbolTelemetry(symbol = symbol, timeframe = timeframe, cycleCache = cycleCache)
+        }.getOrNull() ?: return
         val nowMs = System.currentTimeMillis()
         val wsTick = latestWsTicks[symbol]
         val liveLastPrice = latestLastPrices[symbol]
@@ -1020,7 +1232,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             ?: 0.0
         val effectivePremium = wsTick?.toPremiumIndexResponse() ?: bundle.premiumIndex
 
-        val session = sessions.getOrPut(symbol) { SymbolSession(symbol) }
+        val sharedWindowHistory = symbolWindowHistories.getOrPut(symbol) { SymbolWindowHistory() }
+        val sessionKey = symbol to timeframe
+        val session = sessions.getOrPut(sessionKey) { SymbolSession(symbol, sharedWindowHistory) }
         session.updateTelemetry(
             timeframe = timeframe,
             livePrice = livePrice,
@@ -1083,27 +1297,29 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             nowMs = nowMs
         )
 
-        val previousRow = rowCache[symbol]
-        rowCache[symbol] = row
-        val uiSnapshot = _uiState.value
-        val alertEvent = if (previousRow == null && transition == null) {
-            alertTracker.markBaselineIfAlreadyClean(row)
-            null
-        } else {
-            alertTracker.evaluateAlertEvent(
-                transition = transition,
-                row = row,
-                alertsEnabled = uiSnapshot.alertsEnabled,
-                cleanSignalsOnly = uiSnapshot.cleanSignalsOnly
-            )
-        }
-        if (alertEvent != null) {
-            alertNotifier.notifyTransition(alertEvent, row)
-        }
-        if (transition != null) {
-            _uiState.update { state ->
-                val updatedLog = (listOf(transition) + state.transitionLog).take(MAX_TRANSITION_LOG)
-                state.copy(transitionLog = updatedLog)
+        val previousRow = rowCache[sessionKey]
+        rowCache[sessionKey] = row
+        if (isUiTimeframe) {
+            val uiSnapshot = _uiState.value
+            val alertEvent = if (previousRow == null && transition == null) {
+                alertTracker.markBaselineIfAlreadyClean(row)
+                null
+            } else {
+                alertTracker.evaluateAlertEvent(
+                    transition = transition,
+                    row = row,
+                    alertsEnabled = uiSnapshot.alertsEnabled,
+                    cleanSignalsOnly = uiSnapshot.cleanSignalsOnly
+                )
+            }
+            if (alertEvent != null) {
+                alertNotifier.notifyTransition(alertEvent, row)
+            }
+            if (transition != null) {
+                _uiState.update { state ->
+                    val updatedLog = (listOf(transition) + state.transitionLog).take(MAX_TRANSITION_LOG)
+                    state.copy(transitionLog = updatedLog)
+                }
             }
         }
     }
@@ -1204,8 +1420,24 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         ruleStore.toggleRule(ruleId)
     }
 
+    fun updateRuleTimeframeFilter(ruleId: String, timeframeFilter: String?) {
+        ruleStore.updateTimeframeFilter(ruleId, timeframeFilter)
+    }
+
+    fun saveEditedRuleJson(originalRuleId: String, rawJson: String): String? {
+        return when (val result = ruleCompiler.validateEditedRuleJson(originalRuleId, rawJson)) {
+            is RuleCompileResult.Success -> {
+                ruleStore.upsertRule(result.rule)
+                null
+            }
+            is RuleCompileResult.Failure -> result.reason
+        }
+    }
+
     fun deleteRule(ruleId: String) {
         ruleStore.deleteRule(ruleId)
+        ruleSkipTracker.removeRule(ruleId)
+        _ruleSkipStats.value = ruleSkipTracker.snapshot()
     }
 
     fun openRuleHarvesterSheet() {
@@ -1218,6 +1450,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun resetDefaultRules() {
         ruleStore.resetDefaults()
+        ruleSkipTracker.clear()
+        _ruleSkipStats.value = emptyMap()
     }
 
     fun exportRuleOutcomesCsv(): String = ruleEventRecorder.exportOutcomesCsv()
@@ -1251,6 +1485,32 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     fun resetPaperAccount() {
         viewModelScope.launch(Dispatchers.IO) {
             paperBotEngine.resetPaperAccount()
+        }
+    }
+
+    fun setBotMaxConcurrentPositions(value: Int) {
+        val clamped = value.coerceIn(1, PaperBotEngine.MAX_OPEN_POSITIONS)
+        prefs.setBotMaxConcurrentPositions(clamped)
+        paperBotEngine.maxConcurrentPositions = clamped
+        _uiState.update { it.copy(botMaxConcurrentPositions = clamped) }
+    }
+
+    fun setBotMaxOpenPositionsPerRule(value: Int) {
+        val clamped = value.coerceIn(0, PaperBotEngine.MAX_OPEN_POSITIONS)
+        prefs.setBotMaxOpenPositionsPerRule(clamped)
+        paperBotEngine.maxOpenPositionsPerRule = clamped
+        _uiState.update { it.copy(botMaxOpenPositionsPerRule = clamped) }
+    }
+
+    fun setBotDisableDca(disabled: Boolean) {
+        prefs.setBotDisableDca(disabled)
+        paperBotEngine.disableDca = disabled
+        _uiState.update { it.copy(botDisableDca = disabled) }
+    }
+
+    fun clearResolvedOutcomes() {
+        viewModelScope.launch(Dispatchers.IO) {
+            ruleEventRecorder.clearResolvedOutcomes()
         }
     }
 
@@ -1298,10 +1558,18 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         ruleCompiler.clearLastError()
     }
 
-    private fun evaluateTelemetryRulesForBatch(rows: List<ScannerRowState>) {
+    private fun evaluateTelemetryRulesForBatch(
+        rows: List<ScannerRowState>,
+        uiTimeframe: String
+    ) {
         if (rows.isEmpty()) return
+        val batchTf = rows.first().timeframe
         val allRules = ruleStore.rules.value
-        val enabledRules = allRules.filter { it.enabled }
+        val enabledRules = MultiTimeframeScheduler.selectRulesForBatch(
+            batchTimeframe = batchTf,
+            uiTimeframe = uiTimeframe,
+            rules = allRules
+        )
         val alertsEnabled = _uiState.value.alertsEnabled
         val marketContextByTf = telemetryHistoryBuffer.recordBatchMarketContext(rows)
         var anyRecorderMutation = false
@@ -1325,6 +1593,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             if (enabledRules.isEmpty()) continue
             for (rule in enabledRules) {
                 val result = ruleEvaluator.evaluate(rule, history)
+                ruleSkipTracker.record(result)
                 if (!result.matched) continue
                 if (result.suppressedByCooldown) {
                     ruleEventRecorder.recordEvaluationTrace(
@@ -1354,6 +1623,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     ?.postTriggerScans
                 var triggerObservationId: String? = null
                 var recordedExplicitSnapshot = false
+                var hasTagAction = false
+                var registeredNewOutcome = false
                 for (action in result.actionsToTrigger) {
                     when (action) {
                         is AlertAction -> {
@@ -1383,6 +1654,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             }
                         }
                         is TagEventAction -> {
+                            hasTagAction = true
                             val tracked = ruleEventRecorder.registerOutcomeTag(
                                 rule = rule,
                                 action = action,
@@ -1392,14 +1664,17 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                 matchedConditionsSummary = result.matchedConditionsSummary,
                                 persistImmediately = false
                             )
-                            if (tracked != null && triggerObservationId == null) {
-                                triggerObservationId = tracked.id
+                            if (tracked != null) {
+                                registeredNewOutcome = true
+                                if (triggerObservationId == null) {
+                                    triggerObservationId = tracked.id
+                                }
                             }
                         }
                         is PaperBotAction -> Unit
                     }
                 }
-                if (!recordedExplicitSnapshot) {
+                if (!recordedExplicitSnapshot && (!hasTagAction || registeredNewOutcome)) {
                     val autoTag = result.actionsToTrigger
                         .filterIsInstance<TagEventAction>()
                         .firstOrNull()
@@ -1435,6 +1710,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
         }
 
+        _ruleSkipStats.value = ruleSkipTracker.snapshot()
         ruleEventRecorder.onScanBatch(
             rows = rows,
             marketContextByTimeframe = marketContextByTf,

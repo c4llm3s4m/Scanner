@@ -153,18 +153,20 @@ class PaperBotEngineTest {
         assertEquals(PaperBotAction.MAX_LEVERAGE, pos.leverage) // 5x hard cap
         assertTrue(pos.isolatedMarginOnly)
         assertEquals(PaperBotAction.MIN_SL_PCT, pos.stopLossPct, 1e-9) // 0.5% min SL
-        // Default maxDcaEntries = 2 -> perTrancheMaxMargin = 1000 * 25% / 2 = $125 (12.5% of equity)
-        assertEquals(125.0, pos.marginUsd, 1e-9)
-        assertEquals(625.0, pos.notionalUsd, 1e-9)
+        // Default disableDca = true -> effectiveMaxDcaEntries = 1 -> perTrancheMaxMargin = 1000 * 25% / 1 = $250
+        assertEquals(1, pos.maxDcaEntries)
+        assertEquals(250.0, pos.marginUsd, 1e-9)
+        assertEquals(1250.0, pos.notionalUsd, 1e-9)
         assertEquals(99.5, pos.stopLossPrice, 1e-9)
         assertEquals(104.0, pos.takeProfitPrice, 1e-9)
-        assertEquals(875.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(750.0, engine.virtualEquityUsd.value, 1e-9)
 
         // Duplicate (ruleId, symbol, timeframe) at same price must be blocked
         val duplicate = engine.openPosition(rule, action, sampleRow(symbol = "BTCUSDT", livePrice = 100.0))
         assertNull(duplicate)
 
-        // Uncapped smaller margin case: 0.5% risk with 5.0% SL -> $875 * 0.5% / 5% = $87.5 (< 12.5% per-tranche cap of $125)
+        // Uncapped smaller margin case uses totalAccountEquity ($750 free + $250 open = $1,000):
+        // $1,000 * 0.5% / 5% = $100 (< $250 cap)
         val smallerAction = PaperBotAction(
             side = "SHORT",
             maxLeverage = 2,
@@ -175,11 +177,11 @@ class PaperBotEngineTest {
         val pos2 = engine.openPosition(rule, smallerAction, sampleRow(symbol = "SOLUSDT", livePrice = 200.0))
         assertNotNull(pos2)
         requireNotNull(pos2)
-        assertEquals(87.5, pos2.marginUsd, 1e-9)
-        assertEquals(175.0, pos2.notionalUsd, 1e-9)
+        assertEquals(100.0, pos2.marginUsd, 1e-9)
+        assertEquals(200.0, pos2.notionalUsd, 1e-9)
         assertEquals(210.0, pos2.stopLossPrice, 1e-9)
         assertEquals(180.0, pos2.takeProfitPrice, 1e-9)
-        assertEquals(787.5, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(650.0, engine.virtualEquityUsd.value, 1e-9)
     }
 
     @Test
@@ -218,7 +220,7 @@ class PaperBotEngineTest {
         assertEquals(10.0, liveOpen.unrealizedPnlPct, 1e-6)
         assertEquals(25.0, liveOpen.unrealizedPnlUsd, 1e-6)
 
-        // Gapped TP fill at 106.0 (+6% * 4x = +24% ROE = +$60 gross PnL, -$1.00 fees = +$59.00 net)
+        // Gapped TP fill at 106.0 (+6% * 4x = +24% ROE = +$60 gross PnL; fees = $0.50 entry + $0.53 exit = $1.03 -> +$58.97 net)
         assertEquals(1, engine.onLivePriceTick("ADAUSDT", 106.0, nowMs = 3_000_000L))
         assertTrue(engine.openPositions.value.isEmpty())
         assertEquals(1, engine.closedPositions.value.size)
@@ -227,21 +229,21 @@ class PaperBotEngineTest {
         assertEquals(106.0, closedTp.exitPrice ?: 0.0, 1e-9)
         assertEquals(24.0, closedTp.realizedPnlPct ?: 0.0, 1e-6)
         assertEquals(60.0, closedTp.realizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(59.0, closedTp.netRealizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(1059.0, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(58.97, closedTp.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(1058.97, engine.virtualEquityUsd.value, 1e-6)
 
         // Open second LONG and hit gapped SL beyond liquidation (-30% drop at 4x -> clamped to -100% isolated floor)
         val opened2 = engine.openPosition(rule, action, sampleRow(symbol = "AVAXUSDT", livePrice = 100.0))
         assertNotNull(opened2)
-        // margin = 1059 * 0.25 = 264.75, remaining free equity = 794.25
-        assertEquals(794.25, engine.virtualEquityUsd.value, 1e-6)
+        // margin = 1058.97 * 0.25 = 264.7425, remaining free equity = 794.2275
+        assertEquals(794.2275, engine.virtualEquityUsd.value, 1e-6)
         assertEquals(1, engine.onLivePriceTick("AVAXUSDT", 70.0, nowMs = 4_000_000L))
         val closedSl = engine.closedPositions.value.first()
         assertEquals(PaperBotEngine.REASON_STOP_LOSS, closedSl.exitReason)
         assertEquals(-100.0, closedSl.realizedPnlPct ?: 0.0, 1e-6)
-        assertEquals(-264.75, closedSl.realizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(-264.75, closedSl.netRealizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(794.25, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(-264.7425, closedSl.realizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(-264.7425, closedSl.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(794.2275, engine.virtualEquityUsd.value, 1e-6)
     }
 
     @Test
@@ -251,28 +253,28 @@ class PaperBotEngineTest {
         val sniperRule = RuleStore.defaultPresets().first { it.id == "preset_distribution_fade_sniper" }
         val sniperAction = sniperRule.actions.filterIsInstance<PaperBotAction>().first()
 
-        // Open SHORT at 100.0 (3x, SL 2% = 102.0, TP 3% = 97.0, default maxDcaEntries = 2 -> tranche 1 margin = 125)
+        // Open SHORT at 100.0 (3x, SL 2% = 102.0, TP 3% = 97.0, disableDca = true -> effectiveMaxDcaEntries = 1 -> margin = 250)
         val p1 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "DOGEUSDT", livePrice = 100.0))
         assertNotNull(p1)
         requireNotNull(p1)
         assertEquals("SHORT", p1.side)
-        assertEquals(125.0, p1.marginUsd, 1e-9)
+        assertEquals(250.0, p1.marginUsd, 1e-9)
         assertEquals(102.0, p1.stopLossPrice, 1e-9)
         assertEquals(97.0, p1.takeProfitPrice, 1e-9)
 
-        // Hit TP at 97.0 (+3% * 3x = +9% gross ROE = +$11.25, -$0.375 fees = +$10.875 net)
+        // Hit TP at 97.0 (+3% * 3x = +9% gross ROE = +$22.50; fees = $0.375 entry + $0.36375 exit = $0.73875 -> +$21.76125 net)
         assertEquals(1, engine.onLivePriceTick("DOGEUSDT", 97.0, nowMs = 5_000_000L))
-        assertEquals(1010.875, engine.virtualEquityUsd.value, 1e-6)
+        assertEquals(1021.76125, engine.virtualEquityUsd.value, 1e-6)
         assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, engine.closedPositions.value.first().exitReason)
 
-        // Open second SHORT and hit SL at 102.0 (-2% * 3x = -6% gross ROE - 0.30% fees ROE = -6.30% net)
+        // Open second SHORT and hit SL at 102.0 (-2% * 3x = -6% gross ROE - 0.15% entryFee - 0.153% exitFee = -6.303% net)
         val p2 = engine.openPosition(sniperRule, sniperAction, sampleRow(symbol = "XRPUSDT", livePrice = 100.0))
         assertNotNull(p2)
         requireNotNull(p2)
-        val p2Margin = p2.marginUsd // 1010.875 * 0.125 = 126.359375
+        val p2Margin = p2.marginUsd // 1021.76125 * 0.25 = 255.4403125
         assertEquals(1, engine.onLivePriceTick("XRPUSDT", 102.0, nowMs = 6_000_000L))
         assertEquals(PaperBotEngine.REASON_STOP_LOSS, engine.closedPositions.value.first().exitReason)
-        val expectedAfterSl = 1010.875 - p2Margin * 0.063
+        val expectedAfterSl = 1021.76125 - p2Margin * 0.06303
         assertEquals(expectedAfterSl, engine.virtualEquityUsd.value, 1e-6)
 
         // Open third SHORT, tick to 99.0 (+3% ROE), then manual close & reload from disk
@@ -805,7 +807,7 @@ class PaperBotEngineTest {
         assertTrue(lines[1].contains("\"MAE MFE, Bot\""))
         assertTrue(
             lines[1].contains(
-                ",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000,1,1.0000,0.0000,17.6000,1000.0000,44.0000,,paperbot_net_v2,"
+                ",BTCUSDT,5m,LONG,4,250.0000,100,104.5,TAKE_PROFIT,18.0000,45.0000,-8.0000,18.0000,50,1,50,2,1000000,1040000,1,1.0225,0.0000,17.5910,1000.0000,43.9775,,paperbot_net_v2,"
             )
         )
         assertTrue(lines[1].endsWith(",1000000,EARLY BULL,LONG EXIT,EXPANSIVE BUYING,paperbot_cfg_v2,paperbot_trades_v2"))
@@ -814,7 +816,7 @@ class PaperBotEngineTest {
     @Test
     fun dca_rejectsSamePriceOrInsufficientStep_andRejectsOppositeSide() {
         val file = File(tempFolder.root, "paper_bot_dca_gates.json")
-        val engine = PaperBotEngine(file)
+        val engine = PaperBotEngine(file).apply { disableDca = false }
         val rule = TelemetryRule(
             id = "dca_gate_rule",
             name = "DCA Gate Rule",
@@ -864,7 +866,7 @@ class PaperBotEngineTest {
     @Test
     fun dca_mergesQuantityWeightedTranches_recalculatesStops_exportsEntryCount_andCapsEntries() {
         val file = File(tempFolder.root, "paper_bot_dca_merge.json")
-        val engine = PaperBotEngine(file)
+        val engine = PaperBotEngine(file).apply { disableDca = false }
         val longRule = TelemetryRule(
             id = "dca_long_rule",
             name = "DCA Long Rule",
@@ -987,7 +989,7 @@ class PaperBotEngineTest {
     @Test
     fun dca_defaultTwoTrancheCap_allocates125Plus125ToFull250OnAdverseMove() {
         val file = File(tempFolder.root, "paper_bot_dca_default_125_250.json")
-        val engine = PaperBotEngine(file)
+        val engine = PaperBotEngine(file).apply { disableDca = false }
         val rule = TelemetryRule(
             id = "dca_default_rule",
             name = "DCA Default 2x Tranche Rule",
@@ -1030,7 +1032,7 @@ class PaperBotEngineTest {
     @Test
     fun dca_respectsPerTrancheAnd25PercentSingleMarginCapAcrossTranches() {
         val file = File(tempFolder.root, "paper_bot_dca_margin_cap.json")
-        val engine = PaperBotEngine(file)
+        val engine = PaperBotEngine(file).apply { disableDca = false }
         val rule = TelemetryRule(
             id = "dca_cap_rule",
             name = "DCA Cap Rule",
@@ -1205,13 +1207,13 @@ class PaperBotEngineTest {
         // TP hit at 97.0 (+3% raw * 3x = +9.0% gross ROE = +$0.90)
         assertEquals(1, engine.onLivePriceTick("ETHUSDT", 97.0, nowMs = 1_050_000L))
         val closed = engine.closedPositions.value.single()
-        // Exit fee: $30 * 0.05% = $0.015 -> total feesPaidUsd = $0.030 (0.30% ROE drag)
-        assertEquals(0.030, closed.feesPaidUsd, 1e-9)
+        // Exit fee uses exitNotional: qty=0.3 * 97.0 = $29.10 * 0.05% = $0.01455 -> total fees = $0.02955
+        assertEquals(0.02955, closed.feesPaidUsd, 1e-9)
         assertEquals(0.0, closed.fundingPaidUsd, 1e-9)
         assertEquals(9.0, closed.realizedPnlPct ?: 0.0, 1e-6)
         assertEquals(0.90, closed.realizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(0.87, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(8.70, closed.netRealizedPnlPct ?: 0.0, 1e-6)
+        assertEquals(0.87045, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(8.7045, closed.netRealizedPnlPct ?: 0.0, 1e-6)
     }
 
     @Test
@@ -1289,12 +1291,12 @@ class PaperBotEngineTest {
         )
         assertEquals(-0.015, engine.openPositions.value.single().fundingPaidUsd, 1e-9)
 
-        // Close at TP 97.0 (+$0.90 gross - $0.030 fees - (-$0.015 rebate) = +$0.885 net = +8.85%)
+        // Close at TP 97.0 (+$0.90 gross - $0.02955 fees - (-$0.015 rebate) = +$0.88545 net = +8.8545%)
         assertEquals(1, engine.onLivePriceTick("BTCUSDT", 97.0, nowMs = 1_600_000L))
         val closed = engine.closedPositions.value.single()
         assertEquals(-0.015, closed.fundingPaidUsd, 1e-9)
-        assertEquals(0.885, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
-        assertEquals(8.85, closed.netRealizedPnlPct ?: 0.0, 1e-6)
+        assertEquals(0.88545, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
+        assertEquals(8.8545, closed.netRealizedPnlPct ?: 0.0, 1e-6)
     }
 
     @Test
@@ -1350,12 +1352,361 @@ class PaperBotEngineTest {
         // Gapped -25% drop at 5x (-125% raw -> clamped to -100% ROE liquidation)
         assertEquals(1, engine.onLivePriceTick("AVAXUSDT", 75.0, nowMs = 1_200_000L))
         val closed = engine.closedPositions.value.single()
-        // Fees = $0.50 open + $0.50 close + $15.00 (1.5% * $1,000 liquidation fee) = $16.00
-        assertEquals(16.0, closed.feesPaidUsd, 1e-6)
+        // Exit notional = 10 qty * $75 = $750 -> Fees = $0.50 open + $0.375 close + $11.25 (1.5% * $750 liq fee) = $12.125
+        assertEquals(12.125, closed.feesPaidUsd, 1e-6)
         assertEquals(-100.0, closed.realizedPnlPct ?: 0.0, 1e-6)
         assertEquals(-200.0, closed.realizedPnlUsd ?: 0.0, 1e-6)
         // Net PnL cannot go below isolated margin (-$200 / -100%)
         assertEquals(-200.0, closed.netRealizedPnlUsd ?: 0.0, 1e-6)
         assertEquals(-100.0, closed.netRealizedPnlPct ?: 0.0, 1e-6)
+    }
+
+    @Test
+    fun disableDcaDefault_forcesEffectiveMaxDcaEntriesOne_usesPositionRiskPctAndSkipsDcaTranche() {
+        val file = File(tempFolder.root, "paper_bot_disable_dca_default.json")
+        val engine = PaperBotEngine(file)
+        assertTrue(engine.disableDca)
+        assertEquals(6, engine.maxConcurrentPositions)
+        assertEquals(2, engine.maxOpenPositionsPerRule)
+
+        val rule = TelemetryRule(
+            id = "disable_dca_sizing_rule",
+            name = "Disable DCA Sizing Rule",
+            conditions = ConditionGroup(
+                all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))
+            ),
+            actions = listOf(
+                // positionRiskPct = 0.4% (vs dcaRiskPct = 0.1%), maxDcaEntries = 3 -> disableDca=true forces effective=1 & positionRiskPct
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 3,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 6.0,
+                    positionRiskPct = 0.4,
+                    maxDcaEntries = 3,
+                    minDcaStepPct = 1.0,
+                    dcaRiskPct = 0.1
+                )
+            )
+        )
+        val action = rule.actions.single() as PaperBotAction
+        val row = sampleRow(symbol = "ETHUSDT", timeframe = "5m", livePrice = 100.0, updatedAtMs = 1_000_000L)
+        val pos = engine.openPosition(rule, action, row)
+        assertNotNull(pos)
+        requireNotNull(pos)
+
+        // Initial sizing uses effectiveMaxDcaEntries = 1 -> rawMargin = 1000 * 0.4% / 2.0% = $200.0 (NOT $50 from dcaRiskPct or $83.33 from /3)
+        assertEquals(1, pos.maxDcaEntries)
+        assertEquals(200.0, pos.marginUsd, 1e-6)
+        assertEquals(600.0, pos.notionalUsd, 1e-6)
+
+        // Adverse move must NOT add DCA tranche while disableDca = true
+        assertNull(engine.openPosition(rule, action, row.copy(livePrice = 98.5, updatedAtMs = 1_030_000L)))
+        assertEquals(1, engine.openPositions.value.single().entryCount)
+    }
+
+    @Test
+    fun insufficientFreeCash_skipsOpenAndDcaTrancheCleanlyWithoutShrinking() {
+        val file = File(tempFolder.root, "paper_bot_no_shrink.json")
+        val engine = PaperBotEngine(file).apply {
+            disableDca = false
+            maxConcurrentPositions = 10
+            maxOpenPositionsPerRule = 10
+        }
+        val fillRule = TelemetryRule(
+            id = "fill_cash_rule",
+            name = "Fill Cash Rule",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 2,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 6.0,
+                    positionRiskPct = 1.0,
+                    maxDcaEntries = 1
+                )
+            )
+        )
+        val fillAction = fillRule.actions.single() as PaperBotAction
+        // Lock $250 * 3 = $750 across 3 coins -> free cash = $250
+        assertNotNull(engine.openPosition(fillRule, fillAction, sampleRow("BTCUSDT", livePrice = 100.0)))
+        assertNotNull(engine.openPosition(fillRule, fillAction, sampleRow("ETHUSDT", livePrice = 100.0)))
+        assertNotNull(engine.openPosition(fillRule, fillAction, sampleRow("SOLUSDT", livePrice = 100.0)))
+        assertEquals(250.0, engine.virtualEquityUsd.value, 1e-6)
+
+        // Open AVAX with 2-tranche DCA: tranche 1 wants 1000 * 0.5% / 2.5% = $200 (<= $250/2? No, 250/2=$125!).
+        // Use SL=2.5%, dcaRisk=0.5%, maxDca=2 -> desired initial = min($200, $125) = $125, leaving $125 free cash.
+        // Wait: to leave < $125 free cash before DCA tranche 2, first consume $150 via risk=0.3%, SL=2.0% ($150) -> free = $100, then open $125 -> impossible.
+        // Instead, open a $150 position on ADAUSDT (risk=0.3%, SL=2.0%, maxDca=1) -> free = $100.
+        val adaAction = PaperBotAction(side = "LONG", maxLeverage = 2, stopLossPct = 2.0, takeProfitPct = 6.0, positionRiskPct = 0.3, maxDcaEntries = 1)
+        val ada = engine.openPosition(fillRule, adaAction, sampleRow("ADAUSDT", livePrice = 100.0))
+        assertNotNull(ada)
+        assertEquals(150.0, ada!!.marginUsd, 1e-6)
+        assertEquals(100.0, engine.virtualEquityUsd.value, 1e-6)
+
+        // Attempting to open XRP requiring $250 full tranche with only $100 free cash MUST skip cleanly without shrinking to $100
+        assertNull(engine.openPosition(fillRule, fillAction, sampleRow("XRPUSDT", livePrice = 100.0)))
+        assertEquals(100.0, engine.virtualEquityUsd.value, 1e-6)
+        assertTrue(engine.lastSkipReason.value?.contains("insufficient free cash") == true)
+
+        // Now test DCA tranche 2 skipping cleanly when free cash is short:
+        // Free cash is $100. Open LINK with dcaRiskPct=0.5%, SL=5.0%, maxDca=2 -> tranche 1 margin = $100 (uses all $100 -> free = $0).
+        // Wait: leave $50 free by resetting or closing/using a fresh engine:
+        val dcaFile = File(tempFolder.root, "paper_bot_dca_no_shrink.json")
+        val dcaEngine = PaperBotEngine(dcaFile).apply {
+            disableDca = false
+            maxConcurrentPositions = 10
+            maxOpenPositionsPerRule = 10
+        }
+        // Open 3 positions of $250 each ($750 locked, $250 free), then $100 on ADA ($150 free), then $100 on SOL tranche 1 ($50 free)
+        assertNotNull(dcaEngine.openPosition(fillRule, fillAction, sampleRow("BTCUSDT", livePrice = 100.0)))
+        assertNotNull(dcaEngine.openPosition(fillRule, fillAction, sampleRow("ETHUSDT", livePrice = 100.0)))
+        assertNotNull(dcaEngine.openPosition(fillRule, fillAction, sampleRow("AVAXUSDT", livePrice = 100.0)))
+        val lock100 = PaperBotAction(side = "LONG", maxLeverage = 2, stopLossPct = 5.0, takeProfitPct = 10.0, positionRiskPct = 0.5, maxDcaEntries = 1)
+        assertNotNull(dcaEngine.openPosition(fillRule, lock100, sampleRow("ADAUSDT", livePrice = 100.0)))
+        assertEquals(150.0, dcaEngine.virtualEquityUsd.value, 1e-6)
+
+        val dcaRule = TelemetryRule(
+            id = "dca_cash_rule",
+            name = "DCA Cash Rule",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 2,
+                    stopLossPct = 5.0,
+                    takeProfitPct = 10.0,
+                    maxDcaEntries = 2,
+                    minDcaStepPct = 1.0,
+                    dcaRiskPct = 0.5
+                )
+            )
+        )
+        val dcaAction = dcaRule.actions.single() as PaperBotAction
+        val solRow = sampleRow("SOLUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L)
+        val sol1 = dcaEngine.openPosition(dcaRule, dcaAction, solRow)
+        assertNotNull(sol1)
+        assertEquals(100.0, sol1!!.marginUsd, 1e-6)
+        assertEquals(50.0, dcaEngine.virtualEquityUsd.value, 1e-6)
+
+        // Adverse move to 98.0 wants ~$99.60 DCA tranche 2, but free cash is only $50.00 -> must skip cleanly without shrinking
+        assertNull(dcaEngine.openPosition(dcaRule, dcaAction, solRow.copy(livePrice = 98.0, updatedAtMs = 1_030_000L)))
+        assertEquals(1, dcaEngine.openPositions.value.first { it.symbol == "SOLUSDT" }.entryCount)
+        assertEquals(50.0, dcaEngine.virtualEquityUsd.value, 1e-6)
+        assertTrue(dcaEngine.lastSkipReason.value?.contains("DCA: insufficient free cash") == true)
+    }
+
+    @Test
+    fun concurrencyCaps_enforceMaxConcurrentAndPerRule_withoutBlockingExistingDca() {
+        val file = File(tempFolder.root, "paper_bot_concurrency_caps.json")
+        val engine = PaperBotEngine(file).apply {
+            disableDca = false
+            maxConcurrentPositions = 6
+            maxOpenPositionsPerRule = 2
+        }
+        fun makeRule(id: String) = TelemetryRule(
+            id = id,
+            name = "Rule $id",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 2,
+                    stopLossPct = 5.0,
+                    takeProfitPct = 10.0,
+                    positionRiskPct = 0.25,
+                    maxDcaEntries = 2,
+                    minDcaStepPct = 1.0,
+                    dcaRiskPct = 0.25
+                )
+            )
+        )
+        val r1 = makeRule("r1")
+        val r2 = makeRule("r2")
+        val r3 = makeRule("r3")
+        val r4 = makeRule("r4")
+        val a1 = r1.actions.single() as PaperBotAction
+        val a2 = r2.actions.single() as PaperBotAction
+        val a3 = r3.actions.single() as PaperBotAction
+        val a4 = r4.actions.single() as PaperBotAction
+
+        // Rule 1 opens 2 positions; 3rd open for Rule 1 is blocked by per-rule cap = 2
+        assertNotNull(engine.openPosition(r1, a1, sampleRow("BTCUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L)))
+        assertNotNull(engine.openPosition(r1, a1, sampleRow("ETHUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L)))
+        assertNull(engine.openPosition(r1, a1, sampleRow("SOLUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L)))
+        assertTrue(engine.lastSkipReason.value?.contains("max 2 open positions") == true)
+
+        // Fill up to maxConcurrentPositions = 6 across r2 and r3; 7th position by r4 is blocked by global cap = 6
+        assertNotNull(engine.openPosition(r2, a2, sampleRow("SOLUSDT", livePrice = 100.0)))
+        assertNotNull(engine.openPosition(r2, a2, sampleRow("AVAXUSDT", livePrice = 100.0)))
+        assertNotNull(engine.openPosition(r3, a3, sampleRow("ADAUSDT", livePrice = 100.0)))
+        assertNotNull(engine.openPosition(r3, a3, sampleRow("LINKUSDT", livePrice = 100.0)))
+        assertEquals(6, engine.openPositions.value.size)
+
+        assertNull(engine.openPosition(r4, a4, sampleRow("XRPUSDT", livePrice = 100.0)))
+        assertTrue(engine.lastSkipReason.value?.contains("max concurrent positions reached (6)") == true)
+
+        // Even while global (6/6) and per-rule (2/2) caps are saturated, DCA on existing same-ruleId BTCUSDT succeeds!
+        val btcDca = engine.openPosition(r1, a1, sampleRow("BTCUSDT", livePrice = 98.0, updatedAtMs = 1_030_000L))
+        assertNotNull(btcDca)
+        assertEquals(2, btcDca!!.entryCount)
+        assertEquals(6, engine.openPositions.value.size)
+    }
+
+    @Test
+    fun crossRuleDca_rejectsSameSymbolTimeframeSideWithDifferentRuleId() {
+        val file = File(tempFolder.root, "paper_bot_cross_rule_dca.json")
+        val engine = PaperBotEngine(file).apply { disableDca = false }
+        val action = PaperBotAction(
+            side = "LONG",
+            maxLeverage = 2,
+            stopLossPct = 5.0,
+            takeProfitPct = 10.0,
+            maxDcaEntries = 2,
+            minDcaStepPct = 1.0,
+            dcaRiskPct = 0.5
+        )
+        val ruleA = TelemetryRule(
+            id = "rule_a_dca",
+            name = "Rule Alpha",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(action)
+        )
+        val ruleB = TelemetryRule(
+            id = "rule_b_dca",
+            name = "Rule Beta",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(action)
+        )
+
+        val row = sampleRow(symbol = "BTCUSDT", timeframe = "5m", livePrice = 100.0, updatedAtMs = 1_000_000L)
+        val openedA = engine.openPosition(ruleA, action, row)
+        assertNotNull(openedA)
+        assertEquals(1, openedA!!.entryCount)
+
+        // Same (BTCUSDT, 5m, LONG) on qualifying adverse step (-2%) by different ruleId MUST be rejected
+        assertNull(engine.openPosition(ruleB, action, row.copy(livePrice = 98.0, updatedAtMs = 1_030_000L)))
+        assertTrue(engine.lastSkipReason.value?.contains("open position owned by Rule Alpha") == true)
+        assertEquals(1, engine.openPositions.value.single().entryCount)
+        assertEquals("rule_a_dca", engine.openPositions.value.single().ruleId)
+    }
+
+    @Test
+    fun fundingSettlement_4hRollover_isIdempotentWithinWindow_andHandlesPositiveNegativeForBothSides() {
+        val file = File(tempFolder.root, "paper_bot_funding_4h.json")
+        val engine = PaperBotEngine(file).apply {
+            maxConcurrentPositions = 6
+            maxOpenPositionsPerRule = 2
+        }
+        val shortRule = TelemetryRule(
+            id = "fund_4h_short",
+            name = "4h Short",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(PaperBotAction(side = "SHORT", maxLeverage = 3, stopLossPct = 10.0, takeProfitPct = 10.0, positionRiskPct = 0.1))
+        )
+        val longRule = TelemetryRule(
+            id = "fund_4h_long",
+            name = "4h Long",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(PaperBotAction(side = "LONG", maxLeverage = 3, stopLossPct = 10.0, takeProfitPct = 10.0, positionRiskPct = 0.1))
+        )
+        val t04 = 14_400_000L // 04:00 UTC boundary
+        val t08 = 28_800_000L // 08:00 UTC boundary (4h later)
+
+        val openedShort = engine.openPosition(
+            shortRule,
+            shortRule.actions.single() as PaperBotAction,
+            sampleRow(symbol = "RIVERUSDT", livePrice = 100.0, updatedAtMs = t04 - 1_800_000L)
+        )!!
+        val openedLong = engine.openPosition(
+            longRule,
+            longRule.actions.single() as PaperBotAction,
+            sampleRow(symbol = "DOGEUSDT", livePrice = 100.0, updatedAtMs = t04 - 1_800_000L)
+        )!!
+        // Both have $10 margin * 3x = $30 notional
+        assertEquals(30.0, openedShort.notionalUsd, 1e-9)
+        assertEquals(30.0, openedLong.notionalUsd, 1e-9)
+
+        // Pre-boundary tick at 03:50 records scheduledFundingTimeMs = t04 without settling
+        assertEquals(0, engine.onLivePriceTick("RIVERUSDT", 100.0, nowMs = t04 - 600_000L, lastFundingRate = 0.001, nextFundingTimeMs = t04))
+        assertEquals(0, engine.onLivePriceTick("DOGEUSDT", 100.0, nowMs = t04 - 600_000L, lastFundingRate = 0.001, nextFundingTimeMs = t04))
+        assertEquals(0.0, engine.openPositions.value.first { it.symbol == "RIVERUSDT" }.fundingPaidUsd, 1e-9)
+        assertEquals(0.0, engine.openPositions.value.first { it.symbol == "DOGEUSDT" }.fundingPaidUsd, 1e-9)
+
+        // At 04:01 (after Binance already rolled nextFundingTimeMs to 08:00): MUST still settle 04:00 (+0.001 -> SHORT receives -$0.03, LONG pays +$0.03)
+        assertEquals(0, engine.onLivePriceTick("RIVERUSDT", 100.0, nowMs = t04 + 60_000L, lastFundingRate = 0.001, nextFundingTimeMs = t08))
+        assertEquals(0, engine.onLivePriceTick("DOGEUSDT", 100.0, nowMs = t04 + 60_000L, lastFundingRate = 0.001, nextFundingTimeMs = t08))
+        assertEquals(-0.03, engine.openPositions.value.first { it.symbol == "RIVERUSDT" }.fundingPaidUsd, 1e-9)
+        assertEquals(0.03, engine.openPositions.value.first { it.symbol == "DOGEUSDT" }.fundingPaidUsd, 1e-9)
+
+        // Additional tick inside [04:00, 08:00) window MUST remain idempotent (no double charge)
+        assertEquals(0, engine.onLivePriceTick("RIVERUSDT", 100.0, nowMs = t04 + 3_600_000L, lastFundingRate = 0.001, nextFundingTimeMs = t08))
+        assertEquals(0, engine.onLivePriceTick("DOGEUSDT", 100.0, nowMs = t04 + 3_600_000L, lastFundingRate = 0.001, nextFundingTimeMs = t08))
+        assertEquals(-0.03, engine.openPositions.value.first { it.symbol == "RIVERUSDT" }.fundingPaidUsd, 1e-9)
+        assertEquals(0.03, engine.openPositions.value.first { it.symbol == "DOGEUSDT" }.fundingPaidUsd, 1e-9)
+
+        // At 08:01 with NEGATIVE funding rate (-0.0005): SHORT pays +$0.015 (total -0.015), LONG receives -$0.015 (total +0.015)
+        val t12 = 43_200_000L
+        assertEquals(0, engine.onLivePriceTick("RIVERUSDT", 100.0, nowMs = t08 + 60_000L, lastFundingRate = -0.0005, nextFundingTimeMs = t12))
+        assertEquals(0, engine.onLivePriceTick("DOGEUSDT", 100.0, nowMs = t08 + 60_000L, lastFundingRate = -0.0005, nextFundingTimeMs = t12))
+        assertEquals(-0.015, engine.openPositions.value.first { it.symbol == "RIVERUSDT" }.fundingPaidUsd, 1e-9)
+        assertEquals(0.015, engine.openPositions.value.first { it.symbol == "DOGEUSDT" }.fundingPaidUsd, 1e-9)
+    }
+
+    @Test
+    fun maxHoldMinutes_closesWithMaxHold_andDoesNotDoubleCloseOnSameTickSlOrTp() {
+        val file = File(tempFolder.root, "paper_bot_max_hold.json")
+        val engine = PaperBotEngine(file)
+        val maxHoldRule = TelemetryRule(
+            id = "max_hold_rule",
+            name = "Max Hold Rule",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 4,
+                    stopLossPct = 5.0,
+                    takeProfitPct = 10.0,
+                    positionRiskPct = 1.0,
+                    maxHoldMinutes = 15
+                )
+            )
+        )
+        val action = maxHoldRule.actions.single() as PaperBotAction
+        val openedAt = 1_000_000L
+        val pos1 = engine.openPosition(maxHoldRule, action, sampleRow("BTCUSDT", livePrice = 100.0, updatedAtMs = openedAt))
+        assertNotNull(pos1)
+        assertEquals(15, pos1!!.maxHoldMinutes)
+
+        // Before 15m -> stays open
+        assertEquals(0, engine.onLivePriceTick("BTCUSDT", 102.0, nowMs = openedAt + 14 * 60_000L + 59_000L))
+        assertEquals(1, engine.openPositions.value.size)
+
+        // At 15m -> closes cleanly with MAX_HOLD
+        assertEquals(1, engine.onLivePriceTick("BTCUSDT", 103.0, nowMs = openedAt + 15 * 60_000L))
+        assertTrue(engine.openPositions.value.isEmpty())
+        assertEquals(1, engine.closedPositions.value.size)
+        assertEquals(PaperBotEngine.REASON_MAX_HOLD, engine.closedPositions.value.first().exitReason)
+
+        // Same-tick TP + maxHold collision: SL/TP takes priority and closes ONCE (no double-close)
+        val opened2At = 5_000_000L
+        val pos2 = engine.openPosition(maxHoldRule, action, sampleRow("ETHUSDT", livePrice = 100.0, updatedAtMs = opened2At))
+        assertNotNull(pos2)
+        // Tick after maxHold (16m) where TP (+10% -> 110.0) also triggers simultaneously
+        assertEquals(1, engine.onLivePriceTick("ETHUSDT", 112.0, nowMs = opened2At + 16 * 60_000L))
+        assertTrue(engine.openPositions.value.isEmpty())
+        assertEquals(2, engine.closedPositions.value.size)
+        assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, engine.closedPositions.value.first().exitReason)
+
+        // Same-tick SL + maxHold collision via evaluateScanCycleForRow: closes ONCE as STOP_LOSS
+        val opened3At = 9_000_000L
+        val pos3 = engine.openPosition(maxHoldRule, action, sampleRow("SOLUSDT", livePrice = 100.0, updatedAtMs = opened3At))
+        assertNotNull(pos3)
+        val slAndMaxHoldRow = sampleRow("SOLUSDT", livePrice = 94.0, updatedAtMs = opened3At + 16 * 60_000L)
+        assertEquals(1, engine.evaluateScanCycleForRow(slAndMaxHoldRow, rules = listOf(maxHoldRule)))
+        assertTrue(engine.openPositions.value.isEmpty())
+        assertEquals(3, engine.closedPositions.value.size)
+        assertEquals(PaperBotEngine.REASON_STOP_LOSS, engine.closedPositions.value.first().exitReason)
     }
 }

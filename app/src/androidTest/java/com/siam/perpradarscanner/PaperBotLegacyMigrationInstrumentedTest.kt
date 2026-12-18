@@ -526,11 +526,11 @@ class PaperBotLegacyMigrationInstrumentedTest {
             // Expected
         }
 
-        // Restart from disk recovers cleanly: +5% * 4x = +20% (+$50 gross - $1.00 fees = +$49.00 net -> $1,049.00)
+        // Restart from disk recovers cleanly: +5% * 4x = +20% (+$50 gross - $0.975 fees (entry $0.50 + exit $0.475) = +$49.025 net -> $1,049.025)
         val recovered = PaperBotEngine(isolatedFile)
         assertTrue(recovered.openPositions.value.isEmpty())
         assertEquals(1, recovered.closedPositions.value.size)
-        assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-6)
+        assertEquals(1049.025, recovered.virtualEquityUsd.value, 1e-6)
         val report = recovered.verifyAccountingIntegrity()
         assertTrue(report.ledgerChainValid)
         assertEquals(0.0, report.equityDriftUsd, 1e-6)
@@ -581,7 +581,7 @@ class PaperBotLegacyMigrationInstrumentedTest {
 
         val recovered = PaperBotEngine(walFile)
         assertEquals(PaperBotPersistenceStatus.HEALTHY, recovered.persistenceStatus.value)
-        assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-6)
+        assertEquals(1049.025, recovered.virtualEquityUsd.value, 1e-6)
         assertTrue(recovered.openPositions.value.isEmpty())
         assertEquals(1, recovered.closedPositions.value.size)
         assertFalse(File(walDir, "paper_bot_positions_pending_settlement.json").exists())

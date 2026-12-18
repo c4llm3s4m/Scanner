@@ -53,6 +53,35 @@ class LiteRtRuleCompiler() {
     fun parseAndValidateRuleJson(
         rawOutput: String,
         backend: CompilerBackendMode = CompilerBackendMode.DETERMINISTIC_FALLBACK
+    ): RuleCompileResult = parseAndValidateRuleJsonInternal(
+        rawOutput = rawOutput,
+        backend = backend,
+        forcedRuleId = null,
+        forceEnabled = true
+    )
+
+    fun validateEditedRuleJson(
+        originalRuleId: String,
+        rawOutput: String,
+        backend: CompilerBackendMode = CompilerBackendMode.DETERMINISTIC_FALLBACK
+    ): RuleCompileResult {
+        val preservedId = originalRuleId.trim()
+        if (preservedId.isEmpty()) {
+            return RuleCompileResult.Failure("Cannot edit rule without a valid rule ID.", rawOutput)
+        }
+        return parseAndValidateRuleJsonInternal(
+            rawOutput = rawOutput,
+            backend = backend,
+            forcedRuleId = preservedId,
+            forceEnabled = false
+        )
+    }
+
+    private fun parseAndValidateRuleJsonInternal(
+        rawOutput: String,
+        backend: CompilerBackendMode,
+        forcedRuleId: String?,
+        forceEnabled: Boolean
     ): RuleCompileResult {
         val candidate = extractJsonPayload(rawOutput)
             ?: return RuleCompileResult.Failure(
@@ -175,9 +204,9 @@ class LiteRtRuleCompiler() {
             }
 
         val normalizedRule = decodedRule.copy(
-            id = decodedRule.id.trim().ifBlank { "custom_${System.currentTimeMillis()}" },
+            id = forcedRuleId ?: decodedRule.id.trim().ifBlank { "custom_${System.currentTimeMillis()}" },
             name = decodedRule.name.trim().ifBlank { "Custom Telemetry Rule" },
-            enabled = true,
+            enabled = if (forceEnabled) true else decodedRule.enabled,
             timeframeFilter = normalizedTimeframe,
             cooldownScans = decodedRule.cooldownScans.coerceAtLeast(1)
         )

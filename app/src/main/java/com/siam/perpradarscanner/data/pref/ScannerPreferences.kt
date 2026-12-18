@@ -7,6 +7,7 @@ import com.siam.perpradarscanner.data.model.ScanCadence
 import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.UniversePreset
 import com.siam.perpradarscanner.data.model.ValtMoveMode
+import com.siam.perpradarscanner.data.rule.PaperBotEngine
 
 class ScannerPreferences(context: Context) {
 
@@ -123,6 +124,35 @@ class ScannerPreferences(context: Context) {
         }
     }
 
+    fun getBotMaxConcurrentPositions(): Int =
+        prefs.getInt(KEY_BOT_MAX_CONCURRENT, PaperBotEngine.DEFAULT_MAX_CONCURRENT_POSITIONS)
+            .coerceIn(1, PaperBotEngine.MAX_OPEN_POSITIONS)
+
+    fun setBotMaxConcurrentPositions(value: Int) {
+        prefs.edit {
+            putInt(KEY_BOT_MAX_CONCURRENT, value.coerceIn(1, PaperBotEngine.MAX_OPEN_POSITIONS))
+        }
+    }
+
+    fun getBotMaxOpenPositionsPerRule(): Int =
+        prefs.getInt(KEY_BOT_MAX_PER_RULE, PaperBotEngine.DEFAULT_MAX_POSITIONS_PER_RULE)
+            .coerceIn(0, PaperBotEngine.MAX_OPEN_POSITIONS)
+
+    fun setBotMaxOpenPositionsPerRule(value: Int) {
+        prefs.edit {
+            putInt(KEY_BOT_MAX_PER_RULE, value.coerceIn(0, PaperBotEngine.MAX_OPEN_POSITIONS))
+        }
+    }
+
+    fun isBotDisableDca(): Boolean =
+        prefs.getBoolean(KEY_BOT_DISABLE_DCA, PaperBotEngine.DEFAULT_DISABLE_DCA)
+
+    fun setBotDisableDca(disabled: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_BOT_DISABLE_DCA, disabled)
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "perp_radar_scanner_prefs"
         private const val KEY_PINNED_SYMBOLS = "pinned_symbols"
@@ -134,5 +164,8 @@ class ScannerPreferences(context: Context) {
         private const val KEY_ALERTS_ENABLED = "alerts_enabled"
         private const val KEY_CLEAN_SIGNALS_ONLY = "clean_signals_only"
         private const val KEY_BG_SCAN_ENABLED = "bg_scan_enabled"
+        private const val KEY_BOT_MAX_CONCURRENT = "bot_max_concurrent_positions"
+        private const val KEY_BOT_MAX_PER_RULE = "bot_max_open_positions_per_rule"
+        private const val KEY_BOT_DISABLE_DCA = "bot_disable_dca"
     }
 }

@@ -14,6 +14,8 @@ import com.siam.perpradarscanner.data.model.TopTraderLongShortRatioResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -24,6 +26,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class SymbolTelemetryBundle(
@@ -34,6 +37,72 @@ data class SymbolTelemetryBundle(
     val topTraderPosition: List<TopTraderLongShortRatioResponse>,
     val klines: List<KlineCandle>
 )
+
+/**
+ * Scan-cycle scoped REST response cache that shares:
+ * - TF-independent endpoints (`premiumIndex`, `openInterest`) across all active timeframes for a symbol
+ * - `futures/data` history endpoints across active timeframes mapping to the same `futuresDataPeriodFor(tf)`
+ */
+class ScanCycleTelemetryCache {
+    private val premiumIndexCache = ConcurrentHashMap<String, PremiumIndexResponse>()
+    private val premiumIndexLocks = ConcurrentHashMap<String, Mutex>()
+
+    private val openInterestCache = ConcurrentHashMap<String, OpenInterestResponse>()
+    private val openInterestLocks = ConcurrentHashMap<String, Mutex>()
+
+    private val oiHistCache = ConcurrentHashMap<Pair<String, String>, List<OpenInterestHistResponse>>()
+    private val oiHistLocks = ConcurrentHashMap<Pair<String, String>, Mutex>()
+
+    private val globalLsCache = ConcurrentHashMap<Pair<String, String>, List<GlobalLongShortRatioResponse>>()
+    private val globalLsLocks = ConcurrentHashMap<Pair<String, String>, Mutex>()
+
+    private val topPosCache = ConcurrentHashMap<Pair<String, String>, List<TopTraderLongShortRatioResponse>>()
+    private val topPosLocks = ConcurrentHashMap<Pair<String, String>, Mutex>()
+
+    suspend fun getOrFetchPremiumIndex(
+        symbol: String,
+        fetcher: suspend () -> PremiumIndexResponse
+    ): PremiumIndexResponse = getOrFetch(premiumIndexCache, premiumIndexLocks, symbol, fetcher)
+
+    suspend fun getOrFetchOpenInterest(
+        symbol: String,
+        fetcher: suspend () -> OpenInterestResponse
+    ): OpenInterestResponse = getOrFetch(openInterestCache, openInterestLocks, symbol, fetcher)
+
+    suspend fun getOrFetchOpenInterestHist(
+        symbol: String,
+        period: String,
+        fetcher: suspend () -> List<OpenInterestHistResponse>
+    ): List<OpenInterestHistResponse> = getOrFetch(oiHistCache, oiHistLocks, symbol to period, fetcher)
+
+    suspend fun getOrFetchGlobalLongShort(
+        symbol: String,
+        period: String,
+        fetcher: suspend () -> List<GlobalLongShortRatioResponse>
+    ): List<GlobalLongShortRatioResponse> = getOrFetch(globalLsCache, globalLsLocks, symbol to period, fetcher)
+
+    suspend fun getOrFetchTopTraderPosition(
+        symbol: String,
+        period: String,
+        fetcher: suspend () -> List<TopTraderLongShortRatioResponse>
+    ): List<TopTraderLongShortRatioResponse> = getOrFetch(topPosCache, topPosLocks, symbol to period, fetcher)
+
+    private suspend fun <K : Any, V : Any> getOrFetch(
+        cache: ConcurrentHashMap<K, V>,
+        locks: ConcurrentHashMap<K, Mutex>,
+        key: K,
+        fetcher: suspend () -> V
+    ): V {
+        cache[key]?.let { return it }
+        val lock = locks.getOrPut(key) { Mutex() }
+        return lock.withLock {
+            cache[key]?.let { return@withLock it }
+            val fetched = fetcher()
+            cache[key] = fetched
+            fetched
+        }
+    }
+}
 
 @Serializable
 private data class TakerLongShortRatioDto(
@@ -118,20 +187,37 @@ class BinanceFuturesClient(
 
     suspend fun fetchSymbolTelemetry(
         symbol: String,
-        timeframe: String
+        timeframe: String,
+        cycleCache: ScanCycleTelemetryCache? = null
     ): SymbolTelemetryBundle = coroutineScope {
-        // 6 REST calls per symbol per scan cycle; execute in 2-way or sequential batches gated by rateLimiter
-        val premDeferred = async { fetchPremiumIndex(symbol) }
-        val oiDeferred = async { fetchOpenInterest(symbol) }
+        val period = futuresDataPeriodFor(timeframe)
+        // 6 REST calls per symbol when cold; shared via cycleCache across TFs in the same cycle
+        val premDeferred = async {
+            cycleCache?.getOrFetchPremiumIndex(symbol) { fetchPremiumIndex(symbol) }
+                ?: fetchPremiumIndex(symbol)
+        }
+        val oiDeferred = async {
+            cycleCache?.getOrFetchOpenInterest(symbol) { fetchOpenInterest(symbol) }
+                ?: fetchOpenInterest(symbol)
+        }
         val prem = premDeferred.await()
         val oi = oiDeferred.await()
 
-        val oiHistDeferred = async { fetchOpenInterestHist(symbol, timeframe) }
-        val globalLsDeferred = async { fetchGlobalLongShort(symbol, timeframe) }
+        val oiHistDeferred = async {
+            cycleCache?.getOrFetchOpenInterestHist(symbol, period) { fetchOpenInterestHist(symbol, timeframe) }
+                ?: fetchOpenInterestHist(symbol, timeframe)
+        }
+        val globalLsDeferred = async {
+            cycleCache?.getOrFetchGlobalLongShort(symbol, period) { fetchGlobalLongShort(symbol, timeframe) }
+                ?: fetchGlobalLongShort(symbol, timeframe)
+        }
         val oiHist = oiHistDeferred.await()
         val globalLs = globalLsDeferred.await()
 
-        val topPosDeferred = async { fetchTopTraderPosition(symbol, timeframe) }
+        val topPosDeferred = async {
+            cycleCache?.getOrFetchTopTraderPosition(symbol, period) { fetchTopTraderPosition(symbol, timeframe) }
+                ?: fetchTopTraderPosition(symbol, timeframe)
+        }
         val klinesDeferred = async { fetchKlines(symbol, timeframe) }
         val topPos = topPosDeferred.await()
         val klines = klinesDeferred.await()

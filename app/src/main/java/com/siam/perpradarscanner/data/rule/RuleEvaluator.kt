@@ -23,7 +23,8 @@ class RuleEvaluator {
                 ruleName = rule.name,
                 symbol = "",
                 timeframe = rule.timeframeFilter ?: "",
-                matched = false
+                matched = false,
+                skipReason = RuleSkipReason.NONE
             )
         }
 
@@ -38,7 +39,8 @@ class RuleEvaluator {
                 symbol = symbol,
                 timeframe = timeframe,
                 matched = false,
-                evaluatedAtMs = current.updatedAtMs
+                evaluatedAtMs = current.updatedAtMs,
+                skipReason = RuleSkipReason.DISABLED
             )
         }
 
@@ -49,7 +51,8 @@ class RuleEvaluator {
                 symbol = symbol,
                 timeframe = timeframe,
                 matched = false,
-                evaluatedAtMs = current.updatedAtMs
+                evaluatedAtMs = current.updatedAtMs,
+                skipReason = RuleSkipReason.TIMEFRAME_MISMATCH
             )
         }
 
@@ -71,7 +74,8 @@ class RuleEvaluator {
                     matchedConditionsSummary = summaries,
                     actionsToTrigger = emptyList(),
                     evaluatedAtMs = current.updatedAtMs,
-                    cooldownRemainingAfter = nextRemaining
+                    cooldownRemainingAfter = nextRemaining,
+                    skipReason = RuleSkipReason.COOLDOWN_ACTIVE
                 )
             } else {
                 RuleMatchResult(
@@ -82,7 +86,8 @@ class RuleEvaluator {
                     matched = false,
                     suppressedByCooldown = false,
                     evaluatedAtMs = current.updatedAtMs,
-                    cooldownRemainingAfter = nextRemaining
+                    cooldownRemainingAfter = nextRemaining,
+                    skipReason = RuleSkipReason.CONDITIONS_NOT_MET
                 )
             }
         }
@@ -96,7 +101,8 @@ class RuleEvaluator {
                 matched = false,
                 suppressedByCooldown = false,
                 evaluatedAtMs = current.updatedAtMs,
-                cooldownRemainingAfter = 0
+                cooldownRemainingAfter = 0,
+                skipReason = RuleSkipReason.CONDITIONS_NOT_MET
             )
         }
 
@@ -117,7 +123,8 @@ class RuleEvaluator {
             matchedConditionsSummary = summaries,
             actionsToTrigger = rule.actions,
             evaluatedAtMs = current.updatedAtMs,
-            cooldownRemainingAfter = armedCooldown
+            cooldownRemainingAfter = armedCooldown,
+            skipReason = RuleSkipReason.NONE
         )
     }
 
@@ -282,5 +289,42 @@ class RuleEvaluator {
 
     private companion object {
         const val DOUBLE_EPSILON = 1e-9
+    }
+}
+
+class RuleSkipTracker {
+    private val lock = Any()
+    private val counts = HashMap<String, RuleSkipStats>()
+
+    fun record(result: RuleMatchResult) {
+        when (result.skipReason) {
+            RuleSkipReason.TIMEFRAME_MISMATCH -> synchronized(lock) {
+                val prev = counts[result.ruleId] ?: RuleSkipStats()
+                counts[result.ruleId] = prev.copy(skippedByTimeframe = prev.skippedByTimeframe + 1L)
+            }
+            RuleSkipReason.CONDITIONS_NOT_MET -> synchronized(lock) {
+                val prev = counts[result.ruleId] ?: RuleSkipStats()
+                counts[result.ruleId] = prev.copy(skippedByCondition = prev.skippedByCondition + 1L)
+            }
+            RuleSkipReason.NONE,
+            RuleSkipReason.DISABLED,
+            RuleSkipReason.COOLDOWN_ACTIVE -> Unit
+        }
+    }
+
+    fun snapshot(): Map<String, RuleSkipStats> = synchronized(lock) {
+        counts.toMap()
+    }
+
+    fun removeRule(ruleId: String) {
+        synchronized(lock) {
+            counts.remove(ruleId)
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            counts.clear()
+        }
     }
 }

@@ -117,7 +117,9 @@ private data class PaperBotActionSurrogate(
     @SerialName("minDcaStepPct")
     val minDcaStepPct: Double = PaperBotAction.DEFAULT_MIN_DCA_STEP_PCT,
     @SerialName("dcaRiskPct")
-    val dcaRiskPct: Double = PaperBotAction.DEFAULT_DCA_RISK_PCT
+    val dcaRiskPct: Double = PaperBotAction.DEFAULT_DCA_RISK_PCT,
+    @SerialName("maxHoldMinutes")
+    val maxHoldMinutes: Int? = null
 )
 
 object PaperBotActionSerializer : KSerializer<PaperBotAction> {
@@ -138,7 +140,8 @@ object PaperBotActionSerializer : KSerializer<PaperBotAction> {
             invalidationConfirmationScans = value.invalidationConfirmationScans,
             maxDcaEntries = value.maxDcaEntries,
             minDcaStepPct = value.minDcaStepPct,
-            dcaRiskPct = value.dcaRiskPct
+            dcaRiskPct = value.dcaRiskPct,
+            maxHoldMinutes = value.maxHoldMinutes
         )
         encoder.encodeSerializableValue(PaperBotActionSurrogate.serializer(), surrogate)
     }
@@ -157,7 +160,8 @@ object PaperBotActionSerializer : KSerializer<PaperBotAction> {
             invalidationConfirmationScans = surrogate.invalidationConfirmationScans,
             maxDcaEntries = surrogate.maxDcaEntries,
             minDcaStepPct = surrogate.minDcaStepPct,
-            dcaRiskPct = surrogate.dcaRiskPct
+            dcaRiskPct = surrogate.dcaRiskPct,
+            maxHoldMinutes = surrogate.maxHoldMinutes
         )
     }
 }
@@ -176,7 +180,8 @@ class PaperBotAction(
     invalidationConfirmationScans: Int = DEFAULT_INVALIDATION_CONFIRMATION_SCANS,
     maxDcaEntries: Int = DEFAULT_MAX_DCA_ENTRIES,
     minDcaStepPct: Double = DEFAULT_MIN_DCA_STEP_PCT,
-    dcaRiskPct: Double = DEFAULT_DCA_RISK_PCT
+    dcaRiskPct: Double = DEFAULT_DCA_RISK_PCT,
+    maxHoldMinutes: Int? = null
 ) : RuleAction {
     val side: String = side.trim().uppercase()
     val maxLeverage: Int = maxLeverage.coerceIn(1, MAX_LEVERAGE)
@@ -191,6 +196,7 @@ class PaperBotAction(
         .coerceIn(MIN_DCA_STEP_PCT, MAX_DCA_STEP_PCT)
     val dcaRiskPct: Double = (if (dcaRiskPct.isFinite()) dcaRiskPct else DEFAULT_DCA_RISK_PCT)
         .coerceIn(MIN_POSITION_RISK_PCT, MAX_POSITION_RISK_PCT)
+    val maxHoldMinutes: Int? = maxHoldMinutes?.coerceIn(1, MAX_HOLD_MINUTES)
 
     fun copy(
         side: String = this.side,
@@ -204,7 +210,8 @@ class PaperBotAction(
         invalidationConfirmationScans: Int = this.invalidationConfirmationScans,
         maxDcaEntries: Int = this.maxDcaEntries,
         minDcaStepPct: Double = this.minDcaStepPct,
-        dcaRiskPct: Double = this.dcaRiskPct
+        dcaRiskPct: Double = this.dcaRiskPct,
+        maxHoldMinutes: Int? = this.maxHoldMinutes
     ): PaperBotAction = PaperBotAction(
         side = side,
         maxLeverage = maxLeverage,
@@ -217,7 +224,8 @@ class PaperBotAction(
         invalidationConfirmationScans = invalidationConfirmationScans,
         maxDcaEntries = maxDcaEntries,
         minDcaStepPct = minDcaStepPct,
-        dcaRiskPct = dcaRiskPct
+        dcaRiskPct = dcaRiskPct,
+        maxHoldMinutes = maxHoldMinutes
     )
 
     override fun equals(other: Any?): Boolean {
@@ -235,7 +243,8 @@ class PaperBotAction(
             invalidationConfirmationScans == other.invalidationConfirmationScans &&
             maxDcaEntries == other.maxDcaEntries &&
             minDcaStepPct == other.minDcaStepPct &&
-            dcaRiskPct == other.dcaRiskPct
+            dcaRiskPct == other.dcaRiskPct &&
+            maxHoldMinutes == other.maxHoldMinutes
     }
 
     override fun hashCode(): Int {
@@ -252,6 +261,7 @@ class PaperBotAction(
         result = 31 * result + maxDcaEntries
         result = 31 * result + minDcaStepPct.hashCode()
         result = 31 * result + dcaRiskPct.hashCode()
+        result = 31 * result + (maxHoldMinutes ?: 0)
         return result
     }
 
@@ -261,7 +271,7 @@ class PaperBotAction(
             "isolatedMarginOnly=$isolatedMarginOnly, exitOnContradictoryFlags=$exitOnContradictoryFlags, " +
             "exitConditions=$exitConditions, invalidationThreshold=$invalidationThreshold, " +
             "invalidationConfirmationScans=$invalidationConfirmationScans, maxDcaEntries=$maxDcaEntries, " +
-            "minDcaStepPct=$minDcaStepPct, dcaRiskPct=$dcaRiskPct)"
+            "minDcaStepPct=$minDcaStepPct, dcaRiskPct=$dcaRiskPct, maxHoldMinutes=$maxHoldMinutes)"
 
     companion object {
         const val MAX_LEVERAGE = 5
@@ -275,6 +285,7 @@ class PaperBotAction(
         const val MIN_DCA_ENTRIES = 1
         const val MAX_DCA_ENTRIES = 4
         const val DEFAULT_MAX_DCA_ENTRIES = 2
+        const val MAX_HOLD_MINUTES = 10_080
         const val MIN_DCA_STEP_PCT = 0.1
         const val MAX_DCA_STEP_PCT = 10.0
         const val DEFAULT_MIN_DCA_STEP_PCT = 0.8
@@ -340,6 +351,19 @@ data class TelemetryRule(
     val actions: List<RuleAction>
 )
 
+enum class RuleSkipReason {
+    NONE,
+    DISABLED,
+    TIMEFRAME_MISMATCH,
+    CONDITIONS_NOT_MET,
+    COOLDOWN_ACTIVE
+}
+
+data class RuleSkipStats(
+    val skippedByTimeframe: Long = 0L,
+    val skippedByCondition: Long = 0L
+)
+
 data class RuleMatchResult(
     val ruleId: String,
     val ruleName: String,
@@ -350,5 +374,6 @@ data class RuleMatchResult(
     val matchedConditionsSummary: List<String> = emptyList(),
     val actionsToTrigger: List<RuleAction> = emptyList(),
     val evaluatedAtMs: Long = 0L,
-    val cooldownRemainingAfter: Int = 0
+    val cooldownRemainingAfter: Int = 0,
+    val skipReason: RuleSkipReason = RuleSkipReason.NONE
 )

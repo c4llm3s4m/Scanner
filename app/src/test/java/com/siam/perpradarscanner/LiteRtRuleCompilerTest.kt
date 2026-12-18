@@ -4,6 +4,7 @@ import com.siam.perpradarscanner.data.rule.AlertAction
 import com.siam.perpradarscanner.data.rule.BooleanCondition
 import com.siam.perpradarscanner.data.rule.BooleanField
 import com.siam.perpradarscanner.data.rule.CompilerBackendMode
+import com.siam.perpradarscanner.data.rule.ConditionGroup
 import com.siam.perpradarscanner.data.rule.EnumCondition
 import com.siam.perpradarscanner.data.rule.EnumField
 import com.siam.perpradarscanner.data.rule.EnumOp
@@ -14,7 +15,9 @@ import com.siam.perpradarscanner.data.rule.NumericOp
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
+import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.TagEventAction
+import com.siam.perpradarscanner.data.rule.TelemetryRule
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -333,5 +336,55 @@ class LiteRtRuleCompilerTest {
             }
         """.trimIndent()
         assertTrue(compiler.parseAndValidateRuleJson(badBoolLookback) is RuleCompileResult.Failure)
+    }
+
+    @Test
+    fun validateEditedRuleJson_preservesOriginalIdAndEnabledFlag_acrossRoundTrip() {
+        val original = TelemetryRule(
+            id = "keep_outcome_history_id",
+            name = "Original Rule",
+            enabled = false,
+            timeframeFilter = "5m",
+            cooldownScans = 6,
+            conditions = ConditionGroup(
+                all = listOf(
+                    NumericCondition(field = NumericField.TRADE, op = NumericOp.GTE, value = 25.0)
+                )
+            ),
+            actions = listOf(
+                TagEventAction(tag = "KEEP_TAG", trackOutcomeMinutes = 30)
+            )
+        )
+
+        val serialized = RuleJson.encodeRulePretty(original)
+        val edited = serialized
+            .replace("\"id\": \"keep_outcome_history_id\"", "\"id\": \"attempted_rename_id\"")
+            .replace("\"name\": \"Original Rule\"", "\"name\": \"Edited Rule Name\"")
+            .replace("\"timeframeFilter\": \"5m\"", "\"timeframeFilter\": \"1m\"")
+            .replace("25.0", "40.0")
+
+        val result = compiler.validateEditedRuleJson(original.id, edited)
+        assertTrue(result is RuleCompileResult.Success)
+        val saved = (result as RuleCompileResult.Success).rule
+        assertEquals("keep_outcome_history_id", saved.id)
+        assertEquals("Edited Rule Name", saved.name)
+        assertFalse(saved.enabled)
+        assertEquals("1m", saved.timeframeFilter)
+        assertEquals(6, saved.cooldownScans)
+        val cond = saved.conditions.all.single() as NumericCondition
+        assertEquals(40.0, cond.value, 1e-9)
+
+        // Switching timeframeFilter to null ("ANY") preserves ID and clears filter
+        val clearedTfJson = RuleJson.encodeRulePretty(saved)
+            .replace("\"timeframeFilter\": \"1m\"", "\"timeframeFilter\": null")
+        val clearedResult = compiler.validateEditedRuleJson(original.id, clearedTfJson)
+        assertTrue(clearedResult is RuleCompileResult.Success)
+        val clearedRule = (clearedResult as RuleCompileResult.Success).rule
+        assertEquals("keep_outcome_history_id", clearedRule.id)
+        assertEquals(null, clearedRule.timeframeFilter)
+
+        // Invalid edited JSON returns Failure without throwing
+        val badEdit = compiler.validateEditedRuleJson(original.id, "{\"conditions\": {\"all\": []}}")
+        assertTrue(badEdit is RuleCompileResult.Failure)
     }
 }

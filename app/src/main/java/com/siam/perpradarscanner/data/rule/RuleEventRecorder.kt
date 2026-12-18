@@ -453,6 +453,23 @@ class RuleEventRecorder(
         var snapshotToPersist: PersistSnapshot? = null
         val tracked = synchronized(lock) {
             if (readOnly || currentRow.livePrice <= 0.0) return@synchronized null
+            val currentList = _trackedOutcomes.value
+            val alreadyPending = currentList.any {
+                !it.isResolved &&
+                    it.ruleId == rule.id &&
+                    it.symbol == currentRow.symbol &&
+                    it.timeframe == currentRow.timeframe
+            }
+            if (alreadyPending) return@synchronized null
+
+            if (currentList.size >= MAX_TRACKED_OUTCOMES) {
+                val hasResolved = currentList.any { it.isResolved }
+                val pendingCount = currentList.count { !it.isResolved }
+                if (hasResolved && pendingCount >= MAX_ACTIVE_PENDING_WITH_RESOLVED) {
+                    return@synchronized null
+                }
+            }
+
             val triggeredAt = if (currentRow.updatedAtMs > 0L) currentRow.updatedAtMs else System.currentTimeMillis()
             val minutes = action.trackOutcomeMinutes.coerceIn(1, MAX_TRACK_OUTCOME_MINUTES)
             val targetAt = triggeredAt + minutes * 60_000L
@@ -497,7 +514,17 @@ class RuleEventRecorder(
                 maxPostTriggerScans = resolvedMaxPost
             )
 
-            val updated = (listOf(created) + _trackedOutcomes.value).take(MAX_TRACKED_OUTCOMES)
+            val trimmed = if (currentList.size >= MAX_TRACKED_OUTCOMES) {
+                val oldestResolvedIdx = currentList.indexOfLast { it.isResolved }
+                if (oldestResolvedIdx >= 0) {
+                    currentList.toMutableList().apply { removeAt(oldestResolvedIdx) }
+                } else {
+                    currentList.take(MAX_TRACKED_OUTCOMES - 1)
+                }
+            } else {
+                currentList
+            }
+            val updated = listOf(created) + trimmed
             _trackedOutcomes.value = updated
             enforceAggregateMemoryBoundsLocked()
             rebuildPendingIndex(_trackedOutcomes.value)
@@ -508,6 +535,43 @@ class RuleEventRecorder(
         }
         snapshotToPersist?.let { persistSnapshot(it) }
         return tracked
+    }
+
+    fun clearResolvedOutcomes(): Int {
+        if (readOnly) return 0
+        var snapshotToPersist: PersistSnapshot? = null
+        val clearedCount = synchronized(lock) {
+            val currentOutcomes = _trackedOutcomes.value
+            val remainingOutcomes = currentOutcomes.filterNot { it.isResolved }
+            val removedCount = currentOutcomes.size - remainingOutcomes.size
+            if (removedCount <= 0) return@synchronized 0
+
+            _trackedOutcomes.value = remainingOutcomes
+            rebuildPendingIndex(remainingOutcomes)
+
+            val currentEvents = _recordedEvents.value
+            val remainingEvents = currentEvents.filter { evt ->
+                if (evt.triggerSource != "AUTO_TRIGGER") {
+                    true
+                } else {
+                    remainingOutcomes.any { out ->
+                        out.ruleId == evt.ruleId &&
+                            out.symbol == evt.symbol &&
+                            out.timeframe == evt.timeframe &&
+                            abs(out.triggeredAtMs - evt.triggeredAtMs) <= EVENT_MATCH_TOLERANCE_MS
+                    }
+                }
+            }
+            if (remainingEvents != currentEvents) {
+                _recordedEvents.value = remainingEvents
+            }
+
+            enforceAggregateMemoryBoundsLocked()
+            snapshotToPersist = captureSnapshotLocked()
+            removedCount
+        }
+        snapshotToPersist?.let { persistSnapshot(it) }
+        return clearedCount
     }
 
     fun recordEvaluationTrace(
@@ -560,13 +624,19 @@ class RuleEventRecorder(
         }
 
         val rowByKey = HashMap<Pair<String, String>, ScannerRowState>(rows.size)
+        val rowBySymbol = HashMap<String, ScannerRowState>(rows.size)
         for (row in rows) {
             rowByKey[row.symbol to row.timeframe] = row
+            val prev = rowBySymbol[row.symbol]
+            if (prev == null || row.updatedAtMs > prev.updatedAtMs) {
+                rowBySymbol[row.symbol] = row
+            }
         }
 
         var snapshotToPersist: PersistSnapshot? = null
         val updatedCount = synchronized(lock) {
             var count = 0
+            var anyResolvedNow = false
 
             val currentOutcomes = _trackedOutcomes.value
             val outcomeTriggersByKey = HashMap<Triple<String, String, String>, MutableList<Long>>()
@@ -608,30 +678,61 @@ class RuleEventRecorder(
 
             val updatedOutcomes = currentOutcomes.map { outcome ->
                 val row = rowByKey[outcome.symbol to outcome.timeframe]
+                val priceRow = row ?: rowBySymbol[outcome.symbol]
                 val maxPost = (outcome.maxPostTriggerScans ?: DEFAULT_POST_TRIGGER_SCANS).coerceIn(0, MAX_POST_TRIGGER_SCANS)
-                if (row == null || row.updatedAtMs <= 0L) {
-                    outcome
-                } else if (outcome.isResolved) {
-                    val horizonEndMs = effectiveHorizonEndMs(outcome)
-                    if (row.updatedAtMs >= horizonEndMs &&
-                        shouldCapturePostTriggerPoint(
-                            triggeredAtMs = outcome.triggeredAtMs,
-                            horizonEndMs = horizonEndMs,
-                            existingPoints = outcome.postTriggerPoints,
-                            candidateTs = row.updatedAtMs,
-                            maxPostScans = maxPost
-                        )
-                    ) {
-                        count++
-                        outcome.copy(
-                            postTriggerPoints = outcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
-                        )
-                    } else {
+                if (outcome.isResolved) {
+                    if (row == null || row.updatedAtMs <= 0L) {
                         outcome
+                    } else {
+                        val horizonEndMs = effectiveHorizonEndMs(outcome)
+                        if (row.updatedAtMs >= horizonEndMs &&
+                            shouldCapturePostTriggerPoint(
+                                triggeredAtMs = outcome.triggeredAtMs,
+                                horizonEndMs = horizonEndMs,
+                                existingPoints = outcome.postTriggerPoints,
+                                candidateTs = row.updatedAtMs,
+                                maxPostScans = maxPost
+                            )
+                        ) {
+                            count++
+                            outcome.copy(
+                                postTriggerPoints = outcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
+                            )
+                        } else {
+                            outcome
+                        }
                     }
+                } else if (priceRow == null || priceRow.updatedAtMs <= 0L) {
+                    outcome
+                } else if (priceRow.updatedAtMs >= outcome.targetAtMs && priceRow.livePrice > 0.0) {
+                    var nextOutcome = resolveOutcomeWithPrice(
+                        outcome = outcome,
+                        livePrice = priceRow.livePrice,
+                        resolvedAtMs = priceRow.updatedAtMs
+                    )
+                    anyResolvedNow = true
+                    count++
+                    if (row != null) {
+                        val horizonEndMs = effectiveHorizonEndMs(nextOutcome)
+                        if (row.updatedAtMs >= horizonEndMs &&
+                            shouldCapturePostTriggerPoint(
+                                triggeredAtMs = nextOutcome.triggeredAtMs,
+                                horizonEndMs = horizonEndMs,
+                                existingPoints = nextOutcome.postTriggerPoints,
+                                candidateTs = row.updatedAtMs,
+                                maxPostScans = maxPost
+                            )
+                        ) {
+                            nextOutcome = nextOutcome.copy(
+                                postTriggerPoints = nextOutcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
+                            )
+                        }
+                    }
+                    nextOutcome
                 } else {
-                    var nextOutcome = updateOutcomeExcursions(outcome, row.livePrice, row.updatedAtMs)
-                    if (shouldCapturePostTriggerPoint(
+                    var nextOutcome = updateOutcomeExcursions(outcome, priceRow.livePrice, priceRow.updatedAtMs)
+                    if (row != null &&
+                        shouldCapturePostTriggerPoint(
                             triggeredAtMs = outcome.triggeredAtMs,
                             horizonEndMs = outcome.targetAtMs,
                             existingPoints = outcome.postTriggerPoints,
@@ -640,7 +741,7 @@ class RuleEventRecorder(
                         )
                     ) {
                         nextOutcome = nextOutcome.copy(
-                            postTriggerPoints = outcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
+                            postTriggerPoints = nextOutcome.postTriggerPoints + RecordedScanPoint.fromRow(row)
                         )
                         count++
                     } else if (nextOutcome != outcome) {
@@ -651,6 +752,9 @@ class RuleEventRecorder(
             }
             if (updatedOutcomes != currentOutcomes) {
                 _trackedOutcomes.value = updatedOutcomes
+            }
+            if (anyResolvedNow) {
+                rebuildPendingIndex(_trackedOutcomes.value)
             }
 
             if (count > 0) {
@@ -681,27 +785,19 @@ class RuleEventRecorder(
             val updated = _trackedOutcomes.value.map { outcome ->
                 if (outcome.isResolved || outcome.symbol != symbol) {
                     outcome
+                } else if (nowMs >= outcome.targetAtMs) {
+                    count++
+                    resolveOutcomeWithPrice(
+                        outcome = outcome,
+                        livePrice = livePrice,
+                        resolvedAtMs = nowMs
+                    )
                 } else {
                     val withExcursion = updateOutcomeExcursions(outcome, livePrice, nowMs)
                     if (withExcursion != outcome) {
                         anyExcursionChanged = true
                     }
-                    if (nowMs >= withExcursion.targetAtMs) {
-                        count++
-                        val retPct = if (withExcursion.entryPrice > 0.0) {
-                            ((livePrice - withExcursion.entryPrice) / withExcursion.entryPrice) * 100.0
-                        } else {
-                            0.0
-                        }
-                        withExcursion.copy(
-                            resolvedPrice = livePrice,
-                            forwardReturnPct = retPct,
-                            resolvedAtMs = nowMs,
-                            isResolved = true
-                        )
-                    } else {
-                        withExcursion
-                    }
+                    withExcursion
                 }
             }
 
@@ -753,6 +849,25 @@ class RuleEventRecorder(
                 trackedOutcomes = _trackedOutcomes.value,
                 evaluationTraces = _evaluationTraces.value
             )
+        )
+    }
+
+    private fun resolveOutcomeWithPrice(
+        outcome: TrackedOutcomeEvent,
+        livePrice: Double,
+        resolvedAtMs: Long
+    ): TrackedOutcomeEvent {
+        val withExcursion = updateOutcomeExcursions(outcome, livePrice, resolvedAtMs)
+        val retPct = if (withExcursion.entryPrice > 0.0) {
+            ((livePrice - withExcursion.entryPrice) / withExcursion.entryPrice) * 100.0
+        } else {
+            0.0
+        }
+        return withExcursion.copy(
+            resolvedPrice = livePrice,
+            forwardReturnPct = retPct,
+            resolvedAtMs = resolvedAtMs,
+            isResolved = true
         )
     }
 
@@ -941,6 +1056,7 @@ class RuleEventRecorder(
         const val FILE_NAME = "rule_events.json"
         const val MAX_RECORDED_EVENTS = 1000
         const val MAX_TRACKED_OUTCOMES = 2500
+        const val MAX_ACTIVE_PENDING_WITH_RESOLVED = 500
         const val MAX_EVALUATION_TRACES = 500
         const val DEFAULT_PRE_TRIGGER_SCANS = 0
         const val MAX_PRE_TRIGGER_SCANS = 30
@@ -1005,13 +1121,19 @@ class RuleEventRecorder(
             }
         }
 
+        private val NON_DIRECTIONAL_SIDE_PHRASES = Regex(
+            "SHORT[ _]COVER(?:ING)?|SHORT[ _]TRAP|SHORT[ _]SQUEEZE|LONG[ _]TRAP|LONG[ _]EXIT|LONG[ _]LIQ"
+        )
+        private val EXPLICIT_SIDE_TOKEN = Regex("(?:^|[^A-Z0-9])(LONG|SHORT)(?:$|[^A-Z0-9])")
+
         private fun inferExpectedSideFromText(tag: String, ruleName: String): String? {
-            val combined = "$tag $ruleName".uppercase(Locale.US)
+            val sanitized = "$tag $ruleName"
+                .uppercase(Locale.US)
+                .replace(NON_DIRECTIONAL_SIDE_PHRASES, " ")
+            EXPLICIT_SIDE_TOKEN.find(sanitized)?.groupValues?.getOrNull(1)?.let { return it }
             return when {
-                combined.contains("_LONG") || combined.contains(" LONG") -> PaperBotEngine.SIDE_LONG
-                combined.contains("_SHORT") || combined.contains(" SHORT") -> PaperBotEngine.SIDE_SHORT
-                combined.contains("A_PLUS") || combined.contains("BULL") -> PaperBotEngine.SIDE_LONG
-                combined.contains("FADE") || combined.contains("BEAR") -> PaperBotEngine.SIDE_SHORT
+                sanitized.contains("A_PLUS") || sanitized.contains("BULL") -> PaperBotEngine.SIDE_LONG
+                sanitized.contains("FADE") || sanitized.contains("BEAR") -> PaperBotEngine.SIDE_SHORT
                 else -> null
             }
         }
@@ -1020,8 +1142,24 @@ class RuleEventRecorder(
             rawOutcomes: List<TrackedOutcomeEvent>
         ): Pair<List<TrackedOutcomeEvent>, Boolean> {
             var repaired = false
+            val decodedRuleSideCache = HashMap<String, String?>()
             val outcomes = rawOutcomes.take(MAX_TRACKED_OUTCOMES).map { outcome ->
-                val inferredSide = inferExpectedSideFromText(tag = outcome.tag, ruleName = outcome.ruleName)
+                val snapshotSide = outcome.ruleSnapshotJson
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { raw ->
+                        decodedRuleSideCache.getOrPut(raw) {
+                            runCatching { RuleJson.json.decodeFromString<TelemetryRule>(raw) }
+                                .getOrNull()
+                                ?.actions
+                                ?.filterIsInstance<PaperBotAction>()
+                                ?.firstOrNull()
+                                ?.side
+                                ?.trim()
+                                ?.uppercase(Locale.US)
+                                ?.takeIf { it == PaperBotEngine.SIDE_LONG || it == PaperBotEngine.SIDE_SHORT }
+                        }
+                    }
+                val inferredSide = snapshotSide ?: inferExpectedSideFromText(tag = outcome.tag, ruleName = outcome.ruleName)
                 if (inferredSide != null && inferredSide != outcome.expectedSide) {
                     repaired = true
                     outcome.copy(expectedSide = inferredSide)

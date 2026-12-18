@@ -9,8 +9,18 @@ object RuleJson {
         classDiscriminator = "type"
     }
 
+    val prettyJson: Json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        prettyPrint = true
+        classDiscriminator = "type"
+    }
+
     fun encodeRules(rules: List<TelemetryRule>): String =
         json.encodeToString(rules)
+
+    fun encodeRulePretty(rule: TelemetryRule): String =
+        prettyJson.encodeToString(rule)
 
     fun decodeRules(raw: String): List<TelemetryRule> =
         json.decodeFromString(raw)

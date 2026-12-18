@@ -63,12 +63,14 @@ fun ScannerScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val rules by viewModel.rules.collectAsState()
+    val ruleSkipStats by viewModel.ruleSkipStats.collectAsState()
     val recordedEvents by viewModel.recordedEvents.collectAsState()
     val trackedOutcomes by viewModel.trackedOutcomes.collectAsState()
     val openPaperPositions by viewModel.openPaperPositions.collectAsState()
     val closedPaperPositions by viewModel.closedPaperPositions.collectAsState()
     val paperEquityUsd by viewModel.paperEquityUsd.collectAsState()
     val paperAccountEpoch by viewModel.paperAccountEpoch.collectAsState()
+    val paperBotLastSkipReason by viewModel.paperBotLastSkipReason.collectAsState()
     val compilerStatus by viewModel.compilerStatus.collectAsState()
     val compiledDraftRule by viewModel.compiledDraftRule.collectAsState()
     val compilerError by viewModel.compilerError.collectAsState()
@@ -300,25 +302,38 @@ fun ScannerScreen(
     if (state.isRuleHarvesterSheetOpen) {
         RuleHarvesterSheet(
             rules = rules,
+            activeScanTimeframe = state.timeframe,
+            activeScanTimeframes = state.activeScanTimeframes,
+            ruleSkipStats = ruleSkipStats,
             recordedEvents = recordedEvents,
             trackedOutcomes = trackedOutcomes,
             openPositions = openPaperPositions,
             closedPositions = closedPaperPositions,
             virtualEquityUsd = paperEquityUsd,
             accountEpoch = paperAccountEpoch,
+            botMaxConcurrentPositions = state.botMaxConcurrentPositions,
+            botMaxOpenPositionsPerRule = state.botMaxOpenPositionsPerRule,
+            botDisableDca = state.botDisableDca,
+            botLastSkipReason = paperBotLastSkipReason,
             compilerStatus = compilerStatus,
             compiledDraftRule = compiledDraftRule,
             compilerError = compilerError,
             onToggleRule = viewModel::toggleRule,
+            onUpdateRuleTimeframe = viewModel::updateRuleTimeframeFilter,
+            onSaveEditedRuleJson = viewModel::saveEditedRuleJson,
             onDeleteRule = viewModel::deleteRule,
             onResetDefaults = viewModel::resetDefaultRules,
             onExportCsv = viewModel::exportRuleOutcomesCsv,
             onExportOutcomeCsv = viewModel::exportSingleOutcomeCsv,
             onExportBulkTrajectoriesCsvToStream = viewModel::exportBulkTrajectoriesCsvToStream,
+            onClearResolvedOutcomes = viewModel::clearResolvedOutcomes,
             onExportBotTradesCsv = viewModel::exportPaperBotTradesCsv,
             onExportBotLedgerJsonl = viewModel::exportPaperBotLedgerJsonl,
             onClosePosition = viewModel::closePaperPosition,
             onResetPaperAccount = viewModel::resetPaperAccount,
+            onUpdateBotMaxConcurrentPositions = viewModel::setBotMaxConcurrentPositions,
+            onUpdateBotMaxOpenPositionsPerRule = viewModel::setBotMaxOpenPositionsPerRule,
+            onSetBotDisableDca = viewModel::setBotDisableDca,
             onCompilePrompt = viewModel::compileRuleFromPrompt,
             onConfirmCompiledRule = viewModel::confirmSaveCompiledRule,
             onDiscardCompiledRule = viewModel::discardCompiledRule,

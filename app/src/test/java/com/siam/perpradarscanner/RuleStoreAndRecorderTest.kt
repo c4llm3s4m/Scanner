@@ -2045,4 +2045,348 @@ class RuleStoreAndRecorderTest {
         assertEquals("", legacyRow[tCol.getValue("requestedPostScans")])
         assertEquals("", legacyRow[tCol.getValue("mfeAtMs")])
     }
+
+    @Test
+    fun ruleEventRecorder_deduplicatesActivePending_protectsResolvedFromPendingFlood_resolvesInScanBatch_andClearsResolved() {
+        val eventsFile = File(tempFolder.root, "eviction_protection.json")
+        val recorder = RuleEventRecorder(eventsFile)
+        val rule1 = RuleStore.defaultPresets().first { it.id == "preset_aplus_long_harvester" }
+        val rule2 = RuleStore.defaultPresets().first { it.id == "preset_bull_trend_harvester" }
+        val tagAction = TagEventAction(tag = "A_PLUS_LONG", trackOutcomeMinutes = 30)
+
+        val t0 = 10_000_000L
+        val row1 = sampleRow(symbol = "PUMPUSDT", timeframe = "1m", livePrice = 1.0, updatedAtMs = t0)
+        val first = recorder.registerOutcomeTag(rule1, tagAction, row1, persistImmediately = false)
+        assertNotNull(first)
+
+        // Overlapping trigger for same (ruleId, symbol, timeframe) while still pending is deduplicated
+        val dup = recorder.registerOutcomeTag(
+            rule1,
+            tagAction,
+            row1.copy(livePrice = 1.02, updatedAtMs = t0 + 180_000L),
+            persistImmediately = false
+        )
+        assertNull(dup)
+        assertEquals(1, recorder.trackedOutcomes.value.size)
+
+        // Different rule or different timeframe on same symbol is still allowed
+        assertNotNull(
+            recorder.registerOutcomeTag(
+                rule2,
+                TagEventAction(tag = "BULL_TREND_LONG", trackOutcomeMinutes = 30),
+                row1.copy(updatedAtMs = t0 + 60_000L),
+                persistImmediately = false
+            )
+        )
+        assertNotNull(
+            recorder.registerOutcomeTag(
+                rule1,
+                tagAction,
+                row1.copy(timeframe = "5m", updatedAtMs = t0 + 60_000L),
+                persistImmediately = false
+            )
+        )
+        assertEquals(3, recorder.trackedOutcomes.value.size)
+
+        // onScanBatch resolves overdue outcomes even without onLivePriceTick (exact tf + symbol fallback)
+        val dueTs = t0 + 31 * 60_000L
+        val resolvedInBatch = recorder.onScanBatch(
+            rows = listOf(sampleRow(symbol = "PUMPUSDT", timeframe = "1m", livePrice = 1.10, updatedAtMs = dueTs)),
+            forcePersist = false
+        )
+        assertTrue(resolvedInBatch >= 3)
+        assertTrue(recorder.trackedOutcomes.value.all { it.isResolved })
+        assertFalse(recorder.hasPendingOutcome("PUMPUSDT"))
+
+        // Once resolved, same (ruleId, symbol, timeframe) can register a new outcome
+        assertNotNull(
+            recorder.registerOutcomeTag(
+                rule1,
+                tagAction,
+                row1.copy(livePrice = 1.11, updatedAtMs = dueTs + 60_000L),
+                persistImmediately = false
+            )
+        )
+
+        // clearResolvedOutcomes removes resolved items & paired AUTO_TRIGGER events while keeping pending items & RECORD_ACTION events
+        recorder.recordSnapshotEvent(
+            rule = rule1,
+            action = RecordEventAction(tag = "A_PLUS_LONG", preTriggerScans = 0),
+            historySnapshots = listOf(row1.copy(updatedAtMs = dueTs + 60_000L)),
+            triggerSource = "AUTO_TRIGGER",
+            persistImmediately = false
+        )
+        recorder.recordSnapshotEvent(
+            rule = rule1,
+            action = RecordEventAction(tag = "MANUAL_REC", preTriggerScans = 0),
+            historySnapshots = listOf(row1.copy(updatedAtMs = t0)),
+            triggerSource = "RECORD_ACTION",
+            persistImmediately = false
+        )
+        val cleared = recorder.clearResolvedOutcomes()
+        assertEquals(3, cleared)
+        assertEquals(1, recorder.trackedOutcomes.value.size)
+        assertFalse(recorder.trackedOutcomes.value.single().isResolved)
+        assertEquals(2, recorder.recordedEvents.value.size) // pending AUTO_TRIGGER + explicit RECORD_ACTION kept
+
+        // Pending flood protection: fill 2050 resolved + 499 pending, verify 500th pending succeeds, 501st is throttled to preserve resolved pool
+        val floodFile = File(tempFolder.root, "flood_protection.json")
+        val floodRecorder = RuleEventRecorder(floodFile)
+        val totalResolved = RuleEventRecorder.MAX_TRACKED_OUTCOMES - RuleEventRecorder.MAX_ACTIVE_PENDING_WITH_RESOLVED
+        for (i in 1..totalResolved) {
+            val r = sampleRow(symbol = "RES${i}USDT", timeframe = "5m", livePrice = 10.0, updatedAtMs = t0 + i * 1_000L)
+            floodRecorder.registerOutcomeTag(rule1, tagAction, r, persistImmediately = false)
+            floodRecorder.onLivePriceTick("RES${i}USDT", 10.5, nowMs = t0 + i * 1_000L + 31 * 60_000L)
+        }
+        assertEquals(totalResolved, floodRecorder.trackedOutcomes.value.count { it.isResolved })
+
+        for (i in 1..RuleEventRecorder.MAX_ACTIVE_PENDING_WITH_RESOLVED) {
+            val p = sampleRow(symbol = "PEN${i}USDT", timeframe = "5m", livePrice = 20.0, updatedAtMs = dueTs + i * 1_000L)
+            assertNotNull(floodRecorder.registerOutcomeTag(rule1, tagAction, p, persistImmediately = false))
+        }
+        assertEquals(RuleEventRecorder.MAX_TRACKED_OUTCOMES, floodRecorder.trackedOutcomes.value.size)
+        assertEquals(
+            RuleEventRecorder.MAX_ACTIVE_PENDING_WITH_RESOLVED,
+            floodRecorder.trackedOutcomes.value.count { !it.isResolved }
+        )
+
+        // Next pending trigger when resolved > 0 and pending >= 500 must NOT evict resolved outcomes
+        val overflow = floodRecorder.registerOutcomeTag(
+            rule1,
+            tagAction,
+            sampleRow(symbol = "OVERFLOWUSDT", timeframe = "5m", livePrice = 30.0, updatedAtMs = dueTs + 900_000L),
+            persistImmediately = false
+        )
+        assertNull(overflow)
+        assertEquals(totalResolved, floodRecorder.trackedOutcomes.value.count { it.isResolved })
+        assertEquals(RuleEventRecorder.MAX_ACTIVE_PENDING_WITH_RESOLVED, floodRecorder.trackedOutcomes.value.count { !it.isResolved })
+    }
+
+    @Test
+    fun expectedSideInference_andReloadRepair_ignoreShortCoveringPhrase_recomputeDirectionalReturn_andPreferSnapshotSide() {
+        // 1) Registration: OI_REGIME_20=SHORT COVERING RALLY paired with PaperBotAction(LONG) resolves LONG, not SHORT
+        val liveFile = File(tempFolder.root, "short_cover_live.json")
+        val liveRecorder = RuleEventRecorder(liveFile)
+        val longShortCoverRule = TelemetryRule(
+            id = "rule_short_cover_long",
+            name = "Draft: OI_REGIME_20=SHORT COVERING RALLY",
+            conditions = ConditionGroup(
+                all = listOf(EnumCondition(EnumField.OI_REGIME, EnumOp.EQ, "SHORT COVERING"))
+            ),
+            actions = listOf(
+                TagEventAction(tag = "HYP_CAT_OI_REGIME_20_SHORT_COVER", trackOutcomeMinutes = 15),
+                PaperBotAction(side = "LONG", maxLeverage = 2)
+            )
+        )
+        val bullNameShortBotRule = TelemetryRule(
+            id = "rule_bull_name_short_bot",
+            name = "EARLY BULL Reversal Fade",
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(NumericField.STRUCT, NumericOp.GTE, 50.0))
+            ),
+            actions = listOf(
+                TagEventAction(tag = "HYP_BULL_OVERRIDE", trackOutcomeMinutes = 15),
+                PaperBotAction(side = "SHORT", maxLeverage = 2)
+            )
+        )
+        val t0 = 90_000_000L
+        val row = sampleRow(symbol = "POWERUSDT", timeframe = "5m", livePrice = 1.0, updatedAtMs = t0)
+        val outLong = liveRecorder.registerOutcomeTag(
+            rule = longShortCoverRule,
+            action = longShortCoverRule.actions[0] as TagEventAction,
+            currentRow = row,
+            persistImmediately = false
+        )!!
+        assertEquals("LONG", outLong.expectedSide)
+
+        // PaperBotAction(side = "SHORT") must override "BULL" tokens in ruleName
+        val outShortOverride = liveRecorder.registerOutcomeTag(
+            rule = bullNameShortBotRule,
+            action = bullNameShortBotRule.actions[0] as TagEventAction,
+            currentRow = row.copy(symbol = "ETHUSDT", livePrice = 2000.0),
+            persistImmediately = false
+        )!!
+        assertEquals("SHORT", outShortOverride.expectedSide)
+
+        // 2) Reload repair:
+        //    - Legacy row with corrupted expectedSide = "SHORT" + PaperBotAction(LONG) snapshot -> repaired to "LONG" AND directionalReturnPct flipped from -4.0 to +4.0
+        //    - Row with blank ruleSnapshotJson -> left untouched (expectedSide remains "SHORT" and directionalReturnPct stays -4.0)
+        //    - Row with "BULL" in ruleName + PaperBotAction(SHORT) snapshot -> repaired to "SHORT" AND directionalReturnPct becomes -3.0
+        val longRuleJsonEscaped = RuleJson.json.encodeToString(TelemetryRule.serializer(), longShortCoverRule)
+            .replace("\\", "\\\\").replace("\"", "\\\"")
+        val shortOverrideJsonEscaped = RuleJson.json.encodeToString(TelemetryRule.serializer(), bullNameShortBotRule)
+            .replace("\\", "\\\\").replace("\"", "\\\"")
+
+        val repairFile = File(tempFolder.root, "short_cover_reload_repair.json")
+        repairFile.writeText(
+            """
+            {
+              "recordedEvents": [],
+              "trackedOutcomes": [
+                {
+                  "id": "out_repair_long",
+                  "ruleId": "rule_short_cover_long",
+                  "ruleName": "Draft: OI_REGIME_20=SHORT COVERING RALLY",
+                  "tag": "HYP_CAT_OI_REGIME_20_SHORT_COVER",
+                  "symbol": "POWERUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 90000000,
+                  "entryPrice": 1.0,
+                  "trackOutcomeMinutes": 15,
+                  "targetAtMs": 90900000,
+                  "triggerFeatures": {
+                    "timestampMs": 90000000,
+                    "livePrice": 1.0,
+                    "struct": 70, "tact": 70, "inv": 70, "crowd": 30, "trade": 75,
+                    "oiDeltaPct": 1.0, "oi20bPct": 2.0, "effortRatio": 1.2, "volScale": 1.0,
+                    "change24hPct": 2.0, "confirmedStage": "EARLY BULL", "oiRegime": "SHORT COVERING", "flowRegime": "EXPANSIVE BUYING"
+                  },
+                  "expectedSide": "SHORT",
+                  "resolvedPrice": 1.04,
+                  "forwardReturnPct": 4.0,
+                  "resolvedAtMs": 90900000,
+                  "isResolved": true,
+                  "ruleSnapshotJson": "$longRuleJsonEscaped"
+                },
+                {
+                  "id": "out_blank_snapshot",
+                  "ruleId": "rule_short_cover_long",
+                  "ruleName": "Draft: OI_REGIME_20=SHORT COVERING RALLY",
+                  "tag": "HYP_CAT_OI_REGIME_20_SHORT_COVER",
+                  "symbol": "SUIUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 90000000,
+                  "entryPrice": 1.0,
+                  "trackOutcomeMinutes": 15,
+                  "targetAtMs": 90900000,
+                  "triggerFeatures": {
+                    "timestampMs": 90000000,
+                    "livePrice": 1.0,
+                    "struct": 70, "tact": 70, "inv": 70, "crowd": 30, "trade": 75,
+                    "oiDeltaPct": 1.0, "oi20bPct": 2.0, "effortRatio": 1.2, "volScale": 1.0,
+                    "change24hPct": 2.0, "confirmedStage": "EARLY BULL", "oiRegime": "SHORT COVERING", "flowRegime": "EXPANSIVE BUYING"
+                  },
+                  "expectedSide": "SHORT",
+                  "resolvedPrice": 1.04,
+                  "forwardReturnPct": 4.0,
+                  "resolvedAtMs": 90900000,
+                  "isResolved": true,
+                  "ruleSnapshotJson": "   "
+                },
+                {
+                  "id": "out_bull_override_short",
+                  "ruleId": "rule_bull_name_short_bot",
+                  "ruleName": "EARLY BULL Reversal Fade",
+                  "tag": "HYP_BULL_OVERRIDE",
+                  "symbol": "ETHUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 90000000,
+                  "entryPrice": 2000.0,
+                  "trackOutcomeMinutes": 15,
+                  "targetAtMs": 90900000,
+                  "triggerFeatures": {
+                    "timestampMs": 90000000,
+                    "livePrice": 2000.0,
+                    "struct": 70, "tact": 70, "inv": 70, "crowd": 30, "trade": 75,
+                    "oiDeltaPct": 1.0, "oi20bPct": 2.0, "effortRatio": 1.2, "volScale": 1.0,
+                    "change24hPct": 2.0, "confirmedStage": "EARLY BULL", "oiRegime": "SHORT COVERING", "flowRegime": "EXPANSIVE BUYING"
+                  },
+                  "expectedSide": "LONG",
+                  "resolvedPrice": 2060.0,
+                  "forwardReturnPct": 3.0,
+                  "resolvedAtMs": 90900000,
+                  "isResolved": true,
+                  "ruleSnapshotJson": "$shortOverrideJsonEscaped"
+                }
+              ]
+            }
+            """.trimIndent(),
+            Charsets.UTF_8
+        )
+
+        val repairedRecorder = RuleEventRecorder(repairFile)
+        val byId = repairedRecorder.trackedOutcomes.value.associateBy { it.id }
+
+        val repairedLong = byId.getValue("out_repair_long")
+        assertEquals("LONG", repairedLong.expectedSide)
+        assertEquals(4.0, repairedLong.effectiveReturnPct!!, 1e-6)
+
+        val blankSnap = byId.getValue("out_blank_snapshot")
+        assertEquals("SHORT", blankSnap.expectedSide)
+        assertEquals(-4.0, blankSnap.effectiveReturnPct!!, 1e-6)
+
+        val bullOverridden = byId.getValue("out_bull_override_short")
+        assertEquals("SHORT", bullOverridden.expectedSide)
+        assertEquals(-3.0, bullOverridden.effectiveReturnPct!!, 1e-6)
+
+        // Verify Outcomes CSV and Trajectory v2 CSV both carry recomputed directionalReturnPct
+        val outcomesCsv = parseRfc4180Csv(repairedRecorder.exportOutcomesCsv())
+        val oIdx = outcomesCsv[0].withIndex().associate { (i, name) -> name to i }
+        val oById = outcomesCsv.drop(1).associateBy { it[oIdx.getValue("id")] }
+        assertEquals("LONG", oById.getValue("out_repair_long")[oIdx.getValue("expectedSide")])
+        assertEquals("4.0000", oById.getValue("out_repair_long")[oIdx.getValue("directionalReturnPct")])
+        assertEquals("SHORT", oById.getValue("out_blank_snapshot")[oIdx.getValue("expectedSide")])
+        assertEquals("-4.0000", oById.getValue("out_blank_snapshot")[oIdx.getValue("directionalReturnPct")])
+        assertEquals("SHORT", oById.getValue("out_bull_override_short")[oIdx.getValue("expectedSide")])
+        assertEquals("-3.0000", oById.getValue("out_bull_override_short")[oIdx.getValue("directionalReturnPct")])
+
+        val trajBaos = java.io.ByteArrayOutputStream()
+        repairedRecorder.streamBulkTrajectoriesCsv(trajBaos)
+        val trajCsv = parseRfc4180Csv(trajBaos.toString(Charsets.UTF_8.name()))
+        val tIdx = trajCsv[0].withIndex().associate { (i, name) -> name to i }
+        val tById = trajCsv.drop(1).associateBy { it[tIdx.getValue("outcomeId")] }
+        assertEquals("LONG", tById.getValue("out_repair_long")[tIdx.getValue("expectedSide")])
+        assertEquals("4.0000", tById.getValue("out_repair_long")[tIdx.getValue("directionalReturnPct")])
+        assertEquals("SHORT", tById.getValue("out_blank_snapshot")[tIdx.getValue("expectedSide")])
+        assertEquals("-4.0000", tById.getValue("out_blank_snapshot")[tIdx.getValue("directionalReturnPct")])
+        assertEquals("SHORT", tById.getValue("out_bull_override_short")[tIdx.getValue("expectedSide")])
+        assertEquals("-3.0000", tById.getValue("out_bull_override_short")[tIdx.getValue("directionalReturnPct")])
+    }
+
+    @Test
+    fun ruleStore_updateTimeframeFilter_persists1m5mAndNull_preservingIdAndRuleFields() {
+        val rulesFile = File(tempFolder.root, "telemetry_rules_tf_edit.json")
+        val store = RuleStore(rulesFile)
+        val original = TelemetryRule(
+            id = "probe_keep_id",
+            name = "Keep Identity Probe",
+            enabled = false,
+            timeframeFilter = null,
+            cooldownScans = 7,
+            conditions = ConditionGroup(
+                all = listOf(
+                    NumericCondition(field = NumericField.TRADE, op = NumericOp.GTE, value = 42.0)
+                )
+            ),
+            actions = listOf(
+                TagEventAction(tag = "PROBE_KEEP", trackOutcomeMinutes = 30)
+            )
+        )
+        store.upsertRule(original)
+
+        store.updateTimeframeFilter("probe_keep_id", "1m")
+        var loaded = RuleStore(rulesFile).rules.value.single { it.id == "probe_keep_id" }
+        assertEquals("1m", loaded.timeframeFilter)
+        assertEquals(original.id, loaded.id)
+        assertEquals(original.name, loaded.name)
+        assertEquals(original.enabled, loaded.enabled)
+        assertEquals(original.cooldownScans, loaded.cooldownScans)
+        assertEquals(original.conditions, loaded.conditions)
+        assertEquals(original.actions, loaded.actions)
+
+        store.updateTimeframeFilter("probe_keep_id", "5m")
+        loaded = RuleStore(rulesFile).rules.value.single { it.id == "probe_keep_id" }
+        assertEquals("5m", loaded.timeframeFilter)
+        assertEquals(original.conditions, loaded.conditions)
+
+        store.updateTimeframeFilter("probe_keep_id", null)
+        loaded = RuleStore(rulesFile).rules.value.single { it.id == "probe_keep_id" }
+        assertNull(loaded.timeframeFilter)
+        assertEquals(original.id, loaded.id)
+        assertEquals(original.cooldownScans, loaded.cooldownScans)
+
+        store.updateTimeframeFilter("probe_keep_id", "ANY")
+        loaded = RuleStore(rulesFile).rules.value.single { it.id == "probe_keep_id" }
+        assertNull(loaded.timeframeFilter)
+    }
 }

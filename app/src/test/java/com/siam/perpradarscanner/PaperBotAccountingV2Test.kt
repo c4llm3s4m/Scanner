@@ -273,7 +273,7 @@ class PaperBotAccountingV2Test {
     @Test
     fun t04_dcaMarginAccounting_recordsTrancheEventsFeesAndReconcilesEquity() {
         val file = File(tempFolder.root, "paper_bot_positions.json")
-        val engine = PaperBotEngine(file)
+        val engine = PaperBotEngine(file).apply { disableDca = false }
         val rule = simpleRule(side = "LONG", leverage = 2, slPct = 5.0, tpPct = 6.0, maxDca = 2, minDcaStepPct = 1.0, dcaRiskPct = 0.5)
         val action = rule.actions.first() as PaperBotAction
 
@@ -294,10 +294,13 @@ class PaperBotAccountingV2Test {
         assertEquals(2, t2.dcaEvents.single().trancheNumber)
         assertEquals(addMargin, t2.dcaEvents.single().addedMarginUsd, 1e-6)
 
-        // Close via manual close at 98.0
+        // Close via manual close at 98.0; compute exitFee from independent literal quantities:
+        // tranche 1 qty = $200 / $100 = 2.0; tranche 2 qty = $199.20 / $98 = 199.2 / 98.0
+        // exitNotional = (2.0 + 199.2 / 98.0) * 98.0 = 196.0 + 199.2 = 395.20 -> exitFee = 395.20 * 0.0005 = 0.1976
         val closed = engine.closePositionManually(t2.id, nowMs = 1_060_000L)!!
-        val exitFee = closed.notionalUsd * 0.0005
-        val expectedFees = 0.10 + addFee + exitFee
+        val exitQty = 2.0 + (199.2 / 98.0)
+        val expectedExitFee = (exitQty * 98.0) * 0.0005 // 0.1976
+        val expectedFees = 0.10 + 0.0996 + expectedExitFee
         assertEquals(expectedFees, closed.feesPaidUsd, 1e-6)
         val expectedNet = closed.realizedPnlUsd!! - expectedFees
         assertEquals(expectedNet, closed.netRealizedPnlUsd!!, 1e-6)
@@ -319,16 +322,17 @@ class PaperBotAccountingV2Test {
 
         engine.openPosition(rule, action, sampleRow(symbol = "ADAUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))!!
         // Margin $250, notional $1000, entry fee $0.50. Hit TP at 105.0 -> +5% * 4 = +20% gross ROE (+$50 gross)
+        // Exit notional = 10 qty * $105 = $1,050 -> exit fee = $0.525 -> total fees = $1.025 -> net = $48.975 (+19.59%)
         assertEquals(1, engine.onLivePriceTick("ADAUSDT", 105.0, nowMs = 1_050_000L))
         val closed = engine.closedPositions.value.single()
 
         assertEquals(50.0, closed.realizedPnlUsd!!, 1e-9)
         assertEquals(20.0, closed.realizedPnlPct!!, 1e-9)
-        assertEquals(1.0, closed.feesPaidUsd, 1e-9) // $0.50 entry + $0.50 exit
-        assertEquals(49.0, closed.netRealizedPnlUsd!!, 1e-9)
-        assertEquals(19.6, closed.netRealizedPnlPct!!, 1e-9)
-        // Equity credited by margin + netPnl = $1,049.00 (fees affected equity ONCE, not 0 times and not 2 times)
-        assertEquals(1049.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(1.025, closed.feesPaidUsd, 1e-9) // $0.50 entry + $0.525 exit
+        assertEquals(48.975, closed.netRealizedPnlUsd!!, 1e-9)
+        assertEquals(19.59, closed.netRealizedPnlPct!!, 1e-9)
+        // Equity credited by margin + netPnl = $1,048.975 (fees affected equity ONCE, not 0 times and not 2 times)
+        assertEquals(1048.975, engine.virtualEquityUsd.value, 1e-9)
 
         val report = engine.verifyAccountingIntegrity()
         assertTrue(report.ledgerChainValid)
@@ -375,13 +379,13 @@ class PaperBotAccountingV2Test {
         val rule = simpleRule(side = "LONG", leverage = 4, slPct = 2.0, tpPct = 5.0, maxDca = 1)
         engine.openPosition(rule, rule.actions.first() as PaperBotAction, sampleRow(symbol = "XRPUSDT", livePrice = 100.0))!!
 
-        // SL hit at 98.0 (-2% * 4x = -8% gross ROE = -$20.00, fees = $1.00 -> net = -$21.00)
+        // SL hit at 98.0 (-2% * 4x = -8% gross ROE = -$20.00; fees = $0.50 entry + $0.49 exit = $0.99 -> net = -$20.99)
         assertEquals(1, engine.onLivePriceTick("XRPUSDT", 98.0, nowMs = 2_000_000L))
         val closed = engine.closedPositions.value.single()
         assertEquals(PaperBotEngine.REASON_STOP_LOSS, closed.exitReason)
         assertEquals(-20.0, closed.realizedPnlUsd!!, 1e-9)
-        assertEquals(-21.0, closed.netRealizedPnlUsd!!, 1e-9)
-        assertEquals(979.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(-20.99, closed.netRealizedPnlUsd!!, 1e-9)
+        assertEquals(979.01, engine.virtualEquityUsd.value, 1e-9)
         assertEquals(0.0, engine.verifyAccountingIntegrity().equityDriftUsd, 1e-9)
     }
 
@@ -399,11 +403,11 @@ class PaperBotAccountingV2Test {
         assertEquals(0, engine.evaluateScanCycleForRow(scan1, rules = listOf(invRule)))
         assertEquals(1, engine.evaluateScanCycleForRow(scan2, rules = listOf(invRule)))
 
-        // Margin = $1000*1%/5% = $200, notional = $800 -> +1% * 4x = +4% gross (+$8.00), -$0.80 fees = +$7.20 net -> equity = $1,007.20
+        // Margin = $200, notional = $800 -> +1% * 4x = +4% gross (+$8.00), fees = $0.40 entry + $0.404 exit = $0.804 -> net = +$7.196 -> equity = $1,007.196
         val closedInv = engine.closedPositions.value.first()
         assertEquals(PaperBotEngine.REASON_SIGNAL_INVALIDATED, closedInv.exitReason)
-        assertEquals(7.2, closedInv.netRealizedPnlUsd!!, 1e-9)
-        assertEquals(1007.2, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(7.196, closedInv.netRealizedPnlUsd!!, 1e-9)
+        assertEquals(1007.196, engine.virtualEquityUsd.value, 1e-9)
 
         // Rule exit test on same net formula
         val exitRule = simpleRule(
@@ -435,10 +439,10 @@ class PaperBotAccountingV2Test {
         val closed = engine.closePositionManually(pos.id, nowMs = 1_600_000L)!!
 
         assertEquals(PaperBotEngine.REASON_MANUAL_CLOSE, closed.exitReason)
-        // +2% * 4x = +8% gross (+$20.00), -$1.00 fees = +$19.00 net -> equity = $1,019.00
+        // +2% * 4x = +8% gross (+$20.00), fees = $0.50 entry + $0.51 exit = $1.01 -> +$18.99 net -> equity = $1,018.99
         assertEquals(20.0, closed.realizedPnlUsd!!, 1e-9)
-        assertEquals(19.0, closed.netRealizedPnlUsd!!, 1e-9)
-        assertEquals(1019.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(18.99, closed.netRealizedPnlUsd!!, 1e-9)
+        assertEquals(1018.99, engine.virtualEquityUsd.value, 1e-9)
         assertEquals(0.0, engine.verifyAccountingIntegrity().equityDriftUsd, 1e-9)
     }
 
@@ -476,11 +480,12 @@ class PaperBotAccountingV2Test {
         assertEquals(800.0, engine.virtualEquityUsd.value, 1e-9)
 
         // -25% drop -> -125% raw -> clamped to -100% isolated floor -> $0 returned, $800 free preserved
+        // Exit notional = 10 qty * $75 = $750 -> Fees = $0.50 + $0.375 + $11.25 liq fee = $12.125
         assertEquals(1, engine.onLivePriceTick("AVAXUSDT", 75.0, nowMs = 2_000_000L))
         val closed = engine.closedPositions.value.single()
         assertEquals(-200.0, closed.netRealizedPnlUsd!!, 1e-9)
         assertEquals(-100.0, closed.netRealizedPnlPct!!, 1e-9)
-        assertEquals(16.0, closed.feesPaidUsd, 1e-9) // $0.50 + $0.50 + $15.00 liq fee
+        assertEquals(12.125, closed.feesPaidUsd, 1e-9)
         assertEquals(800.0, engine.virtualEquityUsd.value, 1e-9)
         assertEquals(0.0, engine.verifyAccountingIntegrity().equityDriftUsd, 1e-9)
     }
@@ -570,7 +575,7 @@ class PaperBotAccountingV2Test {
             val recovered = PaperBotEngine(file)
             assertTrue("Open positions should be cleared after recovery for $phase", recovered.openPositions.value.isEmpty())
             assertEquals(1, recovered.closedPositions.value.size)
-            assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-9)
+            assertEquals(1048.975, recovered.virtualEquityUsd.value, 1e-9)
             assertFalse(File(dir, "paper_bot_positions_pending_settlement.json").exists())
 
             val report = recovered.verifyAccountingIntegrity()
@@ -589,7 +594,7 @@ class PaperBotAccountingV2Test {
 
         engine.openPosition(rule, rule.actions.first() as PaperBotAction, sampleRow("ETHUSDT", livePrice = 100.0))!!
         engine.onLivePriceTick("ETHUSDT", 105.0, nowMs = 2_000_000L)
-        assertEquals(1049.0, engine.virtualEquityUsd.value, 1e-9)
+        assertEquals(1048.975, engine.virtualEquityUsd.value, 1e-9)
         val eventsBeforeReset = engine.readLedgerEvents().size
 
         engine.resetPaperAccount(nowMs = 3_000_000L)
@@ -647,7 +652,7 @@ class PaperBotAccountingV2Test {
     @Test
     fun t19_exportCompleteness_includesAll37ColumnsDcaEventsAndExplicitNullProvenance() {
         val file = File(tempFolder.root, "paper_bot_positions.json")
-        val engine = PaperBotEngine(file)
+        val engine = PaperBotEngine(file).apply { disableDca = false }
         val rule = simpleRule(side = "LONG", leverage = 2, slPct = 5.0, tpPct = 6.0, maxDca = 2, minDcaStepPct = 1.0, dcaRiskPct = 0.5)
         val action = rule.actions.first() as PaperBotAction
 
@@ -836,7 +841,7 @@ class PaperBotAccountingV2Test {
         assertEquals(PaperBotPersistenceStatus.HEALTHY, recovered.persistenceStatus.value)
         assertTrue(recovered.openPositions.value.isEmpty())
         assertEquals(1, recovered.closedPositions.value.size)
-        assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-9)
+        assertEquals(1048.975, recovered.virtualEquityUsd.value, 1e-9)
         assertFalse(File(dir, "paper_bot_positions_pending_settlement.json").exists())
         val report = recovered.verifyAccountingIntegrity()
         assertTrue(report.ledgerChainValid)
@@ -851,7 +856,7 @@ class PaperBotAccountingV2Test {
 
         // Entry failure
         val entryFile = File(tempFolder.root, "entry_fail/paper_bot_positions.json")
-        val entryEngine = PaperBotEngine(entryFile)
+        val entryEngine = PaperBotEngine(entryFile).apply { disableDca = false }
         entryEngine.archiveWriteFailureHookForTesting = { throw IOException("Simulated entry write error") }
         assertNull(entryEngine.openPosition(rule, action, sampleRow("SOLUSDT", livePrice = 100.0)))
         assertEquals(PaperBotPersistenceStatus.PERSISTENCE_FAILED_UNCERTAIN, entryEngine.persistenceStatus.value)
@@ -862,7 +867,7 @@ class PaperBotAccountingV2Test {
 
         // DCA failure
         val dcaFile = File(tempFolder.root, "dca_fail/paper_bot_positions.json")
-        val dcaEngine = PaperBotEngine(dcaFile)
+        val dcaEngine = PaperBotEngine(dcaFile).apply { disableDca = false }
         val initialPos = dcaEngine.openPosition(rule, action, sampleRow("SOLUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))!!
         assertEquals(900.0, dcaEngine.virtualEquityUsd.value, 1e-9)
         dcaEngine.archiveWriteFailureHookForTesting = { throw IOException("Simulated DCA write error") }
@@ -1034,7 +1039,7 @@ class PaperBotAccountingV2Test {
         assertEquals(PaperBotPersistenceStatus.HEALTHY, recovered.persistenceStatus.value)
         assertTrue(recovered.openPositions.value.isEmpty())
         assertEquals(1, recovered.closedPositions.value.size)
-        assertEquals(1049.0, recovered.virtualEquityUsd.value, 1e-9)
+        assertEquals(1048.975, recovered.virtualEquityUsd.value, 1e-9)
         val report = recovered.verifyAccountingIntegrity()
         assertTrue(report.ledgerChainValid)
         assertEquals(0.0, report.equityDriftUsd, 1e-9)
@@ -1068,5 +1073,47 @@ class PaperBotAccountingV2Test {
         assertEquals(0.0, engine.openPositions.value.single().fundingPaidUsd, 1e-9)
         engine.setLedgerWriteFailureHookForTesting(null)
         assertNull(engine.openPosition(rule, rule.actions.single() as PaperBotAction, sampleRow("ETHUSDT", livePrice = 100.0)))
+    }
+
+    // 28. maxHoldMinutes accounting integrity & same-tick SL/TP single-close invariant
+    @Test
+    fun t28_maxHoldMinutesSettlement_reconcilesEquityAndDoesNotDoubleCloseOnSameTick() {
+        val file = File(tempFolder.root, "paper_bot_max_hold_v2.json")
+        val engine = PaperBotEngine(file)
+        val maxHoldRule = TelemetryRule(
+            id = "max_hold_v2",
+            name = "Max Hold V2",
+            enabled = true,
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(
+                PaperBotAction(
+                    side = "LONG",
+                    maxLeverage = 4,
+                    stopLossPct = 2.0,
+                    takeProfitPct = 5.0,
+                    positionRiskPct = 1.0,
+                    maxDcaEntries = 1,
+                    maxHoldMinutes = 20
+                )
+            )
+        )
+        val action = maxHoldRule.actions.single() as PaperBotAction
+        // Trade 1: closes strictly by MAX_HOLD at price 102.0 (+2% * 4 = +8% gross = +$20; fees = $0.50 + $0.51 = $1.01 -> net = +$18.99)
+        engine.openPosition(maxHoldRule, action, sampleRow("BTCUSDT", livePrice = 100.0, updatedAtMs = 1_000_000L))!!
+        assertEquals(1, engine.onLivePriceTick("BTCUSDT", 102.0, nowMs = 1_000_000L + 20 * 60_000L))
+        val closedMaxHold = engine.closedPositions.value.single()
+        assertEquals(PaperBotEngine.REASON_MAX_HOLD, closedMaxHold.exitReason)
+        assertEquals(18.99, closedMaxHold.netRealizedPnlUsd!!, 1e-9)
+        assertEquals(1018.99, engine.virtualEquityUsd.value, 1e-9)
+
+        // Trade 2: same-tick TP + maxHoldMinutes -> closes ONCE as TAKE_PROFIT without duplicate ledger/equity drift
+        engine.openPosition(maxHoldRule, action, sampleRow("ETHUSDT", livePrice = 100.0, updatedAtMs = 5_000_000L))!!
+        assertEquals(1, engine.onLivePriceTick("ETHUSDT", 105.0, nowMs = 5_000_000L + 25 * 60_000L))
+        assertEquals(2, engine.closedPositions.value.size)
+        assertEquals(PaperBotEngine.REASON_TAKE_PROFIT, engine.closedPositions.value.first().exitReason)
+
+        val report = engine.verifyAccountingIntegrity()
+        assertTrue(report.ledgerChainValid)
+        assertEquals(0.0, report.equityDriftUsd, 1e-9)
     }
 }

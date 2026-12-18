@@ -24,6 +24,8 @@ import com.siam.perpradarscanner.data.rule.NumericOp
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
+import com.siam.perpradarscanner.data.rule.RuleSkipReason
+import com.siam.perpradarscanner.data.rule.RuleSkipTracker
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryExtractor
 import com.siam.perpradarscanner.data.rule.TelemetryHistoryBuffer
@@ -484,5 +486,54 @@ class RuleEngineTest {
         assertEquals("EXPANSIVE BUYING", ctx.btcFlowRegime)
         assertEquals("NEW LONGS", ctx.btcOiRegime)
         assertEquals(0.012, ctx.btcFundingRatePct ?: 0.0, 1e-9)
+    }
+
+    @Test
+    fun ruleEvaluator_andSkipTracker_distinguishTimeframeMismatchVsConditionSkips() {
+        val evaluator = RuleEvaluator()
+        val tracker = RuleSkipTracker()
+
+        val rule1m = TelemetryRule(
+            id = "probe_1m",
+            name = "Probe 1m",
+            enabled = true,
+            timeframeFilter = "1m",
+            cooldownScans = 2,
+            conditions = ConditionGroup(
+                all = listOf(NumericCondition(NumericField.TRADE, NumericOp.GTE, 80.0))
+            ),
+            actions = listOf(TagEventAction(tag = "PROBE_1M", trackOutcomeMinutes = 30))
+        )
+
+        val row5mMatch = sampleRow(symbol = "BTCUSDT", timeframe = "5m", trade = 90)
+        val tfMismatch = evaluator.evaluate(rule1m, listOf(row5mMatch))
+        assertFalse(tfMismatch.matched)
+        assertEquals(RuleSkipReason.TIMEFRAME_MISMATCH, tfMismatch.skipReason)
+        tracker.record(tfMismatch)
+
+        val row1mLowTrade = sampleRow(symbol = "BTCUSDT", timeframe = "1m", trade = 40)
+        val condSkip = evaluator.evaluate(rule1m, listOf(row1mLowTrade))
+        assertFalse(condSkip.matched)
+        assertEquals(RuleSkipReason.CONDITIONS_NOT_MET, condSkip.skipReason)
+        tracker.record(condSkip)
+
+        val row1mHighTrade = sampleRow(symbol = "BTCUSDT", timeframe = "1m", trade = 90)
+        val matched = evaluator.evaluate(rule1m, listOf(row1mHighTrade))
+        assertTrue(matched.matched)
+        assertEquals(RuleSkipReason.NONE, matched.skipReason)
+        tracker.record(matched)
+
+        val cooldownSuppressed = evaluator.evaluate(rule1m, listOf(row1mHighTrade))
+        assertTrue(cooldownSuppressed.matched)
+        assertTrue(cooldownSuppressed.suppressedByCooldown)
+        assertEquals(RuleSkipReason.COOLDOWN_ACTIVE, cooldownSuppressed.skipReason)
+        tracker.record(cooldownSuppressed)
+
+        val stats = tracker.snapshot().getValue("probe_1m")
+        assertEquals(1L, stats.skippedByTimeframe)
+        assertEquals(1L, stats.skippedByCondition)
+
+        tracker.removeRule("probe_1m")
+        assertTrue(tracker.snapshot().isEmpty())
     }
 }

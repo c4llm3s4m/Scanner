@@ -42,6 +42,15 @@ class ScannerForegroundService : Service() {
             ?: ScannerPreferences(applicationContext).getTimeframe()
         val cadenceLabel = intent?.getStringExtra(EXTRA_CADENCE_LABEL)
             ?: ScannerPreferences(applicationContext).getCadence().label
+        val activeTfs = intent?.getStringArrayListExtra(EXTRA_ACTIVE_TIMEFRAMES)
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        val bgTfs = activeTfs.filterNot { it.equals(tf, ignoreCase = true) }
+        val tfSummary = if (bgTfs.isEmpty()) {
+            tf
+        } else {
+            "$tf + BG ${bgTfs.joinToString(",")}"
+        }
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             this.flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -66,7 +75,7 @@ class ScannerForegroundService : Service() {
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("PerpRadar Background Scanner")
-            .setContentText("Active scanning ($tf • cadence $cadenceLabel)")
+            .setContentText("Active scanning ($tfSummary • cadence $cadenceLabel)")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -128,6 +137,7 @@ class ScannerForegroundService : Service() {
         const val ACTION_STOP = "com.siam.perpradarscanner.action.STOP_BG_SCAN"
         const val EXTRA_TIMEFRAME = "extra_timeframe"
         const val EXTRA_CADENCE_LABEL = "extra_cadence_label"
+        const val EXTRA_ACTIVE_TIMEFRAMES = "extra_active_timeframes"
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -135,12 +145,14 @@ class ScannerForegroundService : Service() {
         fun startOrUpdate(
             context: Context,
             timeframe: String,
-            cadenceLabel: String
+            cadenceLabel: String,
+            activeTimeframes: List<String> = emptyList()
         ): Boolean = runCatching {
             val intent = Intent(context, ScannerForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_TIMEFRAME, timeframe)
                 putExtra(EXTRA_CADENCE_LABEL, cadenceLabel)
+                putStringArrayListExtra(EXTRA_ACTIVE_TIMEFRAMES, ArrayList(activeTimeframes))
             }
             ContextCompat.startForegroundService(context, intent)
             true

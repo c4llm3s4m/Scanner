@@ -20,7 +20,8 @@ import java.net.URI
 /**
  * Read-only, signature-protected [ContentProvider] exposing PerpRadarScanner's persisted
  * [com.siam.perpradarscanner.data.rule.TelemetryRule] definitions (`/rules`),
- * tracked outcome telemetry CSV (`/outcomes`), and closed paper-bot trades CSV (`/bot_trades`)
+ * tracked outcome telemetry CSV (`/outcomes`), closed paper-bot trades CSV (`/bot_trades`),
+ * paper-bot archive JSON (`/bot_archive`), and outcome trajectories CSV (`/trajectories`)
  * to trusted companion apps such as PerpRadarAnalyzer.
  */
 class TelemetryProvider : ContentProvider() {
@@ -30,6 +31,7 @@ class TelemetryProvider : ContentProvider() {
         addURI(AUTHORITY, PATH_OUTCOMES, CODE_OUTCOMES)
         addURI(AUTHORITY, PATH_BOT_TRADES, CODE_BOT_TRADES)
         addURI(AUTHORITY, PATH_TRAJECTORIES, CODE_TRAJECTORIES)
+        addURI(AUTHORITY, PATH_BOT_ARCHIVE, CODE_BOT_ARCHIVE)
     }
 
     override fun onCreate(): Boolean = true
@@ -39,6 +41,7 @@ class TelemetryProvider : ContentProvider() {
         CODE_OUTCOMES -> MIME_TYPE_CSV
         CODE_BOT_TRADES -> MIME_TYPE_CSV
         CODE_TRAJECTORIES -> MIME_TYPE_CSV
+        CODE_BOT_ARCHIVE -> MIME_TYPE_JSON
         else -> null
     }
 
@@ -71,6 +74,7 @@ class TelemetryProvider : ContentProvider() {
             CODE_RULES -> MIME_TYPE_JSON to readRulesJsonPayload(File(appContext.filesDir, RuleStore.FILE_NAME))
             CODE_OUTCOMES -> MIME_TYPE_CSV to readOutcomesCsvPayload(File(appContext.filesDir, RuleEventRecorder.FILE_NAME))
             CODE_BOT_TRADES -> MIME_TYPE_CSV to readClosedPositionsCsvPayload(File(appContext.filesDir, PaperBotEngine.FILE_NAME))
+            CODE_BOT_ARCHIVE -> MIME_TYPE_JSON to readBotArchiveJsonPayload(File(appContext.filesDir, PaperBotEngine.FILE_NAME))
             else -> throw FileNotFoundException("Unknown telemetry URI: $uri")
         }
 
@@ -119,7 +123,8 @@ class TelemetryProvider : ContentProvider() {
         RULES(CODE_RULES, MIME_TYPE_JSON),
         OUTCOMES(CODE_OUTCOMES, MIME_TYPE_CSV),
         BOT_TRADES(CODE_BOT_TRADES, MIME_TYPE_CSV),
-        TRAJECTORIES(CODE_TRAJECTORIES, MIME_TYPE_CSV)
+        TRAJECTORIES(CODE_TRAJECTORIES, MIME_TYPE_CSV),
+        BOT_ARCHIVE(CODE_BOT_ARCHIVE, MIME_TYPE_JSON)
     }
 
     companion object {
@@ -128,6 +133,7 @@ class TelemetryProvider : ContentProvider() {
         const val PATH_OUTCOMES = "outcomes"
         const val PATH_BOT_TRADES = "bot_trades"
         const val PATH_TRAJECTORIES = "trajectories"
+        const val PATH_BOT_ARCHIVE = "bot_archive"
 
         const val MIME_TYPE_JSON = "application/json"
         const val MIME_TYPE_CSV = "text/csv"
@@ -136,11 +142,13 @@ class TelemetryProvider : ContentProvider() {
         const val OUTCOMES_URI_STRING = "content://$AUTHORITY/$PATH_OUTCOMES"
         const val BOT_TRADES_URI_STRING = "content://$AUTHORITY/$PATH_BOT_TRADES"
         const val TRAJECTORIES_URI_STRING = "content://$AUTHORITY/$PATH_TRAJECTORIES"
+        const val BOT_ARCHIVE_URI_STRING = "content://$AUTHORITY/$PATH_BOT_ARCHIVE"
 
         private const val CODE_RULES = 1
         private const val CODE_OUTCOMES = 2
         private const val CODE_BOT_TRADES = 3
         private const val CODE_TRAJECTORIES = 4
+        private const val CODE_BOT_ARCHIVE = 5
 
         internal fun validateReadMode(mode: String) {
             if (mode != "r") {
@@ -157,6 +165,7 @@ class TelemetryProvider : ContentProvider() {
                 "/$PATH_OUTCOMES" -> TelemetryRoute.OUTCOMES
                 "/$PATH_BOT_TRADES" -> TelemetryRoute.BOT_TRADES
                 "/$PATH_TRAJECTORIES" -> TelemetryRoute.TRAJECTORIES
+                "/$PATH_BOT_ARCHIVE" -> TelemetryRoute.BOT_ARCHIVE
                 else -> null
             }
         }
@@ -225,6 +234,16 @@ class TelemetryProvider : ContentProvider() {
                 liveBot.exportClosedPositionsCsv().toByteArray(Charsets.UTF_8)
             } else {
                 PaperBotEngine.readClosedPositionsCsvPayload(positionsFile)
+            }
+        }
+
+        internal fun readBotArchiveJsonPayload(positionsFile: File): ByteArray {
+            val liveBot = synchronized(liveRegistryLock) { livePaperBotRef?.get() }
+                ?.takeIf { matchesStorageFile(it.storageFile, positionsFile) }
+            return if (liveBot != null) {
+                liveBot.exportArchiveJson().toByteArray(Charsets.UTF_8)
+            } else {
+                PaperBotEngine.readArchiveJsonPayload(positionsFile)
             }
         }
 

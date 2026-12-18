@@ -25,7 +25,44 @@ data class OrderFlowSnapshot(
     val directionalEfficiency: Double
 )
 
-class SymbolSession(val symbol: String) {
+class SymbolWindowHistory {
+    private val tfWindowBuffers = HashMap<String, ArrayDeque<OrderFlowSnapshot>>()
+    private val dirEffBuffers = HashMap<String, ArrayDeque<Double>>()
+    private val lastProcessedTfCloseTime = HashMap<String, Long>()
+
+    @Synchronized
+    fun getLastProcessedTfCloseTime(tf: String): Long = lastProcessedTfCloseTime[tf] ?: -1L
+
+    @Synchronized
+    fun appendTfWindowSnapshot(tf: String, snapshot: OrderFlowSnapshot, dirEff: Double) {
+        val lastClose = lastProcessedTfCloseTime[tf] ?: -1L
+        if (snapshot.timestampMs <= lastClose) return
+
+        val tfBuf = tfWindowBuffers.getOrPut(tf) { ArrayDeque(50) }
+        val dirBuf = dirEffBuffers.getOrPut(tf) { ArrayDeque(50) }
+
+        if (tfBuf.size >= 50) tfBuf.removeFirst()
+        tfBuf.addLast(snapshot)
+
+        if (dirBuf.size >= 50) dirBuf.removeFirst()
+        dirBuf.addLast(dirEff)
+
+        lastProcessedTfCloseTime[tf] = snapshot.timestampMs
+    }
+
+    @Synchronized
+    fun getTfWindowSnapshots(tf: String): List<OrderFlowSnapshot> =
+        tfWindowBuffers[tf]?.toList() ?: emptyList()
+
+    @Synchronized
+    fun getDirEffHistory(tf: String): List<Double> =
+        dirEffBuffers[tf]?.toList() ?: emptyList()
+}
+
+class SymbolSession(
+    val symbol: String,
+    private val windowHistory: SymbolWindowHistory = SymbolWindowHistory()
+) {
     @Volatile
     var livePrice: Double = 0.0
 
@@ -62,14 +99,11 @@ class SymbolSession(val symbol: String) {
     private val snapshotBuffer = ArrayDeque<FlowSnapshot>(500)
     private val smartMoneySnapshotBuffer = ArrayDeque<SmartMoneySnapshot>(200)
     private val volumeHistoryBuffer = ArrayDeque<Double>(20)
-    private val tfWindowBuffers = HashMap<String, ArrayDeque<OrderFlowSnapshot>>()
-    private val dirEffBuffers = HashMap<String, ArrayDeque<Double>>()
 
     // Tracks last kline openTime/volumeDelta to advance REST CVD cleanly across scan cycles
     private var lastSyncedKlineOpenTime: Long = -1L
     private var lastSyncedActiveKlineDelta: Double = 0.0
     private var lastSeededClosedCloseTime: Long = -1L
-    private val lastProcessedTfCloseTime = HashMap<String, Long>()
 
     @Synchronized
     fun clearForTimeframeSwitch(newTimeframe: String) {
@@ -225,31 +259,16 @@ class SymbolSession(val symbol: String) {
     @Synchronized
     fun getVolumeHistory(): List<Double> = volumeHistoryBuffer.toList()
 
-    @Synchronized
-    fun getLastProcessedTfCloseTime(tf: String): Long = lastProcessedTfCloseTime[tf] ?: -1L
+    fun getLastProcessedTfCloseTime(tf: String): Long =
+        windowHistory.getLastProcessedTfCloseTime(tf)
 
-    @Synchronized
     fun appendTfWindowSnapshot(tf: String, snapshot: OrderFlowSnapshot, dirEff: Double) {
-        val lastClose = lastProcessedTfCloseTime[tf] ?: -1L
-        if (snapshot.timestampMs <= lastClose) return
-
-        val tfBuf = tfWindowBuffers.getOrPut(tf) { ArrayDeque(50) }
-        val dirBuf = dirEffBuffers.getOrPut(tf) { ArrayDeque(50) }
-
-        if (tfBuf.size >= 50) tfBuf.removeFirst()
-        tfBuf.addLast(snapshot)
-
-        if (dirBuf.size >= 50) dirBuf.removeFirst()
-        dirBuf.addLast(dirEff)
-
-        lastProcessedTfCloseTime[tf] = snapshot.timestampMs
+        windowHistory.appendTfWindowSnapshot(tf, snapshot, dirEff)
     }
 
-    @Synchronized
     fun getTfWindowSnapshots(tf: String): List<OrderFlowSnapshot> =
-        tfWindowBuffers[tf]?.toList() ?: emptyList()
+        windowHistory.getTfWindowSnapshots(tf)
 
-    @Synchronized
     fun getDirEffHistory(tf: String): List<Double> =
-        dirEffBuffers[tf]?.toList() ?: emptyList()
+        windowHistory.getDirEffHistory(tf)
 }

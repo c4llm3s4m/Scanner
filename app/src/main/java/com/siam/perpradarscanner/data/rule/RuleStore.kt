@@ -41,6 +41,36 @@ class RuleStore(internal val storageFile: File) {
         }
     }
 
+    fun updateTimeframeFilter(ruleId: String, timeframeFilter: String?) {
+        val normalized = timeframeFilter
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("ANY", ignoreCase = true) }
+            ?.let { tf ->
+                com.siam.perpradarscanner.data.model.Timeframe.entries
+                    .firstOrNull { it.apiValue.equals(tf, ignoreCase = true) }
+                    ?.apiValue ?: tf
+            }
+        synchronized(lock) {
+            var changed = false
+            val updated = _rules.value.map { rule ->
+                if (rule.id == ruleId) {
+                    if (rule.timeframeFilter == normalized) {
+                        rule
+                    } else {
+                        changed = true
+                        rule.copy(timeframeFilter = normalized)
+                    }
+                } else {
+                    rule
+                }
+            }
+            if (changed) {
+                _rules.value = updated
+                writeAtomically(updated)
+            }
+        }
+    }
+
     fun upsertRule(rule: TelemetryRule) {
         synchronized(lock) {
             val current = _rules.value

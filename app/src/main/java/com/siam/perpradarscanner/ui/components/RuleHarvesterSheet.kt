@@ -1,9 +1,12 @@
 package com.siam.perpradarscanner.ui.components
 
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -35,9 +38,11 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
@@ -106,6 +111,8 @@ import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
 import com.siam.perpradarscanner.data.rule.RuleCondition
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
+import com.siam.perpradarscanner.data.rule.RuleJson
+import com.siam.perpradarscanner.data.rule.RuleSkipStats
 import com.siam.perpradarscanner.data.rule.RuleStore
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
@@ -124,10 +131,12 @@ import com.siam.perpradarscanner.ui.theme.GreenPositive
 import com.siam.perpradarscanner.ui.theme.LightText
 import com.siam.perpradarscanner.ui.theme.MutedText
 import com.siam.perpradarscanner.ui.theme.TabularStyle
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
+import java.io.File
 import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
@@ -142,20 +151,35 @@ private enum class RuleHarvesterTab(val label: String) {
     BOTS("Bots")
 }
 
+private enum class OutcomeStatusFilter(val label: String) {
+    ALL("All"),
+    RESOLVED("Resolved"),
+    PENDING("Pending")
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun RuleHarvesterSheet(
     rules: List<TelemetryRule>,
+    activeScanTimeframe: String = "5m",
+    activeScanTimeframes: List<String> = listOf(activeScanTimeframe),
+    ruleSkipStats: Map<String, RuleSkipStats> = emptyMap(),
     recordedEvents: List<RecordedRuleEvent>,
     trackedOutcomes: List<TrackedOutcomeEvent>,
     openPositions: List<PaperBotPosition>,
     closedPositions: List<PaperBotPosition>,
     virtualEquityUsd: Double,
     accountEpoch: PaperBotAccountEpoch,
+    botMaxConcurrentPositions: Int = PaperBotEngine.DEFAULT_MAX_CONCURRENT_POSITIONS,
+    botMaxOpenPositionsPerRule: Int = PaperBotEngine.DEFAULT_MAX_POSITIONS_PER_RULE,
+    botDisableDca: Boolean = PaperBotEngine.DEFAULT_DISABLE_DCA,
+    botLastSkipReason: String? = null,
     compilerStatus: RuleCompilerStatus,
     compiledDraftRule: RuleCompileResult.Success?,
     compilerError: String?,
     onToggleRule: (String) -> Unit,
+    onUpdateRuleTimeframe: (String, String?) -> Unit = { _, _ -> },
+    onSaveEditedRuleJson: (String, String) -> String? = { _, _ -> null },
     onDeleteRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
     onExportCsv: () -> String,
@@ -170,10 +194,14 @@ fun RuleHarvesterSheet(
         writer.flush()
         res
     },
+    onClearResolvedOutcomes: () -> Unit = {},
     onExportBotTradesCsv: () -> String,
     onExportBotLedgerJsonl: () -> String,
     onClosePosition: (String) -> Unit,
     onResetPaperAccount: () -> Unit,
+    onUpdateBotMaxConcurrentPositions: (Int) -> Unit = {},
+    onUpdateBotMaxOpenPositionsPerRule: (Int) -> Unit = {},
+    onSetBotDisableDca: (Boolean) -> Unit = {},
     onCompilePrompt: (String) -> Unit,
     onConfirmCompiledRule: () -> Unit,
     onDiscardCompiledRule: () -> Unit,
@@ -241,6 +269,15 @@ fun RuleHarvesterSheet(
                             text = "BOTS ${openPositions.size} OPEN",
                             accent = if (openPositions.isNotEmpty()) EmeraldBull else GrayText
                         )
+                        val bgTfs = activeScanTimeframes.filterNot {
+                            it.equals(activeScanTimeframe, ignoreCase = true)
+                        }
+                        if (bgTfs.isNotEmpty()) {
+                            SheetSummaryPill(
+                                text = "BG ${bgTfs.joinToString(",")}",
+                                accent = CyanAbsorption
+                            )
+                        }
                     }
                 }
 
@@ -326,13 +363,23 @@ fun RuleHarvesterSheet(
 
             HorizontalDivider(color = ElevatedBorder)
 
+            val outcomeCountsByRuleId = remember(trackedOutcomes) {
+                trackedOutcomes.groupingBy { it.ruleId }.eachCount()
+            }
+
             when (selectedTab) {
                 RuleHarvesterTab.RULES -> RulesTabContent(
                     rules = rules,
+                    activeScanTimeframe = activeScanTimeframe,
+                    activeScanTimeframes = activeScanTimeframes,
+                    ruleSkipStats = ruleSkipStats,
+                    outcomeCountsByRuleId = outcomeCountsByRuleId,
                     compilerStatus = compilerStatus,
                     compiledDraftRule = compiledDraftRule,
                     compilerError = compilerError,
                     onToggleRule = onToggleRule,
+                    onUpdateRuleTimeframe = onUpdateRuleTimeframe,
+                    onSaveEditedRuleJson = onSaveEditedRuleJson,
                     onDeleteRule = onDeleteRule,
                     onResetDefaults = onResetDefaults,
                     onCompilePrompt = onCompilePrompt,
@@ -364,6 +411,7 @@ fun RuleHarvesterSheet(
                     onExportCsv = onExportCsv,
                     onExportOutcomeCsv = onExportOutcomeCsv,
                     onExportBulkTrajectoriesCsvToStream = onExportBulkTrajectoriesCsvToStream,
+                    onClearResolvedOutcomes = onClearResolvedOutcomes,
                     modifier = Modifier.weight(1f, fill = false)
                 )
 
@@ -372,10 +420,17 @@ fun RuleHarvesterSheet(
                     closedPositions = closedPositions,
                     virtualEquityUsd = virtualEquityUsd,
                     accountEpoch = accountEpoch,
+                    maxConcurrentPositions = botMaxConcurrentPositions,
+                    maxOpenPositionsPerRule = botMaxOpenPositionsPerRule,
+                    disableDca = botDisableDca,
+                    lastSkipReason = botLastSkipReason,
                     onExportBotTradesCsv = onExportBotTradesCsv,
                     onExportBotLedgerJsonl = onExportBotLedgerJsonl,
                     onClosePosition = onClosePosition,
                     onResetPaperAccount = onResetPaperAccount,
+                    onUpdateMaxConcurrentPositions = onUpdateBotMaxConcurrentPositions,
+                    onUpdateMaxOpenPositionsPerRule = onUpdateBotMaxOpenPositionsPerRule,
+                    onSetDisableDca = onSetBotDisableDca,
                     modifier = Modifier.weight(1f, fill = false)
                 )
             }
@@ -389,10 +444,16 @@ fun RuleHarvesterSheet(
 @Composable
 private fun RulesTabContent(
     rules: List<TelemetryRule>,
+    activeScanTimeframe: String,
+    activeScanTimeframes: List<String>,
+    ruleSkipStats: Map<String, RuleSkipStats>,
+    outcomeCountsByRuleId: Map<String, Int>,
     compilerStatus: RuleCompilerStatus,
     compiledDraftRule: RuleCompileResult.Success?,
     compilerError: String?,
     onToggleRule: (String) -> Unit,
+    onUpdateRuleTimeframe: (String, String?) -> Unit,
+    onSaveEditedRuleJson: (String, String) -> String?,
     onDeleteRule: (String) -> Unit,
     onResetDefaults: () -> Unit,
     onCompilePrompt: (String) -> Unit,
@@ -402,8 +463,12 @@ private fun RulesTabContent(
     modifier: Modifier = Modifier
 ) {
     var promptText by rememberSaveable { mutableStateOf("") }
+    var editingRule by remember { mutableStateOf<TelemetryRule?>(null) }
+    var editedJsonText by remember { mutableStateOf("") }
+    var editJsonError by remember { mutableStateOf<String?>(null) }
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
 
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
@@ -474,11 +539,57 @@ private fun RulesTabContent(
             items(rules, key = { it.id }) { rule ->
                 RuleCard(
                     rule = rule,
+                    activeScanTimeframe = activeScanTimeframe,
+                    activeScanTimeframes = activeScanTimeframes,
+                    outcomeCount = outcomeCountsByRuleId[rule.id] ?: 0,
+                    skipStats = ruleSkipStats[rule.id],
                     onToggle = { onToggleRule(rule.id) },
+                    onUpdateTimeframeFilter = { newTf -> onUpdateRuleTimeframe(rule.id, newTf) },
+                    onEditJson = {
+                        editingRule = rule
+                        editedJsonText = RuleJson.encodeRulePretty(rule)
+                        editJsonError = null
+                    },
+                    onCopyJson = {
+                        val prettyJson = RuleJson.encodeRulePretty(rule)
+                        clipboardManager.setText(AnnotatedString(prettyJson))
+                        Toast.makeText(context, "Copied JSON for ${rule.name}", Toast.LENGTH_SHORT).show()
+                    },
                     onDelete = { onDeleteRule(rule.id) }
                 )
             }
         }
+    }
+
+    val targetRule = editingRule
+    if (targetRule != null) {
+        EditRuleJsonDialog(
+            rule = targetRule,
+            jsonText = editedJsonText,
+            errorText = editJsonError,
+            onJsonTextChange = {
+                editedJsonText = it
+                editJsonError = null
+            },
+            onCopyJson = {
+                clipboardManager.setText(AnnotatedString(editedJsonText))
+                Toast.makeText(context, "Copied edited JSON", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = {
+                editingRule = null
+                editJsonError = null
+            },
+            onSave = {
+                val err = onSaveEditedRuleJson(targetRule.id, editedJsonText)
+                if (err == null) {
+                    editingRule = null
+                    editJsonError = null
+                    Toast.makeText(context, "Updated ${targetRule.name}", Toast.LENGTH_SHORT).show()
+                } else {
+                    editJsonError = err
+                }
+            }
+        )
     }
 }
 
@@ -801,11 +912,29 @@ private fun CompiledDraftConfirmationCard(
 @Composable
 private fun RuleCard(
     rule: TelemetryRule,
+    activeScanTimeframe: String,
+    activeScanTimeframes: List<String>,
+    outcomeCount: Int,
+    skipStats: RuleSkipStats?,
     onToggle: () -> Unit,
+    onUpdateTimeframeFilter: (String?) -> Unit,
+    onEditJson: () -> Unit,
+    onCopyJson: () -> Unit,
     onDelete: () -> Unit
 ) {
     val borderColor = if (rule.enabled) EmeraldBull.copy(alpha = 0.45f) else ElevatedBorder
     val isCustomRule = !RuleStore.isBuiltInRuleId(rule.id)
+    val expectedTf = rule.timeframeFilter?.trim()?.takeIf { it.isNotEmpty() }
+    val isPrimaryTfMatch = expectedTf == null || expectedTf.equals(activeScanTimeframe, ignoreCase = true)
+    val isScheduledInBackground = rule.enabled &&
+        expectedTf != null &&
+        !isPrimaryTfMatch &&
+        activeScanTimeframes.any { it.equals(expectedTf, ignoreCase = true) }
+    val hasTimeframeMismatch = rule.enabled &&
+        expectedTf != null &&
+        !isPrimaryTfMatch &&
+        !isScheduledInBackground
+
     Surface(
         color = CardBackground,
         shape = RoundedCornerShape(10.dp),
@@ -839,15 +968,26 @@ private fun RuleCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        val tfText = rule.timeframeFilter?.takeIf { it.isNotBlank() } ?: "ALL TF"
+                        val tfText = expectedTf ?: "ALL TF"
                         SheetSummaryPill(
                             text = tfText,
-                            accent = if (rule.timeframeFilter != null) AccentBlue else GrayText
+                            accent = if (expectedTf != null) AccentBlue else GrayText
                         )
                         SheetSummaryPill(
                             text = "COOLDOWN ${rule.cooldownScans} SCANS",
                             accent = GrayText
                         )
+                        if (isScheduledInBackground) {
+                            SheetSummaryPill(
+                                text = "BG $expectedTf scheduled",
+                                accent = CyanAbsorption
+                            )
+                        } else if (hasTimeframeMismatch) {
+                            SheetSummaryPill(
+                                text = "Expects $expectedTf · scanning $activeScanTimeframe",
+                                accent = AmberWarning
+                            )
+                        }
                     }
                 }
 
@@ -881,6 +1021,131 @@ private fun RuleCard(
                         )
                     )
                 }
+            }
+
+            // Inline timeframe selector + JSON actions
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "TF:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MutedText,
+                    fontWeight = FontWeight.SemiBold
+                )
+                val tfChoices = buildList<Pair<String, String?>> {
+                    add("1m" to "1m")
+                    add("5m" to "5m")
+                    add("ANY" to null)
+                    if (expectedTf != null &&
+                        !expectedTf.equals("1m", ignoreCase = true) &&
+                        !expectedTf.equals("5m", ignoreCase = true)
+                    ) {
+                        add(expectedTf to expectedTf)
+                    }
+                }
+                tfChoices.forEach { (label, value) ->
+                    val isSelected = if (value == null) {
+                        expectedTf == null
+                    } else {
+                        expectedTf?.equals(value, ignoreCase = true) == true
+                    }
+                    val pillAccent = when {
+                        isSelected && hasTimeframeMismatch && value != null -> AmberWarning
+                        isSelected -> AccentBlue
+                        else -> GrayText
+                    }
+                    Surface(
+                        color = if (isSelected) pillAccent.copy(alpha = 0.18f) else DebugPanelBg,
+                        shape = RoundedCornerShape(6.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isSelected) pillAccent else ElevatedBorder
+                        ),
+                        modifier = Modifier.clickable { onUpdateTimeframeFilter(value) }
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                            color = if (isSelected) pillAccent else GrayText,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+
+                Surface(
+                    color = DebugPanelBg,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.5f)),
+                    modifier = Modifier.clickable(onClick = onCopyJson)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = "Copy JSON",
+                            tint = CyanAbsorption,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "Copy JSON",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = CyanAbsorption,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Surface(
+                    color = DebugPanelBg,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
+                    modifier = Modifier.clickable(onClick = onEditJson)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Edit,
+                            contentDescription = "Edit JSON",
+                            tint = AccentBlue,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "Edit JSON",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentBlue,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            if (outcomeCount == 0) {
+                val tfSkips = skipStats?.skippedByTimeframe ?: 0L
+                val condSkips = skipStats?.skippedByCondition ?: 0L
+                val skipColor = when {
+                    !rule.enabled -> MutedText
+                    tfSkips > 0L -> AmberWarning
+                    condSkips > 0L -> GrayText
+                    else -> MutedText
+                }
+                Text(
+                    text = "NO_DATA · Skips: $tfSkips tf · $condSkips cond",
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    color = skipColor
+                )
             }
 
             // Condition pills
@@ -922,6 +1187,90 @@ private fun RuleCard(
     }
 }
 
+@Composable
+private fun EditRuleJsonDialog(
+    rule: TelemetryRule,
+    jsonText: String,
+    errorText: String?,
+    onJsonTextChange: (String) -> Unit,
+    onCopyJson: () -> Unit,
+    onDismiss: () -> Unit,
+    onSave: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardBackground,
+        titleContentColor = LightText,
+        textContentColor = LightText,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Edit Rule JSON",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "${rule.name} • ID preserved: ${rule.id}",
+                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                    color = GrayText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = jsonText,
+                    onValueChange = onJsonTextChange,
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 8,
+                    maxLines = 15,
+                    textStyle = MaterialTheme.typography.labelSmall
+                        .copy(fontFamily = FontFamily.Monospace)
+                        .merge(TabularStyle),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = AccentBlue,
+                        unfocusedBorderColor = ElevatedBorder,
+                        focusedTextColor = LightText,
+                        unfocusedTextColor = LightText,
+                        cursorColor = AccentBlue,
+                        focusedContainerColor = DebugPanelBg,
+                        unfocusedContainerColor = DebugPanelBg
+                    ),
+                    shape = RoundedCornerShape(8.dp)
+                )
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CoralNegative
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onSave) {
+                Text(
+                    text = "Save",
+                    color = GreenPositive,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onCopyJson) {
+                    Text("Copy", color = CyanAbsorption)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", color = GrayText)
+                }
+            }
+        }
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun EventsTabContent(
@@ -939,7 +1288,8 @@ private fun EventsTabContent(
         return
     }
 
-    val visibleEvents = remember(events) { events.take(200) }
+    var visibleLimit by remember { mutableStateOf(200) }
+    val visibleEvents = remember(events, visibleLimit) { events.take(visibleLimit) }
     LazyColumn(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1091,6 +1441,26 @@ private fun EventsTabContent(
                             )
                         }
                     }
+                }
+            }
+        }
+        if (events.size > visibleEvents.size) {
+            item(key = "events_load_more") {
+                OutlinedButton(
+                    onClick = { visibleLimit += 200 },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = CardBackground,
+                        contentColor = AccentBlue
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Show 200 more (${visibleEvents.size} / ${events.size})",
+                        style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
@@ -1331,13 +1701,18 @@ private fun OutcomesTabContent(
     onExportCsv: () -> String,
     onExportOutcomeCsv: (String) -> String?,
     onExportBulkTrajectoriesCsvToStream: (OutputStream) -> BulkTrajectoryExportResult,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onClearResolvedOutcomes: () -> Unit = {}
 ) {
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
     var isSavingTrajectoryCsv by remember { mutableStateOf(false) }
+    var isSharingOutcomesCsv by remember { mutableStateOf(false) }
+    var statusFilter by rememberSaveable { mutableStateOf(OutcomeStatusFilter.ALL) }
+    var visibleLimit by remember(statusFilter) { mutableStateOf(200) }
+    var showClearResolvedConfirm by remember { mutableStateOf(false) }
     val saveTrajectoriesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv")
     ) { uri ->
@@ -1372,6 +1747,13 @@ private fun OutcomesTabContent(
     val resolvedList = remember(outcomes) { outcomes.filter { it.isResolved && it.effectiveReturnPct != null } }
     val resolvedCount = resolvedList.size
     val pendingCount = totalCount - resolvedCount
+    val filteredOutcomes = remember(outcomes, resolvedList, statusFilter) {
+        when (statusFilter) {
+            OutcomeStatusFilter.ALL -> outcomes
+            OutcomeStatusFilter.RESOLVED -> resolvedList
+            OutcomeStatusFilter.PENDING -> outcomes.filterNot { it.isResolved && it.effectiveReturnPct != null }
+        }
+    }
     val winCount = remember(resolvedList) {
         resolvedList.count { (it.effectiveReturnPct ?: 0.0) > 0.0 }
     }
@@ -1447,12 +1829,21 @@ private fun OutcomesTabContent(
                         OutlinedButton(
                             onClick = {
                                 val csv = onExportCsv()
-                                clipboardManager.setText(AnnotatedString(csv))
-                                Toast.makeText(
-                                    context,
-                                    "Copied $totalCount outcome rows as CSV",
-                                    Toast.LENGTH_SHORT
-                                ).show()
+                                runCatching {
+                                    clipboardManager.setText(AnnotatedString(csv))
+                                }.onSuccess {
+                                    Toast.makeText(
+                                        context,
+                                        "Copied $totalCount outcome rows as CSV",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }.onFailure {
+                                    Toast.makeText(
+                                        context,
+                                        "CSV too large for clipboard; use Share CSV or Save Trajectories",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
                             },
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
@@ -1478,18 +1869,22 @@ private fun OutcomesTabContent(
 
                         OutlinedButton(
                             onClick = {
-                                val csv = onExportCsv()
-                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_SUBJECT, "PerpRadar Telemetry Outcomes CSV")
-                                    putExtra(Intent.EXTRA_TEXT, csv)
-                                }
-                                runCatching {
-                                    context.startActivity(
-                                        Intent.createChooser(sendIntent, "Share Outcomes CSV")
+                                if (!isSharingOutcomesCsv) {
+                                    shareTextPayloadAsFile(
+                                        context = context,
+                                        coroutineScope = coroutineScope,
+                                        fileName = "perpradar_outcomes_${System.currentTimeMillis()}.csv",
+                                        mimeType = "text/csv",
+                                        chooserTitle = "Share Outcomes CSV",
+                                        subject = "PerpRadar Telemetry Outcomes CSV",
+                                        emptyMessage = "No outcome rows to share yet",
+                                        onStarted = { isSharingOutcomesCsv = true },
+                                        onFinished = { isSharingOutcomesCsv = false },
+                                        generatePayload = onExportCsv
                                     )
                                 }
                             },
+                            enabled = !isSharingOutcomesCsv,
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -1499,14 +1894,22 @@ private fun OutcomesTabContent(
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Share,
-                                contentDescription = "Share CSV",
-                                modifier = Modifier.size(13.dp)
-                            )
+                            if (isSharingOutcomesCsv) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = CyanAbsorption
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Share,
+                                    contentDescription = "Share CSV",
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
                             Spacer(modifier = Modifier.width(5.dp))
                             Text(
-                                text = "Share CSV",
+                                text = if (isSharingOutcomesCsv) "Sharing..." else "Share CSV",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1550,6 +1953,108 @@ private fun OutcomesTabContent(
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+
+                        if (resolvedCount > 0) {
+                            OutlinedButton(
+                                onClick = { showClearResolvedConfirm = true },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, CoralNegative.copy(alpha = 0.55f)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = DebugPanelBg,
+                                    contentColor = CoralNegative
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Clear Resolved Outcomes",
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Clear Resolved",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Expressive Status Filter
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 30.dp) {
+                    val leadingShapes = ButtonGroupDefaults.connectedLeadingButtonShapes()
+                    val middleShapes = ButtonGroupDefaults.connectedMiddleButtonShapes()
+                    val trailingShapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
+                    val filters = OutcomeStatusFilter.entries
+
+                    ButtonGroup(
+                        overflowIndicator = { menuState ->
+                            ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                        },
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        filters.forEachIndexed { index, filter ->
+                            val selected = statusFilter == filter
+                            val count = when (filter) {
+                                OutcomeStatusFilter.ALL -> totalCount
+                                OutcomeStatusFilter.RESOLVED -> resolvedCount
+                                OutcomeStatusFilter.PENDING -> pendingCount
+                            }
+                            val shapes = when (index) {
+                                0 -> leadingShapes
+                                filters.lastIndex -> trailingShapes
+                                else -> middleShapes
+                            }
+                            customItem(
+                                buttonGroupContent = {
+                                    val interactionSource = remember { MutableInteractionSource() }
+                                    ToggleButton(
+                                        checked = selected,
+                                        onCheckedChange = { statusFilter = filter },
+                                        modifier = Modifier.animateWidth(interactionSource),
+                                        buttonSize = ToggleButtonSize.ExtraSmall,
+                                        shapes = shapes,
+                                        colors = ToggleButtonDefaults.colors(
+                                            containerColor = DebugPanelBg,
+                                            contentColor = GrayText,
+                                            checkedContainerColor = AccentBlue,
+                                            checkedContentColor = LightText
+                                        ),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (selected) AccentBlue else ElevatedBorder
+                                        ),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        interactionSource = interactionSource
+                                    ) {
+                                        Text(
+                                            text = "${filter.label} ($count)",
+                                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            maxLines = 1
+                                        )
+                                    }
+                                },
+                                menuContent = { menuState ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = "${filter.label} ($count)",
+                                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                                color = if (selected) AccentBlue else LightText
+                                            )
+                                        },
+                                        onClick = {
+                                            menuState.dismiss()
+                                            statusFilter = filter
+                                        }
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -1559,13 +2064,54 @@ private fun OutcomesTabContent(
             EmptyTabNotice(
                 message = "No tracked outcomes yet. Enabled rules with TAG actions will register forward return targets here."
             )
+        } else if (filteredOutcomes.isEmpty()) {
+            val emptyLabel = when (statusFilter) {
+                OutcomeStatusFilter.RESOLVED -> "No resolved outcomes yet. Pending targets will appear here once their tracking horizon completes."
+                OutcomeStatusFilter.PENDING -> "No pending outcomes right now. Switch to Resolved ($resolvedCount) or All to inspect completed targets."
+                OutcomeStatusFilter.ALL -> "No tracked outcomes yet."
+            }
+            EmptyTabNotice(message = emptyLabel)
         } else {
-            val visibleOutcomes = remember(outcomes) { outcomes.take(200) }
+            val visibleOutcomes = remember(filteredOutcomes, visibleLimit) { filteredOutcomes.take(visibleLimit) }
             LazyColumn(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 8.dp)
             ) {
+                if (statusFilter == OutcomeStatusFilter.ALL && pendingCount >= visibleLimit && resolvedCount > 0) {
+                    item(key = "pending_hiding_resolved_hint") {
+                        Surface(
+                            color = CardBackground,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { statusFilter = OutcomeStatusFilter.RESOLVED }
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "$pendingCount pending triggers fill the top of All.",
+                                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                    color = GrayText,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "View $resolvedCount Resolved →",
+                                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                    color = AccentBlue,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+
                 items(visibleOutcomes, key = { it.id }) { outcome ->
                     OutcomeCard(
                         outcome = outcome,
@@ -1575,8 +2121,70 @@ private fun OutcomesTabContent(
                         onExportOutcomeCsv = onExportOutcomeCsv
                     )
                 }
+
+                if (filteredOutcomes.size > visibleOutcomes.size) {
+                    item(key = "outcomes_load_more") {
+                        OutlinedButton(
+                            onClick = { visibleLimit += 200 },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.5f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = CardBackground,
+                                contentColor = AccentBlue
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Show 200 more (${visibleOutcomes.size} / ${filteredOutcomes.size})",
+                                style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
             }
         }
+    }
+
+    if (showClearResolvedConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearResolvedConfirm = false },
+            containerColor = CardBackground,
+            titleContentColor = LightText,
+            textContentColor = GrayText,
+            title = {
+                Text(
+                    text = "Clear $resolvedCount Resolved Outcomes?",
+                    style = MaterialTheme.typography.titleMedium.merge(TabularStyle),
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes completed outcomes to free storage for fresh triggers while keeping all $pendingCount pending outcomes active. Export CSV or Trajectories first if you still need them.",
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle)
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearResolvedConfirm = false
+                        onClearResolvedOutcomes()
+                    }
+                ) {
+                    Text(
+                        text = "Clear Resolved",
+                        color = CoralNegative,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearResolvedConfirm = false }) {
+                    Text("Cancel", color = GrayText)
+                }
+            }
+        )
     }
 }
 
@@ -1842,6 +2450,12 @@ private fun OutcomeCard(
                                             context.startActivity(
                                                 Intent.createChooser(sendIntent, "Share Outcome Scan CSV")
                                             )
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                "Unable to share CSV: ${err.message ?: "No compatible app found"}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
                                         }
                                     },
                                     shape = RoundedCornerShape(8.dp),
@@ -2093,15 +2707,25 @@ private fun BotsTabContent(
     closedPositions: List<PaperBotPosition>,
     virtualEquityUsd: Double,
     accountEpoch: PaperBotAccountEpoch,
+    maxConcurrentPositions: Int,
+    maxOpenPositionsPerRule: Int,
+    disableDca: Boolean,
+    lastSkipReason: String?,
     onExportBotTradesCsv: () -> String,
     onExportBotLedgerJsonl: () -> String,
     onClosePosition: (String) -> Unit,
     onResetPaperAccount: () -> Unit,
+    onUpdateMaxConcurrentPositions: (Int) -> Unit,
+    onUpdateMaxOpenPositionsPerRule: (Int) -> Unit,
+    onSetDisableDca: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     @Suppress("DEPRECATION")
     val clipboardManager = LocalClipboardManager.current
+    val coroutineScope = rememberCoroutineScope()
+    var isSharingBotCsv by remember { mutableStateOf(false) }
+    var isSharingLedger by remember { mutableStateOf(false) }
 
     val openMarginAndUnrealized = remember(openPositions) {
         openPositions.sumOf { (it.marginUsd + it.unrealizedPnlUsd).coerceAtLeast(0.0) }
@@ -2194,13 +2818,22 @@ private fun BotsTabContent(
                     OutlinedButton(
                         onClick = {
                             val csv = onExportBotTradesCsv()
-                            clipboardManager.setText(AnnotatedString(csv))
-                            val rows = (csv.lineSequence().count { it.isNotBlank() } - 1).coerceAtLeast(0)
-                            Toast.makeText(
-                                context,
-                                "Copied $rows PaperBot trade rows as CSV",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            runCatching {
+                                clipboardManager.setText(AnnotatedString(csv))
+                            }.onSuccess {
+                                val rows = (csv.lineSequence().count { it.isNotBlank() } - 1).coerceAtLeast(0)
+                                Toast.makeText(
+                                    context,
+                                    "Copied $rows PaperBot trade rows as CSV",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }.onFailure {
+                                Toast.makeText(
+                                    context,
+                                    "CSV too large for clipboard; use Share CSV instead",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         },
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.6f)),
@@ -2226,18 +2859,23 @@ private fun BotsTabContent(
 
                     OutlinedButton(
                         onClick = {
-                            val csv = onExportBotTradesCsv()
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/csv"
-                                putExtra(Intent.EXTRA_SUBJECT, "PerpRadar PaperBot Trades CSV (${accountEpoch.epochId})")
-                                putExtra(Intent.EXTRA_TEXT, csv)
-                            }
-                            runCatching {
-                                context.startActivity(
-                                    Intent.createChooser(sendIntent, "Share PaperBot Trades CSV")
+                            if (!isSharingBotCsv) {
+                                val safeEpoch = sanitizeExportToken(accountEpoch.epochId)
+                                shareTextPayloadAsFile(
+                                    context = context,
+                                    coroutineScope = coroutineScope,
+                                    fileName = "perpradar_paperbot_trades_$safeEpoch.csv",
+                                    mimeType = "text/csv",
+                                    chooserTitle = "Share PaperBot Trades CSV",
+                                    subject = "PerpRadar PaperBot Trades CSV (${accountEpoch.epochId})",
+                                    emptyMessage = "No closed PaperBot trades CSV to share yet",
+                                    onStarted = { isSharingBotCsv = true },
+                                    onFinished = { isSharingBotCsv = false },
+                                    generatePayload = onExportBotTradesCsv
                                 )
                             }
                         },
+                        enabled = !isSharingBotCsv,
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -2247,14 +2885,22 @@ private fun BotsTabContent(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(30.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Share,
-                            contentDescription = "Share Bot CSV",
-                            modifier = Modifier.size(13.dp)
-                        )
+                        if (isSharingBotCsv) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.8.dp,
+                                color = CyanAbsorption
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = "Share Bot CSV",
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "Share CSV",
+                            text = if (isSharingBotCsv) "Sharing..." else "Share CSV",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -2262,18 +2908,23 @@ private fun BotsTabContent(
 
                     OutlinedButton(
                         onClick = {
-                            val ledger = onExportBotLedgerJsonl()
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "PerpRadar PaperBot Accounting Ledger (${accountEpoch.epochId})")
-                                putExtra(Intent.EXTRA_TEXT, ledger)
-                            }
-                            runCatching {
-                                context.startActivity(
-                                    Intent.createChooser(sendIntent, "Share PaperBot Accounting Ledger")
+                            if (!isSharingLedger) {
+                                val safeEpoch = sanitizeExportToken(accountEpoch.epochId)
+                                shareTextPayloadAsFile(
+                                    context = context,
+                                    coroutineScope = coroutineScope,
+                                    fileName = "perpradar_paperbot_ledger_$safeEpoch.jsonl",
+                                    mimeType = "text/plain",
+                                    chooserTitle = "Share PaperBot Accounting Ledger",
+                                    subject = "PerpRadar PaperBot Accounting Ledger (${accountEpoch.epochId})",
+                                    emptyMessage = "No accounting ledger events to share yet",
+                                    onStarted = { isSharingLedger = true },
+                                    onFinished = { isSharingLedger = false },
+                                    generatePayload = onExportBotLedgerJsonl
                                 )
                             }
                         },
+                        enabled = !isSharingLedger,
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, ElevatedBorder),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -2283,14 +2934,22 @@ private fun BotsTabContent(
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier.height(30.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Share,
-                            contentDescription = "Share Ledger",
-                            modifier = Modifier.size(13.dp)
-                        )
+                        if (isSharingLedger) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.8.dp,
+                                color = LightText
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Share,
+                                contentDescription = "Share Ledger",
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "Share Ledger",
+                            text = if (isSharingLedger) "Sharing..." else "Share Ledger",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -2313,6 +2972,70 @@ private fun BotsTabContent(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                }
+
+                HorizontalDivider(color = ElevatedBorder)
+
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    BotStepperControl(
+                        label = "MAX OPEN",
+                        value = maxConcurrentPositions,
+                        valueText = "$maxConcurrentPositions",
+                        minValue = 1,
+                        maxValue = PaperBotEngine.MAX_OPEN_POSITIONS,
+                        onValueChange = onUpdateMaxConcurrentPositions
+                    )
+                    BotStepperControl(
+                        label = "PER RULE",
+                        value = maxOpenPositionsPerRule,
+                        valueText = if (maxOpenPositionsPerRule == 0) "OFF" else "$maxOpenPositionsPerRule",
+                        minValue = 0,
+                        maxValue = PaperBotEngine.MAX_OPEN_POSITIONS,
+                        onValueChange = onUpdateMaxOpenPositionsPerRule
+                    )
+                    Surface(
+                        color = DebugPanelBg,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (disableDca) AccentBlue.copy(alpha = 0.6f) else ElevatedBorder
+                        ),
+                        modifier = Modifier.clickable { onSetDisableDca(!disableDca) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "SINGLE-ENTRY (NO DCA)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (disableDca) AccentBlue else GrayText,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (disableDca) "ON" else "OFF",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                color = if (disableDca) GreenPositive else GoldNeutral,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                if (!lastSkipReason.isNullOrBlank()) {
+                    Text(
+                        text = "Last skip: $lastSkipReason",
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        color = GoldNeutral,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -2501,6 +3224,7 @@ private fun ClosedPaperBotCard(position: PaperBotPosition) {
         PaperBotEngine.REASON_STOP_LOSS -> CoralNegative
         PaperBotEngine.REASON_SIGNAL_INVALIDATED -> AmberWarning
         PaperBotEngine.REASON_RULE_EXIT -> AccentBlue
+        PaperBotEngine.REASON_MAX_HOLD -> CyanAbsorption
         else -> GoldNeutral
     }
 
@@ -2646,6 +3370,65 @@ private fun BotMetricChip(
     }
 }
 
+@Composable
+private fun BotStepperControl(
+    label: String,
+    value: Int,
+    valueText: String,
+    minValue: Int,
+    maxValue: Int,
+    onValueChange: (Int) -> Unit
+) {
+    Surface(
+        color = DebugPanelBg,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, ElevatedBorder)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = GrayText,
+                fontWeight = FontWeight.SemiBold
+            )
+            val canDecrement = value > minValue
+            Text(
+                text = "−",
+                style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                color = if (canDecrement) LightText else MutedText,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clickable(enabled = canDecrement) {
+                        onValueChange((value - 1).coerceIn(minValue, maxValue))
+                    }
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+            )
+            Text(
+                text = valueText,
+                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                color = AccentBlue,
+                fontWeight = FontWeight.Bold
+            )
+            val canIncrement = value < maxValue
+            Text(
+                text = "+",
+                style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                color = if (canIncrement) LightText else MutedText,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clickable(enabled = canIncrement) {
+                        onValueChange((value + 1).coerceIn(minValue, maxValue))
+                    }
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+            )
+        }
+    }
+}
+
 private fun formatUsd(value: Double): String =
     "$%,.2f".format(Locale.US, value)
 
@@ -2656,4 +3439,75 @@ private fun formatSignedUsd(value: Double): String {
         else -> ""
     }
     return "$sign$%,.2f".format(Locale.US, abs(value))
+}
+
+private fun sanitizeExportToken(raw: String): String =
+    raw.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "default" }
+
+private fun shareTextPayloadAsFile(
+    context: Context,
+    coroutineScope: CoroutineScope,
+    fileName: String,
+    mimeType: String,
+    chooserTitle: String,
+    subject: String,
+    emptyMessage: String,
+    onStarted: () -> Unit,
+    onFinished: () -> Unit,
+    generatePayload: () -> String
+) {
+    onStarted()
+    coroutineScope.launch(Dispatchers.IO) {
+        val prepResult = runCatching {
+            val payload = generatePayload()
+            if (payload.isBlank()) {
+                return@runCatching null
+            }
+            val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val nowMs = System.currentTimeMillis()
+            exportsDir.listFiles()?.forEach { existing ->
+                if (existing.name != fileName && nowMs - existing.lastModified() > 3_600_000L) {
+                    existing.delete()
+                }
+            }
+            val targetFile = File(exportsDir, fileName)
+            targetFile.writeText(payload, Charsets.UTF_8)
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                targetFile
+            )
+        }
+        withContext(Dispatchers.Main) {
+            onFinished()
+            prepResult.onSuccess { uri ->
+                if (uri == null) {
+                    Toast.makeText(context, emptyMessage, Toast.LENGTH_SHORT).show()
+                    return@onSuccess
+                }
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    putExtra(Intent.EXTRA_SUBJECT, subject)
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    clipData = ClipData.newRawUri(fileName, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                runCatching {
+                    context.startActivity(Intent.createChooser(sendIntent, chooserTitle))
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        "Unable to share file: ${err.message ?: "No compatible app found"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }.onFailure { err ->
+                Toast.makeText(
+                    context,
+                    "Export failed: ${err.message ?: "I/O error"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
 }
