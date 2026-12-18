@@ -1,0 +1,461 @@
+package com.siam.perpradarscanner
+
+import com.siam.perpradarscanner.data.ml.MlHarvestColumnTiming
+import com.siam.perpradarscanner.data.ml.MlHarvestConfig
+import com.siam.perpradarscanner.data.ml.MlHarvestCsvSchema
+import com.siam.perpradarscanner.data.ml.MlHarvestManifest
+import com.siam.perpradarscanner.data.ml.MlHarvestMetaEvent
+import com.siam.perpradarscanner.data.ml.MlHarvestMetaEventType
+import com.siam.perpradarscanner.data.ml.MlHarvestRowInput
+import com.siam.perpradarscanner.data.ml.MlHarvestSchemaAdapter
+import com.siam.perpradarscanner.data.ml.MlHarvestSchemaColumn
+import com.siam.perpradarscanner.data.ml.MlHarvestSchemaDoc
+import com.siam.perpradarscanner.data.ml.MlHarvestStore
+import com.siam.perpradarscanner.data.model.BearSubStage
+import com.siam.perpradarscanner.data.model.Card3SmpeState
+import com.siam.perpradarscanner.data.model.Card6OiFlowRegimeState
+import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
+import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
+import com.siam.perpradarscanner.data.model.CleanGateChecklist
+import com.siam.perpradarscanner.data.model.KlineCandle
+import com.siam.perpradarscanner.data.model.ScannerRowState
+import com.siam.perpradarscanner.data.model.ValtVolatilityState
+import com.siam.perpradarscanner.data.model.WarningFlag
+import com.siam.perpradarscanner.data.model.WyckoffDebugState
+import com.siam.perpradarscanner.data.rule.MarketContextSnapshot
+import com.siam.perpradarscanner.data.rule.MultiTimeframeScheduler
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.time.Instant
+import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.ZipFile
+
+class MlHarvestStoreTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun candle(
+        openTime: Long,
+        closeTime: Long,
+        close: Double = 100.0
+    ) = KlineCandle(
+        openTime = openTime,
+        open = 99.0,
+        high = 102.0,
+        low = 98.0,
+        close = close,
+        volume = 1000.0,
+        closeTime = closeTime,
+        quoteVolume = 100_000.0,
+        trades = 250L,
+        takerBuyBaseVolume = 550.0,
+        takerBuyQuoteVolume = 55_000.0
+    )
+
+    private fun sampleRow(
+        symbol: String = "SOLUSDT",
+        timeframe: String = "5m",
+        isDeadMarket: Boolean = true,
+        isChoppy: Boolean = true,
+        confirmedStage: String = "RANGEBOUND / ROTATION",
+        effortVsResult: String = "HIGH EFFORT / \"EXPANSIVE\", RESULT",
+        livePrice: Double = 100.5,
+        card7SideStreak: Int = 4,
+        klines: List<KlineCandle> = listOf(candle(1_700_000_000_000L, 1_700_000_299_999L))
+    ): ScannerRowState = ScannerRowState(
+        symbol = symbol,
+        timeframe = timeframe,
+        livePrice = livePrice,
+        activeCandleOpen = 100.0,
+        priceChange24hPct = 1.25,
+        quoteVolume24h = 25_000_000.0,
+        isPinned = false,
+        card3 = Card3SmpeState(
+            longAccountPct = 0.55,
+            shortAccountPct = 0.45,
+            totalNotionalOI = 1_000_000.0,
+            longCapital = 550_000.0,
+            shortCapital = 450_000.0
+        ),
+        card6 = Card6OiFlowRegimeState(
+            activeRegime = "NEUTRAL",
+            fundingRatePct = 0.01
+        ),
+        card7 = Card7OrderFlowRegimeState(
+            activeRegime = "BALANCED FLOW",
+            effortVsResult = effortVsResult,
+            debugState = WyckoffDebugState(
+                currentRegimeAgeBars = card7SideStreak
+            )
+        ),
+        card8 = Card8FlowConsensusState(
+            campaignStage = confirmedStage,
+            tradeabilityScore = if (isChoppy) 50 else 72,
+            tradeabilityTier = if (isChoppy) "CHOPPY" else "GOOD"
+        ),
+        valtState = ValtVolatilityState(
+            isDeadMarket = isDeadMarket,
+            volScaleFactor = if (isDeadMarket) 0.5 else 1.2
+        ),
+        confirmedStage = confirmedStage,
+        confirmedBearSubStage = BearSubStage.NONE,
+        pendingStage = null,
+        pendingBearSubStage = null,
+        pendingCount = 0,
+        warningFlags = if (isDeadMarket) listOf(WarningFlag.DEAD_MARKET) else emptyList(),
+        isChoppy = isChoppy,
+        cleanBullChecklist = CleanGateChecklist(),
+        cleanBearChecklist = CleanGateChecklist(),
+        isAPlusLongSignal = false,
+        isAPlusShortSignal = false,
+        isNearEarlyBull = false,
+        recentKlines = klines,
+        updatedAtMs = 1_700_000_310_000L
+    )
+
+    private fun rowInput(
+        row: ScannerRowState,
+        closedCandle: KlineCandle = row.recentKlines.first(),
+        latestClosedIsLastCandle: Boolean = true,
+        sourceUniverseReason: String = "PRESET:TOP_20_VOL",
+        capturedAtMs: Long = closedCandle.closeTime + 10_000L,
+        markPrice: Double? = 100.5,
+        lastFundingRate: Double? = 0.0001
+    ) = MlHarvestRowInput(
+        row = row,
+        closedCandle = closedCandle,
+        latestClosedIsLastCandle = latestClosedIsLastCandle,
+        futuresDataPeriodUsed = "5m",
+        sourceUniverseReason = sourceUniverseReason,
+        capturedAtMs = capturedAtMs,
+        hasWsTick = markPrice != null,
+        wsTickAgeMs = if (markPrice != null) 500L else null,
+        markPrice = markPrice,
+        indexPrice = 100.4,
+        lastFundingRate = lastFundingRate,
+        nextFundingTimeMs = null,
+        hasFundingRate = lastFundingRate != null
+    )
+
+    @Test
+    fun csvSchema_escapesRfc4180_andRendersNonFiniteAndNullAsEmpty() {
+        val row = sampleRow(
+            livePrice = Double.NaN,
+            effortVsResult = "QUOTE \"TEST\", LINE\nBREAK"
+        ).copy(
+            priceChange24hPct = Double.POSITIVE_INFINITY,
+            quoteVolume24h = Double.NEGATIVE_INFINITY
+        )
+        val input = rowInput(
+            row = row,
+            markPrice = Double.NaN,
+            lastFundingRate = null
+        )
+        val line = MlHarvestCsvSchema.formatRow(
+            utcDate = "2026-12-18",
+            input = input,
+            marketContext = MarketContextSnapshot(
+                timeframe = "5m",
+                capturedAtMs = input.capturedAtMs,
+                universeSize = 20,
+                btcLivePrice = Double.NaN
+            )
+        )
+
+        assertFalse(line.contains("NaN"))
+        assertFalse(line.contains("Infinity"))
+        assertTrue(line.contains("\"QUOTE \"\"TEST\"\", LINE\nBREAK\""))
+
+        val storeDir = tempFolder.newFolder("escape_test")
+        val nowMs = Instant.parse("2026-12-18T12:00:00Z").toEpochMilli()
+        val store = MlHarvestStore(storeDir, clockMs = { nowMs })
+        store.recordBatch(listOf(input), marketContext = null)
+        val csvText = File(storeDir, "spool/2026-12-18/bars_5m.csv").readText(Charsets.UTF_8)
+        assertFalse(csvText.contains("NaN"))
+        assertFalse(csvText.contains("Infinity"))
+    }
+
+    @Test
+    fun closedBarSelection_andIdempotencyAcrossBatchAndReload() {
+        val storeDir = tempFolder.newFolder("idempotency_test")
+        val clock = AtomicLong(Instant.parse("2026-12-18T10:05:10Z").toEpochMilli())
+
+        val closed = candle(
+            openTime = Instant.parse("2026-12-18T10:00:00Z").toEpochMilli(),
+            closeTime = Instant.parse("2026-12-18T10:04:59.999Z").toEpochMilli()
+        )
+        val forming = candle(
+            openTime = Instant.parse("2026-12-18T10:05:00Z").toEpochMilli(),
+            closeTime = Instant.parse("2026-12-18T10:09:59.999Z").toEpochMilli()
+        )
+        val klines = listOf(closed, forming)
+        val latestClosed = klines.lastOrNull { it.closeTime <= clock.get() }
+        assertEquals(closed.closeTime, latestClosed?.closeTime)
+        val isLast = klines.lastOrNull()?.closeTime == latestClosed?.closeTime
+        assertFalse(isLast)
+
+        val row = sampleRow(symbol = "ETHUSDT", timeframe = "5m", klines = klines)
+        val input1 = rowInput(
+            row = row,
+            closedCandle = latestClosed!!,
+            latestClosedIsLastCandle = isLast,
+            capturedAtMs = clock.get()
+        )
+
+        val store = MlHarvestStore(storeDir, clockMs = { clock.get() })
+        val snap1 = store.recordBatch(listOf(input1, input1), marketContext = null)
+        assertEquals(1, snap1.state.totalRowsTodayByTf["5m"])
+
+        // Reload fresh MlHarvestStore instance from disk and replay same closed bar
+        val reloaded = MlHarvestStore(storeDir, clockMs = { clock.get() })
+        val snap2 = reloaded.recordBatch(listOf(input1), marketContext = null)
+        assertEquals(1, snap2.state.totalRowsTodayByTf["5m"])
+
+        val csvLines = File(storeDir, "spool/2026-12-18/bars_5m.csv").readLines(Charsets.UTF_8)
+        assertEquals(2, csvLines.size) // 1 header + 1 data row
+    }
+
+    @Test
+    fun unconditionalCapture_retainsDeadChoppyNeutralAndBtcContext() {
+        val storeDir = tempFolder.newFolder("unconditional_test")
+        val nowMs = Instant.parse("2026-12-18T11:05:10Z").toEpochMilli()
+        val store = MlHarvestStore(storeDir, clockMs = { nowMs })
+
+        val deadRow = sampleRow(
+            symbol = "DOGEUSDT",
+            isDeadMarket = true,
+            isChoppy = true,
+            confirmedStage = "RANGEBOUND / ROTATION"
+        )
+        val btcRow = sampleRow(
+            symbol = "BTCUSDT",
+            isDeadMarket = false,
+            isChoppy = false,
+            confirmedStage = "EARLY BULL"
+        )
+        val snap = store.recordBatch(
+            rows = listOf(
+                rowInput(deadRow, sourceUniverseReason = "PRESET:TOP_20_VOL", capturedAtMs = nowMs),
+                rowInput(btcRow, sourceUniverseReason = "BTC_CONTEXT", capturedAtMs = nowMs)
+            ),
+            marketContext = MarketContextSnapshot(
+                timeframe = "5m",
+                capturedAtMs = nowMs,
+                universeSize = 1,
+                btcLivePrice = 100.5,
+                btcConfirmedStage = "EARLY BULL"
+            )
+        )
+        assertEquals(2, snap.state.totalRowsTodayByTf["5m"])
+        val csvText = File(storeDir, "spool/2026-12-18/bars_5m.csv").readText(Charsets.UTF_8)
+        assertTrue(csvText.contains("DOGEUSDT"))
+        assertTrue(csvText.contains("BTCUSDT"))
+        assertTrue(csvText.contains("BTC_CONTEXT"))
+        assertTrue(csvText.contains("DEAD_MARKET"))
+
+        val activeTfs = MultiTimeframeScheduler.computeActiveTimeframes(
+            uiTimeframe = "1m",
+            rules = emptyList(),
+            openPositions = emptyList(),
+            trackedOutcomes = emptyList(),
+            harvestTimeframes = MultiTimeframeScheduler.computeHarvestTimeframes(
+                MlHarvestConfig(enabled = true, harvest5m = true, harvest30m = true)
+            )
+        )
+        assertEquals(listOf("1m", "5m", "30m"), activeTfs)
+    }
+
+    @Test
+    fun midDaySchemaMismatch_rollsToVersionedFileWithoutCorruptingOriginal() {
+        val storeDir = tempFolder.newFolder("schema_roll_test")
+        val nowMs = Instant.parse("2026-12-18T14:05:10Z").toEpochMilli()
+        val store1 = MlHarvestStore(storeDir, clockMs = { nowMs })
+        val c1 = candle(1_700_000_000_000L, 1_700_000_299_999L)
+        store1.recordBatch(
+            rows = listOf(rowInput(sampleRow(symbol = "SOLUSDT", klines = listOf(c1)), closedCandle = c1, capturedAtMs = nowMs)),
+            marketContext = null
+        )
+
+        val altCols = listOf(
+            MlHarvestSchemaColumn("schemaVersion", "INT", "version", MlHarvestColumnTiming.CAPTURE_SNAPSHOT),
+            MlHarvestSchemaColumn("symbol", "STRING", "ticker", MlHarvestColumnTiming.CLOSED_BAR),
+            MlHarvestSchemaColumn("barCloseTimeMs", "LONG", "epoch_ms", MlHarvestColumnTiming.CLOSED_BAR)
+        )
+        val altAdapter = MlHarvestSchemaAdapter(
+            schemaVersion = 1,
+            headerLine = "schemaVersion,symbol,barCloseTimeMs",
+            headerFingerprint = "alt-fingerprint-v2",
+            schemaDoc = MlHarvestSchemaDoc(1, "alt-fingerprint-v2", 3, altCols),
+            formatRow = { _, inp, _ -> "1,${inp.row.symbol},${inp.closedCandle.closeTime}" }
+        )
+        val c2 = candle(1_700_000_300_000L, 1_700_000_599_999L)
+        val store2 = MlHarvestStore(storeDir, clockMs = { nowMs + 300_000L }, schemaAdapter = altAdapter)
+        store2.recordBatch(
+            rows = listOf(rowInput(sampleRow(symbol = "SOLUSDT", klines = listOf(c2)), closedCandle = c2, capturedAtMs = nowMs + 300_000L)),
+            marketContext = null
+        )
+
+        val dayDir = File(storeDir, "spool/2026-12-18")
+        assertTrue(File(dayDir, "bars_5m.csv").exists())
+        assertTrue(File(dayDir, "bars_5m_s2.csv").exists())
+        assertTrue(File(dayDir, "schema_v1_s2.json").exists())
+        assertEquals(2, File(dayDir, "bars_5m.csv").readLines(Charsets.UTF_8).size)
+        assertEquals(2, File(dayDir, "bars_5m_s2.csv").readLines(Charsets.UTF_8).size)
+
+        val metaText = File(dayDir, "harvest_meta.jsonl").readText(Charsets.UTF_8)
+        assertTrue(metaText.contains(MlHarvestMetaEventType.SCHEMA_ROLL.name))
+    }
+
+    @Test
+    fun utcRollover_sealsVerifiedZip_deletesOldSpool_andPrunesRetention() {
+        val storeDir = tempFolder.newFolder("rollover_test")
+        val day1Clock = AtomicLong(Instant.parse("2026-12-18T23:55:10Z").toEpochMilli())
+        val store = MlHarvestStore(storeDir, appVersion = "1.2.3", clockMs = { day1Clock.get() })
+        store.updateConfig { it.copy(retentionDays = 2) }
+
+        val c1 = candle(
+            openTime = Instant.parse("2026-12-18T23:50:00Z").toEpochMilli(),
+            closeTime = Instant.parse("2026-12-18T23:54:59.999Z").toEpochMilli()
+        )
+        store.recordBatch(
+            rows = listOf(rowInput(sampleRow(symbol = "BTCUSDT", klines = listOf(c1)), closedCandle = c1, capturedAtMs = day1Clock.get())),
+            marketContext = null,
+            metaEvents = listOf(
+                MlHarvestMetaEvent(
+                    tsMs = day1Clock.get(),
+                    utcDate = "2026-12-18",
+                    eventType = MlHarvestMetaEventType.SYMBOL_FAILURE,
+                    symbol = "XRPUSDT",
+                    tf = "5m",
+                    detail = "timeout"
+                )
+            )
+        )
+
+        // Create an older zip beyond retentionDays=2 relative to 2026-12-19 (cutoff 2026-12-17 -> 2026-12-15 expired)
+        val expiredZip = File(storeDir, "archives/perp_radar_ml_2026-12-15.zip").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        assertTrue(expiredZip.exists())
+
+        // Advance clock past UTC midnight into 2026-12-19
+        day1Clock.set(Instant.parse("2026-12-19T00:05:10Z").toEpochMilli())
+        val rolledSnap = store.catchUpAndSealCompletedDays()
+
+        assertFalse(File(storeDir, "spool/2026-12-18").exists())
+        assertFalse(expiredZip.exists())
+        assertEquals("2026-12-19", rolledSnap.state.activeUtcDate)
+        assertTrue(rolledSnap.state.totalRowsTodayByTf.isEmpty())
+        assertEquals(0, rolledSnap.state.totalFailuresToday)
+
+        val sealedZip = File(storeDir, "archives/perp_radar_ml_2026-12-18.zip")
+        assertTrue(sealedZip.exists())
+
+        ZipFile(sealedZip).use { zf ->
+            assertNotNull(zf.getEntry("manifest.json"))
+            assertNotNull(zf.getEntry("schema_v1.json"))
+            assertNotNull(zf.getEntry("bars_5m.csv"))
+            assertNotNull(zf.getEntry("harvest_meta.jsonl"))
+
+            val manifestJson = zf.getInputStream(zf.getEntry("manifest.json")).readBytes().toString(Charsets.UTF_8)
+            val manifest = json.decodeFromString<MlHarvestManifest>(manifestJson)
+            assertEquals("2026-12-18", manifest.utcDate)
+            assertEquals("1.2.3", manifest.appVersion)
+            assertFalse(manifest.isPartialSnapshot)
+            assertEquals(1, manifest.rowCountsByTf["5m"])
+            assertEquals(1, manifest.distinctSymbols)
+            assertEquals(1, manifest.failureCount)
+        }
+    }
+
+    @Test
+    fun partialSnapshot_preservesSpoolAndAllowsContinuedAppends() {
+        val storeDir = tempFolder.newFolder("partial_test")
+        val clock = AtomicLong(Instant.parse("2026-12-18T08:05:10Z").toEpochMilli())
+        val store = MlHarvestStore(storeDir, clockMs = { clock.get() })
+
+        val c1 = candle(
+            openTime = Instant.parse("2026-12-18T08:00:00Z").toEpochMilli(),
+            closeTime = Instant.parse("2026-12-18T08:04:59.999Z").toEpochMilli()
+        )
+        store.recordBatch(
+            rows = listOf(rowInput(sampleRow(symbol = "ADAUSDT", klines = listOf(c1)), closedCandle = c1, capturedAtMs = clock.get())),
+            marketContext = null
+        )
+
+        val partialResult = store.sealPartialSnapshot()
+        assertTrue(partialResult.isSuccess)
+        val partialInfo = partialResult.getOrThrow()
+        assertTrue(partialInfo.isPartialSnapshot)
+        assertTrue(partialInfo.fileName.contains("_partial_"))
+        assertTrue(partialInfo.file.exists())
+        assertEquals(1, partialInfo.totalRows)
+
+        // Spool remains intact and accepts next bar
+        val activeCsv = File(storeDir, "spool/2026-12-18/bars_5m.csv")
+        assertTrue(activeCsv.exists())
+        clock.set(Instant.parse("2026-12-18T08:10:10Z").toEpochMilli())
+        val c2 = candle(
+            openTime = Instant.parse("2026-12-18T08:05:00Z").toEpochMilli(),
+            closeTime = Instant.parse("2026-12-18T08:09:59.999Z").toEpochMilli()
+        )
+        val snapAfter = store.recordBatch(
+            rows = listOf(rowInput(sampleRow(symbol = "ADAUSDT", klines = listOf(c2)), closedCandle = c2, capturedAtMs = clock.get())),
+            marketContext = null
+        )
+        assertEquals(2, snapAfter.state.totalRowsTodayByTf["5m"])
+        assertEquals(3, activeCsv.readLines(Charsets.UTF_8).size)
+    }
+
+    @Test
+    fun lowDiskSpaceGuard_logsDiskLowAndSkipsCsvAppend() {
+        val storeDir = tempFolder.newFolder("disk_low_test")
+        val nowMs = Instant.parse("2026-12-18T09:05:10Z").toEpochMilli()
+        val store = MlHarvestStore(
+            baseDir = storeDir,
+            clockMs = { nowMs },
+            usableSpaceProvider = { 100L * 1024L * 1024L } // 100 MB < default 500 MB
+        )
+
+        val c1 = candle(1_700_000_000_000L, 1_700_000_299_999L)
+        val snap = store.recordBatch(
+            rows = listOf(rowInput(sampleRow(klines = listOf(c1)), closedCandle = c1, capturedAtMs = nowMs)),
+            marketContext = null
+        )
+
+        assertFalse(File(storeDir, "spool/2026-12-18/bars_5m.csv").exists())
+        assertTrue(snap.state.totalRowsTodayByTf.isEmpty())
+        assertNotNull(snap.state.lastError)
+        assertTrue(snap.state.lastError!!.contains("Low disk space"))
+        val metaText = File(storeDir, "spool/2026-12-18/harvest_meta.jsonl").readText(Charsets.UTF_8)
+        assertTrue(metaText.contains(MlHarvestMetaEventType.DISK_LOW.name))
+    }
+
+    @Test
+    fun schemaDoc_usesCard7SideStreakBars_andNoMisleadingStageAgeBars() {
+        val colNames = MlHarvestCsvSchema.columnNames
+        assertTrue("card7SideStreakBars" in colNames)
+        assertFalse("stageAgeBars" in colNames)
+        assertFalse("currentRegimeAgeBars" in colNames)
+        val sideStreakCol = MlHarvestCsvSchema.columns.first { it.name == "card7SideStreakBars" }
+        assertTrue(sideStreakCol.notes.contains("NOT confirmed campaign stage age"))
+        val volScaleCol = MlHarvestCsvSchema.columns.first { it.name == "valtVolScaleFactor" }
+        assertTrue(volScaleCol.notes.contains("clamps flat at 1.0"))
+        assertNull(colNames.firstOrNull { it.contains("forwardReturn", ignoreCase = true) })
+        assertNull(colNames.firstOrNull { it.contains("mfe", ignoreCase = true) })
+        assertNull(colNames.firstOrNull { it.contains("mae", ignoreCase = true) })
+        assertEquals(MlHarvestCsvSchema.columns.size, MlHarvestCsvSchema.schemaDoc.columnCount)
+    }
+}

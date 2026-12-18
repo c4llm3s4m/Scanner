@@ -1,13 +1,15 @@
 package com.siam.perpradarscanner.data.rule
 
+import com.siam.perpradarscanner.data.ml.MlHarvestConfig
 import com.siam.perpradarscanner.data.model.Timeframe
 
 /**
  * Coordinates simultaneous multi-timeframe rule evaluation without removing the single-timeframe UI view.
  *
  * - Primary UI timeframe (`uiTimeframe`) always runs on the user's configured scan cadence.
- * - Secondary timeframes required by enabled rules, open PaperBot positions, or unresolved tracked outcomes
- *   are scheduled in background according to per-timeframe minimum refresh intervals and candle closes.
+ * - Secondary timeframes required by enabled rules, open PaperBot positions, unresolved tracked outcomes,
+ *   or enabled ML harvest timeframes are scheduled in background according to per-timeframe minimum
+ *   refresh intervals and candle closes.
  */
 object MultiTimeframeScheduler {
 
@@ -22,16 +24,25 @@ object MultiTimeframeScheduler {
         }?.apiValue
     }
 
+    fun computeHarvestTimeframes(config: MlHarvestConfig): Set<String> {
+        if (!config.enabled) return emptySet()
+        return buildSet {
+            if (config.harvest5m) add(Timeframe.TF_5M.apiValue)
+            if (config.harvest30m) add(Timeframe.TF_30M.apiValue)
+        }
+    }
+
     /**
      * Computes the active timeframe set:
-     * `{ uiTimeframe } union { enabled rule.timeframeFilter } union { open PaperBotPosition.timeframe } union { unresolved trackedOutcome.timeframe }`
+     * `{ uiTimeframe } union { enabled rule.timeframeFilter } union { open PaperBotPosition.timeframe } union { unresolved trackedOutcome.timeframe } union { enabled ML harvest TFs }`
      * Returns `uiTimeframe` first, followed by secondary timeframes in canonical [Timeframe] order.
      */
     fun computeActiveTimeframes(
         uiTimeframe: String,
         rules: List<TelemetryRule>,
         openPositions: List<PaperBotPosition>,
-        trackedOutcomes: List<TrackedOutcomeEvent>
+        trackedOutcomes: List<TrackedOutcomeEvent>,
+        harvestTimeframes: Set<String> = emptySet()
     ): List<String> {
         val canonicalUi = normalizeTimeframeOrNull(uiTimeframe) ?: Timeframe.fromApi(uiTimeframe).apiValue
         val secondarySet = LinkedHashSet<String>()
@@ -53,6 +64,12 @@ object MultiTimeframeScheduler {
         for (outcome in trackedOutcomes) {
             if (outcome.isResolved) continue
             val tf = normalizeTimeframeOrNull(outcome.timeframe) ?: continue
+            if (!tf.equals(canonicalUi, ignoreCase = true)) {
+                secondarySet.add(tf)
+            }
+        }
+        for (rawHarvestTf in harvestTimeframes) {
+            val tf = normalizeTimeframeOrNull(rawHarvestTf) ?: continue
             if (!tf.equals(canonicalUi, ignoreCase = true)) {
                 secondarySet.add(tf)
             }

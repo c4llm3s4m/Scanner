@@ -29,6 +29,12 @@ import com.siam.perpradarscanner.data.model.UniversePreset
 import com.siam.perpradarscanner.data.model.ValtMoveMode
 import com.siam.perpradarscanner.data.model.WsConnectionState
 import com.siam.perpradarscanner.data.alert.SignalAlertNotifier
+import com.siam.perpradarscanner.data.ml.MlHarvestArchiveInfo
+import com.siam.perpradarscanner.data.ml.MlHarvestMetaEvent
+import com.siam.perpradarscanner.data.ml.MlHarvestMetaEventType
+import com.siam.perpradarscanner.data.ml.MlHarvestRowInput
+import com.siam.perpradarscanner.data.ml.MlHarvestStatusSnapshot
+import com.siam.perpradarscanner.data.ml.MlHarvestStore
 import com.siam.perpradarscanner.data.network.BinanceFuturesClient
 import com.siam.perpradarscanner.data.network.BinanceMarkPriceWsClient
 import com.siam.perpradarscanner.data.network.MarketWsBatch
@@ -40,6 +46,7 @@ import com.siam.perpradarscanner.data.rule.AlertAction
 import com.siam.perpradarscanner.data.rule.BulkTrajectoryExportResult
 import com.siam.perpradarscanner.data.rule.CompilerBackendMode
 import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
+import com.siam.perpradarscanner.data.rule.MarketContextSnapshot
 import com.siam.perpradarscanner.data.rule.MultiTimeframeScheduler
 import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotAction
@@ -63,6 +70,8 @@ import com.siam.perpradarscanner.service.ScannerForegroundService
 import com.siam.perpradarscanner.telemetry.TelemetryProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import java.io.File
+import java.io.FileInputStream
 import java.io.OutputStream
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -74,7 +83,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
+import java.time.ZoneOffset
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 data class ScannerUiState(
     val timeframe: String = "5m",
@@ -181,9 +194,15 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val ruleEventRecorder = RuleEventRecorder(application)
     private val paperBotEngine = PaperBotEngine(application, client.exchangeInfoCache)
     private val ruleCompiler = LiteRtRuleCompiler(application)
+    private val mlHarvestStore = MlHarvestStore(
+        baseDir = File(application.filesDir, "ml_harvest"),
+        appVersion = resolveAppVersion(application)
+    )
 
     private var scanJob: Job? = null
     private var detailExtraJob: Job? = null
+    @Volatile
+    private var lastLoggedLimiterState: LimiterState = LimiterState.NORMAL
 
     val rules: StateFlow<List<TelemetryRule>> = ruleStore.rules
     private val _ruleSkipStats = MutableStateFlow<Map<String, RuleSkipStats>>(emptyMap())
@@ -197,6 +216,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     val paperAccountEpoch: StateFlow<PaperBotAccountEpoch> = paperBotEngine.accountEpoch
     val paperBotLastSkipReason: StateFlow<String?> = paperBotEngine.lastSkipReason
     val compilerStatus: StateFlow<RuleCompilerStatus> = ruleCompiler.status
+    private val _mlHarvestStatus = MutableStateFlow(mlHarvestStore.statusSnapshot())
+    val mlHarvestStatus: StateFlow<MlHarvestStatusSnapshot> = _mlHarvestStatus.asStateFlow()
 
     private val _compiledDraftRule = MutableStateFlow<RuleCompileResult.Success?>(null)
     val compiledDraftRule: StateFlow<RuleCompileResult.Success?> = _compiledDraftRule.asStateFlow()
@@ -214,7 +235,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 uiTimeframe = initialTf,
                 rules = ruleStore.rules.value,
                 openPositions = paperBotEngine.openPositions.value,
-                trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
+                trackedOutcomes = ruleEventRecorder.trackedOutcomes.value,
+                harvestTimeframes = MultiTimeframeScheduler.computeHarvestTimeframes(mlHarvestStore.getConfig())
             )
             ScannerUiState(
                 timeframe = initialTf,
@@ -249,6 +271,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         observeWebSocketPrices()
         observeForegroundServiceState()
         observeActiveTimeframeDrivers()
+        if (mlHarvestStore.getConfig().enabled) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val snapshot = mlHarvestStore.catchUpAndSealCompletedDays()
+                _mlHarvestStatus.value = snapshot
+            }
+        }
         wsClient.start()
         startCadenceTimerLoop()
         if (_uiState.value.bgScanEnabled) {
@@ -266,21 +294,30 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         triggerScanNow()
     }
 
+    private fun resolveAppVersion(application: Application): String =
+        runCatching {
+            @Suppress("DEPRECATION")
+            val info = application.packageManager.getPackageInfo(application.packageName, 0)
+            info.versionName ?: "1.0"
+        }.getOrElse { "1.0" }
+
     private fun observeActiveTimeframeDrivers() {
         viewModelScope.launch {
             combine(
                 ruleStore.rules,
                 paperBotEngine.openPositions,
-                ruleEventRecorder.trackedOutcomes
-            ) { currentRules, openPos, outcomes ->
-                Triple(currentRules, openPos, outcomes)
-            }.collect { (currentRules, openPos, outcomes) ->
+                ruleEventRecorder.trackedOutcomes,
+                _mlHarvestStatus
+            ) { currentRules, openPos, outcomes, harvestSnap ->
+                Quad(currentRules, openPos, outcomes, MultiTimeframeScheduler.computeHarvestTimeframes(harvestSnap.config))
+            }.collect { (currentRules, openPos, outcomes, harvestTfs) ->
                 val uiStateSnapshot = _uiState.value
                 val updatedActiveTfs = MultiTimeframeScheduler.computeActiveTimeframes(
                     uiTimeframe = uiStateSnapshot.timeframe,
                     rules = currentRules,
                     openPositions = openPos,
-                    trackedOutcomes = outcomes
+                    trackedOutcomes = outcomes,
+                    harvestTimeframes = harvestTfs
                 )
                 if (updatedActiveTfs != uiStateSnapshot.activeScanTimeframes) {
                     _uiState.update { state ->
@@ -288,7 +325,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             uiTimeframe = state.timeframe,
                             rules = currentRules,
                             openPositions = openPos,
-                            trackedOutcomes = outcomes
+                            trackedOutcomes = outcomes,
+                            harvestTimeframes = harvestTfs
                         )
                         state.copy(activeScanTimeframes = nextActive)
                     }
@@ -305,6 +343,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
         }
     }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     private fun observeForegroundServiceState() {
         viewModelScope.launch {
@@ -515,6 +555,27 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private fun observeRateLimiter() {
         viewModelScope.launch {
             rateLimiter.telemetry.collect { telemetry ->
+                val prev = lastLoggedLimiterState
+                if (telemetry.state != prev) {
+                    lastLoggedLimiterState = telemetry.state
+                    if (telemetry.state != LimiterState.NORMAL && mlHarvestStore.getConfig().enabled) {
+                        val nowMs = System.currentTimeMillis()
+                        val utcDate = Instant.ofEpochMilli(nowMs).atOffset(ZoneOffset.UTC).toLocalDate().toString()
+                        val detail = "state=${telemetry.state.name}, usedWeight=${telemetry.usedWeight1m}, http=${telemetry.lastHttpCode ?: "-"}"
+                        viewModelScope.launch(Dispatchers.IO) {
+                            _mlHarvestStatus.value = mlHarvestStore.logMetaEvents(
+                                listOf(
+                                    MlHarvestMetaEvent(
+                                        tsMs = nowMs,
+                                        utcDate = utcDate,
+                                        eventType = MlHarvestMetaEventType.RATE_LIMIT_STATE,
+                                        detail = detail
+                                    )
+                                )
+                            )
+                        }
+                    }
+                }
                 val remainingSec = computePauseRemainingSec(telemetry)
                 _uiState.update { state ->
                     state.copy(
@@ -594,7 +655,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             uiTimeframe = canonicalTf,
             rules = ruleStore.rules.value,
             openPositions = paperBotEngine.openPositions.value,
-            trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
+            trackedOutcomes = ruleEventRecorder.trackedOutcomes.value,
+            harvestTimeframes = MultiTimeframeScheduler.computeHarvestTimeframes(mlHarvestStore.getConfig())
         )
 
         _uiState.update { state ->
@@ -1036,11 +1098,25 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     validSymbolSet = validSymbolSet,
                     presetSymbols = presetSymbols
                 )
+                val uiScanSet = scanQueue.toHashSet()
+                val mlConfig = mlHarvestStore.getConfig()
+                val harvestTfs = MultiTimeframeScheduler.computeHarvestTimeframes(mlConfig)
+                val needsBtcContext = mlConfig.enabled &&
+                    mlConfig.ensureBtcContext &&
+                    "BTCUSDT" in validSymbolSet &&
+                    "BTCUSDT" !in uiScanSet
+                val harvestBaseQueue = if (needsBtcContext) scanQueue + "BTCUSDT" else scanQueue
+
+                fun sourceReasonFor(sym: String): String = when {
+                    sym in validPinned -> "PINNED"
+                    sym in uiScanSet -> "PRESET:${preset.name}"
+                    else -> "BTC_CONTEXT"
+                }
 
                 _uiState.update {
                     it.copy(
                         availableSymbols = exchangeSymbols,
-                        scanProgressTotal = scanQueue.size
+                        scanProgressTotal = harvestBaseQueue.size
                     )
                 }
 
@@ -1049,7 +1125,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     uiTimeframe = tf,
                     rules = ruleStore.rules.value,
                     openPositions = paperBotEngine.openPositions.value,
-                    trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
+                    trackedOutcomes = ruleEventRecorder.trackedOutcomes.value,
+                    harvestTimeframes = harvestTfs
                 )
                 val dueBgTfs = activeTfs.filter { candidateTf ->
                     !candidateTf.equals(tf, ignoreCase = true) &&
@@ -1091,11 +1168,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 // 1) Primary UI timeframe scan
                 var completed = 0
                 val progressLock = Any()
+                val uiFailedSymbols = ConcurrentLinkedQueue<String>()
 
                 coroutineScope {
-                    val jobs = scanQueue.map { sym ->
+                    val jobs = harvestBaseQueue.map { sym ->
                         launch {
-                            rateLimiter.withSymbolSlot {
+                            val succeeded = rateLimiter.withSymbolSlot {
                                 val stagger = rateLimiter.interSymbolStaggerMs()
                                 if (stagger > 0L) delay(stagger)
 
@@ -1106,8 +1184,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                     ticker = ticker,
                                     isPinned = sym in _uiState.value.pinnedSymbols,
                                     cycleCache = cycleCache,
-                                    isUiTimeframe = true
+                                    isUiTimeframe = true,
+                                    isUiDisplaySymbol = sym in uiScanSet
                                 )
+                            }
+                            if (!succeeded) {
+                                uiFailedSymbols.add(sym)
                             }
                             synchronized(progressLock) {
                                 completed++
@@ -1125,13 +1207,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     jobs.forEach { it.join() }
                 }
 
-                val finalQueueSet = scanQueue.toHashSet()
+                val finalHarvestQueueSet = harvestBaseQueue.toHashSet()
                 rowCache.keys
-                    .filter { it.second.equals(tf, ignoreCase = true) && it.first !in finalQueueSet }
+                    .filter { it.second.equals(tf, ignoreCase = true) && it.first !in finalHarvestQueueSet }
                     .forEach { rowCache.remove(it) }
 
                 val completedAt = System.currentTimeMillis()
                 val finalRows = scanQueue.mapNotNull { rowCache[it to tf] }
+                val finalHarvestRows = harvestBaseQueue.mapNotNull { rowCache[it to tf] }
                 _uiState.update { state ->
                     val cadenceSec = state.cadence.seconds
                     recomputeDerivedLists(
@@ -1146,6 +1229,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
                 withContext(Dispatchers.IO) {
                     evaluateTelemetryRulesForBatch(finalRows, uiTimeframe = tf)
+                    if (mlConfig.enabled && tf.lowercase(Locale.US) in harvestTfs) {
+                        recordMlHarvestBatch(
+                            tf = tf,
+                            rows = finalHarvestRows,
+                            failedSymbols = uiFailedSymbols.toList(),
+                            sourceReasonFor = ::sourceReasonFor
+                        )
+                    }
                 }
 
                 // 2) Secondary due background timeframe scans (isolated state, shared REST cycleCache)
@@ -1154,18 +1245,19 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         break
                     }
                     val bgQueue = MultiTimeframeScheduler.buildTimeframeScanQueue(
-                        baseQueue = scanQueue,
+                        baseQueue = harvestBaseQueue,
                         timeframe = bgTf,
                         validSymbolSet = validSymbolSet,
                         openPositions = paperBotEngine.openPositions.value,
                         trackedOutcomes = ruleEventRecorder.trackedOutcomes.value
                     )
                     if (bgQueue.isEmpty()) continue
+                    val bgFailedSymbols = ConcurrentLinkedQueue<String>()
 
                     coroutineScope {
                         val bgJobs = bgQueue.map { sym ->
                             launch {
-                                rateLimiter.withSymbolSlot {
+                                val succeeded = rateLimiter.withSymbolSlot {
                                     val stagger = rateLimiter.interSymbolStaggerMs()
                                     if (stagger > 0L) delay(stagger)
 
@@ -1176,8 +1268,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                         ticker = ticker,
                                         isPinned = sym in _uiState.value.pinnedSymbols,
                                         cycleCache = cycleCache,
-                                        isUiTimeframe = false
+                                        isUiTimeframe = false,
+                                        isUiDisplaySymbol = sym in uiScanSet
                                     )
+                                }
+                                if (!succeeded) {
+                                    bgFailedSymbols.add(sym)
                                 }
                             }
                         }
@@ -1189,10 +1285,27 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         .filter { it.second.equals(bgTf, ignoreCase = true) && it.first !in bgQueueSet }
                         .forEach { rowCache.remove(it) }
 
-                    val bgRows = bgQueue.mapNotNull { rowCache[it to bgTf] }
+                    val bgHarvestRows = bgQueue.mapNotNull { rowCache[it to bgTf] }
+                    val bgRuleRows = if (needsBtcContext) {
+                        bgHarvestRows.filter {
+                            it.symbol != "BTCUSDT" ||
+                                it.symbol in uiScanSet ||
+                                (it.symbol to bgTf) in protectedKeys
+                        }
+                    } else {
+                        bgHarvestRows
+                    }
                     lastBgScanCompletedAtMs[bgTf] = System.currentTimeMillis()
                     withContext(Dispatchers.IO) {
-                        evaluateTelemetryRulesForBatch(bgRows, uiTimeframe = tf)
+                        evaluateTelemetryRulesForBatch(bgRuleRows, uiTimeframe = tf)
+                        if (mlConfig.enabled && bgTf.lowercase(Locale.US) in harvestTfs) {
+                            recordMlHarvestBatch(
+                                tf = bgTf,
+                                rows = bgHarvestRows,
+                                failedSymbols = bgFailedSymbols.toList(),
+                                sourceReasonFor = ::sourceReasonFor
+                            )
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1216,11 +1329,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         ticker: Ticker24hrResponse?,
         isPinned: Boolean,
         cycleCache: ScanCycleTelemetryCache,
-        isUiTimeframe: Boolean
-    ) {
+        isUiTimeframe: Boolean,
+        isUiDisplaySymbol: Boolean = true
+    ): Boolean {
         val bundle = runCatching {
             client.fetchSymbolTelemetry(symbol = symbol, timeframe = timeframe, cycleCache = cycleCache)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return false
         val nowMs = System.currentTimeMillis()
         val wsTick = latestWsTicks[symbol]
         val liveLastPrice = latestLastPrices[symbol]
@@ -1299,7 +1413,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
         val previousRow = rowCache[sessionKey]
         rowCache[sessionKey] = row
-        if (isUiTimeframe) {
+        if (isUiTimeframe && isUiDisplaySymbol) {
             val uiSnapshot = _uiState.value
             val alertEvent = if (previousRow == null && transition == null) {
                 alertTracker.markBaselineIfAlreadyClean(row)
@@ -1322,6 +1436,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+        return true
     }
 
 
@@ -1715,6 +1830,182 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             rows = rows,
             marketContextByTimeframe = marketContextByTf,
             forcePersist = anyRecorderMutation
+        )
+    }
+
+    fun setMlHarvestEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlHarvestStore.updateConfig { it.copy(enabled = enabled) }
+            val snap = if (enabled) mlHarvestStore.catchUpAndSealCompletedDays() else mlHarvestStore.statusSnapshot()
+            _mlHarvestStatus.value = snap
+        }
+    }
+
+    fun setMlHarvest5m(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlHarvestStore.updateConfig { it.copy(harvest5m = enabled) }
+            _mlHarvestStatus.value = mlHarvestStore.statusSnapshot()
+        }
+    }
+
+    fun setMlHarvest30m(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlHarvestStore.updateConfig { it.copy(harvest30m = enabled) }
+            _mlHarvestStatus.value = mlHarvestStore.statusSnapshot()
+        }
+    }
+
+    fun setMlHarvestEnsureBtcContext(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlHarvestStore.updateConfig { it.copy(ensureBtcContext = enabled) }
+            _mlHarvestStatus.value = mlHarvestStore.statusSnapshot()
+        }
+    }
+
+    fun sealMlHarvestPartialSnapshot(onComplete: (Result<MlHarvestArchiveInfo>) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = mlHarvestStore.sealPartialSnapshot()
+            _mlHarvestStatus.value = mlHarvestStore.statusSnapshot()
+            withContext(Dispatchers.Main) {
+                onComplete(result)
+            }
+        }
+    }
+
+    fun exportMlHarvestArchiveToStream(archiveFile: File, outputStream: OutputStream): Result<Int> =
+        runCatching {
+            var totalBytes = 0
+            FileInputStream(archiveFile).use { input ->
+                val buffer = ByteArray(16_384)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    outputStream.write(buffer, 0, read)
+                    totalBytes += read
+                }
+            }
+            outputStream.flush()
+            totalBytes
+        }
+
+    fun deleteMlHarvestArchive(archiveFile: File) {
+        viewModelScope.launch(Dispatchers.IO) {
+            mlHarvestStore.deleteArchive(archiveFile)
+            _mlHarvestStatus.value = mlHarvestStore.statusSnapshot()
+        }
+    }
+
+    private fun recordMlHarvestBatch(
+        tf: String,
+        rows: List<ScannerRowState>,
+        failedSymbols: List<String>,
+        sourceReasonFor: (String) -> String
+    ) {
+        val capturedAtMs = System.currentTimeMillis()
+        val utcDate = Instant.ofEpochMilli(capturedAtMs).atOffset(ZoneOffset.UTC).toLocalDate().toString()
+        val periodUsed = BinanceFuturesClient.futuresDataPeriodFor(tf)
+        val metaEvents = ArrayList<MlHarvestMetaEvent>()
+
+        for (failedSym in failedSymbols) {
+            metaEvents.add(
+                MlHarvestMetaEvent(
+                    tsMs = capturedAtMs,
+                    utcDate = utcDate,
+                    eventType = MlHarvestMetaEventType.SYMBOL_FAILURE,
+                    symbol = failedSym,
+                    tf = tf,
+                    detail = "fetchSymbolTelemetry failed"
+                )
+            )
+        }
+
+        val uiRows = rows.filter { sourceReasonFor(it.symbol) != "BTC_CONTEXT" }
+        val baseContext = TelemetryHistoryBuffer.computeMarketContextSnapshot(
+            timeframe = tf,
+            rows = if (uiRows.isNotEmpty()) uiRows else rows
+        )
+        val btcRow = rows.firstOrNull { it.symbol == "BTCUSDT" }
+        val marketContext: MarketContextSnapshot = if (btcRow != null && baseContext.btcLivePrice == null) {
+            baseContext.copy(
+                universeSize = uiRows.size,
+                btcLivePrice = btcRow.livePrice.takeIf { it > 0.0 },
+                btcConfirmedStage = btcRow.confirmedStage,
+                btcFlowRegime = btcRow.card7.activeRegime,
+                btcOiRegime = btcRow.card6.activeRegime,
+                btcChange24hPct = btcRow.priceChange24hPct.takeIf { it.isFinite() },
+                btcFundingRatePct = btcRow.card6.fundingRatePct.takeIf { it.isFinite() }
+            )
+        } else if (uiRows.isEmpty() && btcRow != null) {
+            baseContext.copy(universeSize = 0)
+        } else {
+            baseContext
+        }
+
+        val inputs = ArrayList<MlHarvestRowInput>(rows.size)
+        for (row in rows) {
+            val latestClosed = row.recentKlines.lastOrNull { it.closeTime <= capturedAtMs }
+            if (latestClosed == null) {
+                metaEvents.add(
+                    MlHarvestMetaEvent(
+                        tsMs = capturedAtMs,
+                        utcDate = utcDate,
+                        eventType = MlHarvestMetaEventType.OPEN_CANDLE_SKIPPED,
+                        symbol = row.symbol,
+                        tf = tf,
+                        detail = "no closed kline with closeTime <= capturedAtMs"
+                    )
+                )
+                continue
+            }
+            val latestClosedIsLastCandle = row.recentKlines.lastOrNull()?.closeTime == latestClosed.closeTime
+            val wsTick = latestWsTicks[row.symbol]
+            val wsAgeMs = wsTick?.let { (capturedAtMs - it.eventTimeMs).coerceAtLeast(0L) }
+            if (wsTick == null || (wsAgeMs != null && wsAgeMs > 60_000L)) {
+                metaEvents.add(
+                    MlHarvestMetaEvent(
+                        tsMs = capturedAtMs,
+                        utcDate = utcDate,
+                        eventType = MlHarvestMetaEventType.STALE_OR_MISSING_WS,
+                        symbol = row.symbol,
+                        tf = tf,
+                        detail = if (wsTick == null) "missing" else "ageMs=$wsAgeMs"
+                    )
+                )
+            }
+            val prem = sessions[row.symbol to tf]?.premiumIndex
+            val markPrice = wsTick?.markPrice?.takeIf { it > 0.0 }
+                ?: prem?.markPriceDouble?.takeIf { it > 0.0 }
+            val indexPrice = wsTick?.indexPrice?.takeIf { it > 0.0 }
+                ?: prem?.indexPriceDouble?.takeIf { it > 0.0 }
+            val lastFundingRate = wsTick?.lastFundingRate
+                ?: prem?.lastFundingRate?.toDoubleOrNull()?.takeIf { it.isFinite() }
+            val nextFundingTimeMs = wsTick?.nextFundingTimeMs
+                ?: prem?.nextFundingTime?.takeIf { it > 0L }
+            val hasFundingRate = lastFundingRate != null
+
+            inputs.add(
+                MlHarvestRowInput(
+                    row = row,
+                    closedCandle = latestClosed,
+                    latestClosedIsLastCandle = latestClosedIsLastCandle,
+                    futuresDataPeriodUsed = periodUsed,
+                    sourceUniverseReason = sourceReasonFor(row.symbol),
+                    capturedAtMs = capturedAtMs,
+                    hasWsTick = wsTick != null,
+                    wsTickAgeMs = wsAgeMs,
+                    markPrice = markPrice,
+                    indexPrice = indexPrice,
+                    lastFundingRate = lastFundingRate,
+                    nextFundingTimeMs = nextFundingTimeMs,
+                    hasFundingRate = hasFundingRate
+                )
+            )
+        }
+
+        _mlHarvestStatus.value = mlHarvestStore.recordBatch(
+            rows = inputs,
+            marketContext = marketContext,
+            metaEvents = metaEvents
         )
     }
 

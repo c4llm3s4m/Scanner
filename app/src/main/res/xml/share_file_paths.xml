@@ -3,4 +3,7 @@
     <cache-path
         name="shared_exports"
         path="exports/" />
+    <files-path
+        name="ml_harvest_archives"
+        path="ml_harvest/archives/" />
 </paths>

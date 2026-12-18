@@ -71,6 +71,7 @@ fun ScannerScreen(
     val paperEquityUsd by viewModel.paperEquityUsd.collectAsState()
     val paperAccountEpoch by viewModel.paperAccountEpoch.collectAsState()
     val paperBotLastSkipReason by viewModel.paperBotLastSkipReason.collectAsState()
+    val mlHarvestStatus by viewModel.mlHarvestStatus.collectAsState()
     val compilerStatus by viewModel.compilerStatus.collectAsState()
     val compiledDraftRule by viewModel.compiledDraftRule.collectAsState()
     val compilerError by viewModel.compilerError.collectAsState()
@@ -315,6 +316,7 @@ fun ScannerScreen(
             botMaxOpenPositionsPerRule = state.botMaxOpenPositionsPerRule,
             botDisableDca = state.botDisableDca,
             botLastSkipReason = paperBotLastSkipReason,
+            mlHarvestStatus = mlHarvestStatus,
             compilerStatus = compilerStatus,
             compiledDraftRule = compiledDraftRule,
             compilerError = compilerError,
@@ -334,6 +336,13 @@ fun ScannerScreen(
             onUpdateBotMaxConcurrentPositions = viewModel::setBotMaxConcurrentPositions,
             onUpdateBotMaxOpenPositionsPerRule = viewModel::setBotMaxOpenPositionsPerRule,
             onSetBotDisableDca = viewModel::setBotDisableDca,
+            onSetMlHarvestEnabled = viewModel::setMlHarvestEnabled,
+            onSetMlHarvest5m = viewModel::setMlHarvest5m,
+            onSetMlHarvest30m = viewModel::setMlHarvest30m,
+            onSetMlHarvestEnsureBtcContext = viewModel::setMlHarvestEnsureBtcContext,
+            onSealMlHarvestPartialSnapshot = viewModel::sealMlHarvestPartialSnapshot,
+            onExportMlHarvestArchiveToStream = viewModel::exportMlHarvestArchiveToStream,
+            onDeleteMlHarvestArchive = viewModel::deleteMlHarvestArchive,
             onCompilePrompt = viewModel::compileRuleFromPrompt,
             onConfirmCompiledRule = viewModel::confirmSaveCompiledRule,
             onDiscardCompiledRule = viewModel::discardCompiledRule,

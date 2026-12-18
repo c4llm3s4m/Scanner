@@ -89,6 +89,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.siam.perpradarscanner.data.ml.MlHarvestArchiveInfo
+import com.siam.perpradarscanner.data.ml.MlHarvestStatusSnapshot
 import com.siam.perpradarscanner.data.model.BearSubStage
 import com.siam.perpradarscanner.data.rule.AlertAction
 import com.siam.perpradarscanner.data.rule.BulkTrajectoryExportResult
@@ -142,13 +144,15 @@ import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 
 private enum class RuleHarvesterTab(val label: String) {
     RULES("Rules"),
     EVENTS("Events"),
     OUTCOMES("Outcomes"),
-    BOTS("Bots")
+    BOTS("Bots"),
+    ML_HARVEST("ML Harvest")
 }
 
 private enum class OutcomeStatusFilter(val label: String) {
@@ -174,6 +178,7 @@ fun RuleHarvesterSheet(
     botMaxOpenPositionsPerRule: Int = PaperBotEngine.DEFAULT_MAX_POSITIONS_PER_RULE,
     botDisableDca: Boolean = PaperBotEngine.DEFAULT_DISABLE_DCA,
     botLastSkipReason: String? = null,
+    mlHarvestStatus: MlHarvestStatusSnapshot = MlHarvestStatusSnapshot(),
     compilerStatus: RuleCompilerStatus,
     compiledDraftRule: RuleCompileResult.Success?,
     compilerError: String?,
@@ -202,6 +207,28 @@ fun RuleHarvesterSheet(
     onUpdateBotMaxConcurrentPositions: (Int) -> Unit = {},
     onUpdateBotMaxOpenPositionsPerRule: (Int) -> Unit = {},
     onSetBotDisableDca: (Boolean) -> Unit = {},
+    onSetMlHarvestEnabled: (Boolean) -> Unit = {},
+    onSetMlHarvest5m: (Boolean) -> Unit = {},
+    onSetMlHarvest30m: (Boolean) -> Unit = {},
+    onSetMlHarvestEnsureBtcContext: (Boolean) -> Unit = {},
+    onSealMlHarvestPartialSnapshot: ((Result<MlHarvestArchiveInfo>) -> Unit) -> Unit = {},
+    onExportMlHarvestArchiveToStream: (File, OutputStream) -> Result<Int> = { file, stream ->
+        runCatching {
+            var total = 0
+            file.inputStream().use { input ->
+                val buf = ByteArray(16_384)
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    stream.write(buf, 0, read)
+                    total += read
+                }
+            }
+            stream.flush()
+            total
+        }
+    },
+    onDeleteMlHarvestArchive: (File) -> Unit = {},
     onCompilePrompt: (String) -> Unit,
     onConfirmCompiledRule: () -> Unit,
     onDiscardCompiledRule: () -> Unit,
@@ -268,6 +295,11 @@ fun RuleHarvesterSheet(
                         SheetSummaryPill(
                             text = "BOTS ${openPositions.size} OPEN",
                             accent = if (openPositions.isNotEmpty()) EmeraldBull else GrayText
+                        )
+                        val mlTodayTotal = mlHarvestStatus.state.totalRowsTodayByTf.values.sum()
+                        SheetSummaryPill(
+                            text = if (mlHarvestStatus.config.enabled) "ML $mlTodayTotal" else "ML OFF",
+                            accent = if (mlHarvestStatus.config.enabled) GreenPositive else GrayText
                         )
                         val bgTfs = activeScanTimeframes.filterNot {
                             it.equals(activeScanTimeframe, ignoreCase = true)
@@ -431,6 +463,18 @@ fun RuleHarvesterSheet(
                     onUpdateMaxConcurrentPositions = onUpdateBotMaxConcurrentPositions,
                     onUpdateMaxOpenPositionsPerRule = onUpdateBotMaxOpenPositionsPerRule,
                     onSetDisableDca = onSetBotDisableDca,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+
+                RuleHarvesterTab.ML_HARVEST -> MlHarvestTabContent(
+                    status = mlHarvestStatus,
+                    onSetEnabled = onSetMlHarvestEnabled,
+                    onSetHarvest5m = onSetMlHarvest5m,
+                    onSetHarvest30m = onSetMlHarvest30m,
+                    onSetEnsureBtcContext = onSetMlHarvestEnsureBtcContext,
+                    onSealPartialSnapshot = onSealMlHarvestPartialSnapshot,
+                    onExportArchiveToStream = onExportMlHarvestArchiveToStream,
+                    onDeleteArchive = onDeleteMlHarvestArchive,
                     modifier = Modifier.weight(1f, fill = false)
                 )
             }
@@ -3511,3 +3555,556 @@ private fun shareTextPayloadAsFile(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MlHarvestTabContent(
+    status: MlHarvestStatusSnapshot,
+    onSetEnabled: (Boolean) -> Unit,
+    onSetHarvest5m: (Boolean) -> Unit,
+    onSetHarvest30m: (Boolean) -> Unit,
+    onSetEnsureBtcContext: (Boolean) -> Unit,
+    onSealPartialSnapshot: ((Result<MlHarvestArchiveInfo>) -> Unit) -> Unit,
+    onExportArchiveToStream: (File, OutputStream) -> Result<Int>,
+    onDeleteArchive: (File) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    var isSealing by remember { mutableStateOf(false) }
+    var isExporting by remember { mutableStateOf(false) }
+    var pendingExportArchive by remember { mutableStateOf<MlHarvestArchiveInfo?>(null) }
+    var pendingDeleteArchive by remember { mutableStateOf<MlHarvestArchiveInfo?>(null) }
+
+    val saveZipLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val archive = pendingExportArchive
+        pendingExportArchive = null
+        if (uri == null || archive == null) return@rememberLauncherForActivityResult
+        isExporting = true
+        coroutineScope.launch(Dispatchers.IO) {
+            val exportRes = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { stream ->
+                    onExportArchiveToStream(archive.file, stream).getOrThrow()
+                } ?: error("Unable to open selected ZIP destination.")
+            }
+            withContext(Dispatchers.Main) {
+                isExporting = false
+                exportRes.onSuccess { bytes ->
+                    Toast.makeText(
+                        context,
+                        "Saved ${archive.fileName} (${formatBytesMb(bytes.toLong())})",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        "ZIP export failed: ${err.message ?: "I/O error"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
+
+    val cfg = status.config
+    val st = status.state
+    val totalTodayRows = st.totalRowsTodayByTf.values.sum()
+    val rowsByTfText = if (st.totalRowsTodayByTf.isEmpty()) {
+        "0"
+    } else {
+        st.totalRowsTodayByTf.entries
+            .sortedBy { it.key }
+            .joinToString(" • ") { "${it.key}:${it.value}" }
+    }
+    val totalArchivesBytes = status.archives.sumOf { it.sizeBytes }
+    val lastCaptureText = st.lastCaptureAtMs?.let { ts ->
+        val fmt = SimpleDateFormat("HH:mm:ss 'UTC'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val lagSec = ((System.currentTimeMillis() - ts).coerceAtLeast(0L)) / 1000L
+        "${fmt.format(Date(ts))} (${lagSec}s ago)"
+    } ?: "--"
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Surface(
+            color = CardBackground,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, ElevatedBorder),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "CLOSED-BAR ML HARVEST",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = LightText,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Unconditional UTC daily spool & verified zip archives",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = GrayText
+                        )
+                    }
+                    Switch(
+                        checked = cfg.enabled,
+                        onCheckedChange = onSetEnabled,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = LightText,
+                            checkedTrackColor = GreenPositive,
+                            uncheckedThumbColor = GrayText,
+                            uncheckedTrackColor = DebugPanelBg
+                        )
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    MlHarvestToggleChip(
+                        label = "5m Bars",
+                        selected = cfg.harvest5m,
+                        accent = EmeraldBull,
+                        onClick = { onSetHarvest5m(!cfg.harvest5m) }
+                    )
+                    MlHarvestToggleChip(
+                        label = "30m Bars",
+                        selected = cfg.harvest30m,
+                        accent = CyanAbsorption,
+                        onClick = { onSetHarvest30m(!cfg.harvest30m) }
+                    )
+                    MlHarvestToggleChip(
+                        label = "Ensure BTC Context",
+                        selected = cfg.ensureBtcContext,
+                        accent = AccentBlue,
+                        onClick = { onSetEnsureBtcContext(!cfg.ensureBtcContext) }
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutcomeStatItem(
+                        label = "UTC DATE",
+                        value = st.activeUtcDate.ifBlank { "--" },
+                        valueColor = LightText
+                    )
+                    OutcomeStatItem(
+                        label = "ROWS TODAY",
+                        value = "$totalTodayRows ($rowsByTfText)",
+                        valueColor = if (totalTodayRows > 0) GreenPositive else GrayText
+                    )
+                    OutcomeStatItem(
+                        label = "FAIL / RL",
+                        value = "${st.totalFailuresToday} / ${st.totalRateLimitEventsToday}",
+                        valueColor = if (st.totalFailuresToday > 0 || st.totalRateLimitEventsToday > 0) {
+                            AmberWarning
+                        } else {
+                            GrayText
+                        }
+                    )
+                    OutcomeStatItem(
+                        label = "LAST CAPTURE",
+                        value = lastCaptureText,
+                        valueColor = AccentBlue
+                    )
+                    OutcomeStatItem(
+                        label = "SPOOL",
+                        value = formatBytesMb(status.activeSpoolSizeBytes),
+                        valueColor = CyanAbsorption
+                    )
+                    OutcomeStatItem(
+                        label = "ARCHIVES",
+                        value = "${status.archives.size} (${formatBytesMb(totalArchivesBytes)})",
+                        valueColor = EmeraldBull
+                    )
+                }
+
+                if (!st.lastError.isNullOrBlank()) {
+                    Text(
+                        text = "Last warning: ${st.lastError}",
+                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        color = CoralNegative
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (!isSealing) {
+                                isSealing = true
+                                onSealPartialSnapshot { result ->
+                                    isSealing = false
+                                    result.onSuccess { info ->
+                                        Toast.makeText(
+                                            context,
+                                            "Sealed ${info.fileName} (${info.totalRows ?: 0} rows)",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            err.message ?: "Unable to seal partial snapshot",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            }
+                        },
+                        enabled = !isSealing,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, GoldNeutral.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = GoldNeutral
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        if (isSealing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.8.dp,
+                                color = GoldNeutral
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                        }
+                        Text(
+                            text = if (isSealing) "Sealing..." else "Seal Partial Snapshot Zip",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    val latestArchive = status.archives.firstOrNull()
+                    OutlinedButton(
+                        onClick = {
+                            if (latestArchive != null && !isExporting) {
+                                pendingExportArchive = latestArchive
+                                saveZipLauncher.launch(latestArchive.fileName)
+                            }
+                        },
+                        enabled = latestArchive != null && !isExporting,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, EmeraldBull.copy(alpha = 0.7f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = DebugPanelBg,
+                            contentColor = EmeraldBull
+                        ),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(30.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "Export Latest Zip",
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isExporting) "Exporting..." else "Export Latest Zip (SAF)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+
+        if (status.archives.isEmpty()) {
+            Surface(
+                color = CardBackground,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, ElevatedBorder),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "No sealed or partial zip archives yet. Completed UTC days auto-seal on rollover, or use Seal Partial Snapshot Zip.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = GrayText,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 8.dp)
+            ) {
+                items(
+                    items = status.archives,
+                    key = { it.fileName }
+                ) { archive ->
+                    Surface(
+                        color = CardBackground,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, ElevatedBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = archive.fileName,
+                                    style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                                    color = LightText,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                SheetSummaryPill(
+                                    text = if (archive.isPartialSnapshot) "PARTIAL" else "SEALED",
+                                    accent = if (archive.isPartialSnapshot) GoldNeutral else GreenPositive
+                                )
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "UTC ${archive.utcDate.ifBlank { "--" }}",
+                                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                    color = GrayText
+                                )
+                                Text(
+                                    text = formatBytesMb(archive.sizeBytes),
+                                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                    color = CyanAbsorption
+                                )
+                                val rowBreakdown = if (archive.rowCountsByTf.isEmpty()) {
+                                    "${archive.totalRows ?: 0} rows"
+                                } else {
+                                    archive.rowCountsByTf.entries
+                                        .sortedBy { it.key }
+                                        .joinToString(" • ") { "${it.key}:${it.value}" }
+                                }
+                                Text(
+                                    text = rowBreakdown,
+                                    style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                    color = LightText
+                                )
+                                if (archive.distinctSymbols != null) {
+                                    Text(
+                                        text = "${archive.distinctSymbols} sym",
+                                        style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                        color = GrayText
+                                    )
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                itemVerticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!isExporting) {
+                                            pendingExportArchive = archive
+                                            saveZipLauncher.launch(archive.fileName)
+                                        }
+                                    },
+                                    enabled = !isExporting,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, EmeraldBull.copy(alpha = 0.6f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = DebugPanelBg,
+                                        contentColor = EmeraldBull
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Download,
+                                        contentDescription = "Export Zip",
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Export",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            val uri = FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                archive.file
+                                            )
+                                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "application/zip"
+                                                putExtra(Intent.EXTRA_SUBJECT, "PerpRadar ML Harvest ${archive.fileName}")
+                                                putExtra(Intent.EXTRA_STREAM, uri)
+                                                clipData = ClipData.newRawUri(archive.fileName, uri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(sendIntent, "Share ML Archive Zip"))
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                "Unable to share zip: ${err.message ?: "Error"}",
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.6f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = DebugPanelBg,
+                                        contentColor = CyanAbsorption
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Share,
+                                        contentDescription = "Share Zip",
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Share",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { pendingDeleteArchive = archive },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, CoralNegative.copy(alpha = 0.55f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = DebugPanelBg,
+                                        contentColor = CoralNegative
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 3.dp),
+                                    modifier = Modifier.height(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteOutline,
+                                        contentDescription = "Delete Zip",
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = "Delete",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingDeleteArchive?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteArchive = null },
+            containerColor = CardBackground,
+            titleContentColor = LightText,
+            textContentColor = GrayText,
+            title = {
+                Text(
+                    text = "Delete Archive?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = "Delete ${target.fileName}? This cannot be undone.",
+                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle)
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteArchive(target.file)
+                        pendingDeleteArchive = null
+                    }
+                ) {
+                    Text(text = "Delete", color = CoralNegative, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteArchive = null }) {
+                    Text(text = "Cancel", color = GrayText)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun MlHarvestToggleChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (selected) accent.copy(alpha = 0.16f) else DebugPanelBg,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, if (selected) accent else ElevatedBorder),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+            color = if (selected) accent else GrayText,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
+    }
+}
+
+private fun formatBytesMb(bytes: Long): String =
+    when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> "%.1f KB".format(Locale.US, bytes / 1024.0)
+        else -> "%.2f MB".format(Locale.US, bytes / (1024.0 * 1024.0))
+    }
