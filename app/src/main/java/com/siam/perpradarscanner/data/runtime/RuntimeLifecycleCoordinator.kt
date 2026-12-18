@@ -155,8 +155,6 @@ class RuntimeLifecycleCoordinator(
         val next = cur.copy(
             pausedBySystemTimeout = false,
             timeoutAtMs = null,
-            dataSyncElapsedMsToday = 0L,
-            dataSyncSessionStartMs = if (cur.serviceRunning) nowMs else null,
             quotaDateUtc = todayUtc
         )
         _state.value = next
@@ -166,6 +164,22 @@ class RuntimeLifecycleCoordinator(
             shouldResumeServiceOnForeground = shouldResume
         )
     }
+
+    fun checkpointActiveServiceElapsed(nowMs: Long = System.currentTimeMillis()): RuntimeLifecycleState =
+        synchronized(lock) {
+            val cur = _state.value
+            if (!cur.serviceRunning || cur.dataSyncSessionStartMs == null) {
+                val rolled = rollQuotaDateIfNeededLocked(cur, nowMs)
+                _state.value = rolled
+                return@synchronized rolled
+            }
+            val settled = settleSessionElapsedLocked(cur, nowMs)
+            val next = settled.copy(
+                dataSyncSessionStartMs = maxOf(settled.dataSyncSessionStartMs ?: nowMs, nowMs)
+            )
+            _state.value = next
+            next
+        }
 
     fun onBgScanToggled(enabled: Boolean, nowMs: Long = System.currentTimeMillis()): LifecycleTransition =
         synchronized(lock) {

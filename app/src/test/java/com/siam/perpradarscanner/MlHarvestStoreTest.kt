@@ -1,5 +1,6 @@
 package com.siam.perpradarscanner
 
+import com.siam.perpradarscanner.data.engine.TelemetryDerivedMetrics
 import com.siam.perpradarscanner.data.ml.MlHarvestColumnTiming
 import com.siam.perpradarscanner.data.ml.MlHarvestConfig
 import com.siam.perpradarscanner.data.ml.MlHarvestCsvSchema
@@ -568,5 +569,170 @@ class MlHarvestStoreTest {
             assertEquals(2, z1Lines.size)
             assertEquals(2, z2Lines.size)
         }
+    }
+
+    @Test
+    fun perSymbolCapturedAtMs_preventsPreCloseFormingBarCommit_andMatchesClosedEffort() {
+        val storeDir = tempFolder.newFolder("per_symbol_skew_test")
+        val t0 = Instant.parse("2026-12-18T18:40:00Z").toEpochMilli()
+        val bar1 = candle(openTime = t0, closeTime = t0 + 299_999L, close = 100.0) // vol = 1000.0
+        val prevClosed = KlineCandle(
+            openTime = t0 + 300_000L,
+            open = 100.0,
+            high = 103.0,
+            low = 99.5,
+            close = 102.0,
+            volume = 2500.0,
+            closeTime = t0 + 599_999L, // 18:44:59.999Z
+            quoteVolume = 250_000.0,
+            trades = 400L,
+            takerBuyBaseVolume = 1500.0,
+            takerBuyQuoteVolume = 150_000.0
+        )
+        val incompleteAtFetch = KlineCandle(
+            openTime = t0 + 600_000L,
+            open = 102.0,
+            high = 104.0,
+            low = 101.0,
+            close = 103.5,
+            volume = 9000.0,
+            closeTime = t0 + 899_999L, // 18:49:59.999Z
+            quoteVolume = 900_000.0,
+            trades = 900L,
+            takerBuyBaseVolume = 6000.0,
+            takerBuyQuoteVolume = 600_000.0
+        )
+        val klines = listOf(bar1, prevClosed, incompleteAtFetch)
+
+        // Symbol was fetched 3s BEFORE 18:49:59.999Z, while batch finished 9s AFTER
+        val symbolFetchMs = incompleteAtFetch.closeTime - 3_000L
+        val batchEndMs = incompleteAtFetch.closeTime + 9_000L
+        val wsEventMs = symbolFetchMs - 400L
+
+        val closedEffort = TelemetryDerivedMetrics.closedEffortRatio(
+            klines = klines,
+            capturedAtMs = symbolFetchMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
+        assertEquals(2.5, closedEffort!!, 1e-9) // 2500 / 1000 from prevClosed, NOT 9000
+
+        val row = sampleRow(
+            symbol = "ACEUSDT",
+            timeframe = "5m",
+            effortVsResult = "HIGH EFFORT / EXPANSIVE RESULT",
+            klines = klines
+        ).copy(
+            closedEffortRatio = closedEffort,
+            symbolCapturedAtMs = symbolFetchMs
+        )
+
+        val built = MlHarvestStore.buildRowInput(
+            row = row,
+            batchCapturedAtMs = batchEndMs,
+            futuresDataPeriodUsed = "5m",
+            sourceUniverseReason = "PRESET:TOP_GAINERS_24H",
+            hasWsTick = true,
+            wsEventTimeMs = wsEventMs,
+            markPrice = 103.5,
+            indexPrice = 103.4,
+            lastFundingRate = 0.0001,
+            nextFundingTimeMs = null
+        )
+        assertNotNull(built)
+        val input = built!!
+        assertEquals(prevClosed.closeTime, input.closedCandle.closeTime)
+        assertEquals(symbolFetchMs, input.capturedAtMs)
+        assertFalse(input.latestClosedIsLastCandle)
+        assertEquals(400L, input.wsTickAgeMs)
+
+        val store = MlHarvestStore(storeDir, clockMs = { batchEndMs })
+        val snap1 = store.recordBatch(listOf(input), marketContext = null)
+        assertEquals(1, snap1.state.totalRowsTodayByTf["5m"])
+        assertEquals(prevClosed.closeTime, snap1.state.lastBarCloseMsByKey["ACEUSDT|5m"])
+
+        // On the next scan well after 18:49:59.999Z, the newly closed 18:49:59.999Z bar IS captured
+        val nextFetchMs = incompleteAtFetch.closeTime + 25_000L
+        val nextClosedEffort = TelemetryDerivedMetrics.closedEffortRatio(
+            klines = klines,
+            capturedAtMs = nextFetchMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
+        val row2 = row.copy(
+            closedEffortRatio = nextClosedEffort,
+            symbolCapturedAtMs = nextFetchMs
+        )
+        val input2 = MlHarvestStore.buildRowInput(
+            row = row2,
+            batchCapturedAtMs = nextFetchMs + 2_000L,
+            futuresDataPeriodUsed = "5m",
+            sourceUniverseReason = "PRESET:TOP_GAINERS_24H",
+            hasWsTick = true,
+            wsEventTimeMs = nextFetchMs - 300L,
+            markPrice = 103.5,
+            indexPrice = 103.4,
+            lastFundingRate = 0.0001,
+            nextFundingTimeMs = null
+        )!!
+        assertEquals(incompleteAtFetch.closeTime, input2.closedCandle.closeTime)
+        assertTrue(input2.latestClosedIsLastCandle)
+        val snap2 = store.recordBatch(listOf(input2), marketContext = null)
+        assertEquals(2, snap2.state.totalRowsTodayByTf["5m"])
+        assertEquals(incompleteAtFetch.closeTime, snap2.state.lastBarCloseMsByKey["ACEUSDT|5m"])
+    }
+
+    @Test
+    fun closeSettleMargin_andLegacyZeroSymbolTimestampFallback_behaveSafely() {
+        val storeDir = tempFolder.newFolder("settle_margin_test")
+        val t0 = Instant.parse("2026-12-18T19:00:00Z").toEpochMilli()
+        val bar1 = candle(openTime = t0, closeTime = t0 + 299_999L)
+        val bar2 = candle(openTime = t0 + 300_000L, closeTime = t0 + 599_999L)
+        val klines = listOf(bar1, bar2)
+
+        // Fetched only 1_000ms after bar2.closeTime (< CLOSE_SETTLE_MARGIN_MS = 2_000ms) -> selects bar1
+        val barelyAfterCloseMs = bar2.closeTime + 1_000L
+        val rowNearBoundary = sampleRow(symbol = "XRPUSDT", klines = klines).copy(
+            symbolCapturedAtMs = barelyAfterCloseMs
+        )
+        val inputNear = MlHarvestStore.buildRowInput(
+            row = rowNearBoundary,
+            batchCapturedAtMs = bar2.closeTime + 10_000L,
+            futuresDataPeriodUsed = "5m",
+            sourceUniverseReason = "PINNED",
+            hasWsTick = false,
+            wsEventTimeMs = null,
+            markPrice = null,
+            indexPrice = null,
+            lastFundingRate = null,
+            nextFundingTimeMs = null
+        )!!
+        assertEquals(bar1.closeTime, inputNear.closedCandle.closeTime)
+
+        // Legacy fixture with symbolCapturedAtMs = 0L falls back to batchCapturedAtMs
+        val legacyRow = sampleRow(symbol = "DOGEUSDT", klines = klines).copy(symbolCapturedAtMs = 0L)
+        val batchMs = bar2.closeTime + 10_000L
+        val inputLegacy = MlHarvestStore.buildRowInput(
+            row = legacyRow,
+            batchCapturedAtMs = batchMs,
+            futuresDataPeriodUsed = "5m",
+            sourceUniverseReason = "PINNED",
+            hasWsTick = false,
+            wsEventTimeMs = null,
+            markPrice = null,
+            indexPrice = null,
+            lastFundingRate = null,
+            nextFundingTimeMs = null
+        )!!
+        assertEquals(batchMs, inputLegacy.capturedAtMs)
+        assertEquals(bar2.closeTime, inputLegacy.closedCandle.closeTime)
+
+        // Direct recordBatch guard also skips an unsettled candle inside the 2s settle margin
+        val store = MlHarvestStore(storeDir, clockMs = { barelyAfterCloseMs })
+        val unsettledDirect = rowInput(
+            row = sampleRow(symbol = "SOLUSDT", klines = listOf(bar2)).copy(symbolCapturedAtMs = barelyAfterCloseMs),
+            closedCandle = bar2,
+            capturedAtMs = barelyAfterCloseMs
+        )
+        val snap = store.recordBatch(listOf(unsettledDirect), marketContext = null)
+        assertTrue(snap.state.totalRowsTodayByTf.isEmpty())
     }
 }

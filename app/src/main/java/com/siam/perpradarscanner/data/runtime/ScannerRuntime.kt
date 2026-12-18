@@ -424,7 +424,10 @@ class ScannerRuntime(private val application: Application) {
     }
 
     private fun refreshRunningServiceNotification() {
-        val lifecycle = lifecycleCoordinator.currentState
+        val nowMs = System.currentTimeMillis()
+        val lifecycle = lifecycleCoordinator.checkpointActiveServiceElapsed(nowMs)
+        prefs.setDataSyncElapsedMsToday(lifecycle.dataSyncElapsedMsToday)
+        prefs.setDataSyncQuotaDateUtc(lifecycle.quotaDateUtc)
         if (lifecycle.serviceRunning && lifecycle.bgScanEnabled) {
             val latest = _runtimeState.value
             val mlRows = _mlHarvestStatus.value.state.totalRowsTodayByTf.values.sum()
@@ -435,7 +438,7 @@ class ScannerRuntime(private val application: Application) {
                 activeTimeframes = latest.activeScanTimeframes,
                 mlHarvestEnabled = _mlHarvestStatus.value.config.enabled,
                 mlRowsToday = mlRows,
-                approxDataSyncElapsedMs = lifecycle.approxDataSyncElapsedMs(System.currentTimeMillis())
+                approxDataSyncElapsedMs = lifecycle.approxDataSyncElapsedMs(nowMs)
             )
         }
     }
@@ -1353,7 +1356,8 @@ class ScannerRuntime(private val application: Application) {
         )
         val closedEffortVal = TelemetryDerivedMetrics.closedEffortRatio(
             klines = session.klines,
-            capturedAtMs = nowMs
+            capturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
         )
         val oiStreak = oiDeltaStreakTracker.updateAndGet(
             symbol = symbol,
@@ -1364,7 +1368,8 @@ class ScannerRuntime(private val application: Application) {
             barElapsedRatio = barElapsed,
             effortPace = effortPaceVal,
             closedEffortRatio = closedEffortVal,
-            oiDeltaStreakScans = oiStreak
+            oiDeltaStreakScans = oiStreak,
+            symbolCapturedAtMs = nowMs
         )
 
         val previousRow = rowCache[sessionKey]
@@ -1749,27 +1754,13 @@ class ScannerRuntime(private val application: Application) {
 
         val inputs = ArrayList<MlHarvestRowInput>(rows.size)
         for (row in rows) {
-            val latestClosed = row.recentKlines.lastOrNull { it.closeTime <= capturedAtMs }
-            if (latestClosed == null) {
-                metaEvents.add(
-                    MlHarvestMetaEvent(
-                        tsMs = capturedAtMs,
-                        utcDate = utcDate,
-                        eventType = MlHarvestMetaEventType.OPEN_CANDLE_SKIPPED,
-                        symbol = row.symbol,
-                        tf = tf,
-                        detail = "no closed kline with closeTime <= capturedAtMs"
-                    )
-                )
-                continue
-            }
-            val latestClosedIsLastCandle = row.recentKlines.lastOrNull()?.closeTime == latestClosed.closeTime
+            val effectiveCapturedAtMs = MlHarvestStore.effectiveCapturedAtMs(row, capturedAtMs)
             val wsTick = latestWsTicks[row.symbol]
-            val wsAgeMs = wsTick?.let { (capturedAtMs - it.eventTimeMs).coerceAtLeast(0L) }
+            val wsAgeMs = wsTick?.let { (effectiveCapturedAtMs - it.eventTimeMs).coerceAtLeast(0L) }
             if (wsTick == null || (wsAgeMs != null && wsAgeMs > 60_000L)) {
                 metaEvents.add(
                     MlHarvestMetaEvent(
-                        tsMs = capturedAtMs,
+                        tsMs = effectiveCapturedAtMs,
                         utcDate = utcDate,
                         eventType = MlHarvestMetaEventType.STALE_OR_MISSING_WS,
                         symbol = row.symbol,
@@ -1787,25 +1778,33 @@ class ScannerRuntime(private val application: Application) {
                 ?: prem?.lastFundingRate?.toDoubleOrNull()?.takeIf { it.isFinite() }
             val nextFundingTimeMs = wsTick?.nextFundingTimeMs
                 ?: prem?.nextFundingTime?.takeIf { it > 0L }
-            val hasFundingRate = lastFundingRate != null
 
-            inputs.add(
-                MlHarvestRowInput(
-                    row = row,
-                    closedCandle = latestClosed,
-                    latestClosedIsLastCandle = latestClosedIsLastCandle,
-                    futuresDataPeriodUsed = periodUsed,
-                    sourceUniverseReason = sourceReasonFor(row.symbol),
-                    capturedAtMs = capturedAtMs,
-                    hasWsTick = wsTick != null,
-                    wsTickAgeMs = wsAgeMs,
-                    markPrice = markPrice,
-                    indexPrice = indexPrice,
-                    lastFundingRate = lastFundingRate,
-                    nextFundingTimeMs = nextFundingTimeMs,
-                    hasFundingRate = hasFundingRate
-                )
+            val rowInput = MlHarvestStore.buildRowInput(
+                row = row,
+                batchCapturedAtMs = capturedAtMs,
+                futuresDataPeriodUsed = periodUsed,
+                sourceUniverseReason = sourceReasonFor(row.symbol),
+                hasWsTick = wsTick != null,
+                wsEventTimeMs = wsTick?.eventTimeMs,
+                markPrice = markPrice,
+                indexPrice = indexPrice,
+                lastFundingRate = lastFundingRate,
+                nextFundingTimeMs = nextFundingTimeMs
             )
+            if (rowInput == null) {
+                metaEvents.add(
+                    MlHarvestMetaEvent(
+                        tsMs = effectiveCapturedAtMs,
+                        utcDate = utcDate,
+                        eventType = MlHarvestMetaEventType.OPEN_CANDLE_SKIPPED,
+                        symbol = row.symbol,
+                        tf = tf,
+                        detail = "no closed kline with closeTime <= effectiveCapturedAtMs(${effectiveCapturedAtMs}) - ${MlHarvestStore.CLOSE_SETTLE_MARGIN_MS}"
+                    )
+                )
+                continue
+            }
+            inputs.add(rowInput)
         }
 
         _mlHarvestStatus.value = mlHarvestStore.recordBatch(

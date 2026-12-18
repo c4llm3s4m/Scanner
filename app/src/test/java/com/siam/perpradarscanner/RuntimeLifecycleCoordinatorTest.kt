@@ -175,4 +175,48 @@ class RuntimeLifecycleCoordinatorTest {
         assertEquals(75 * 60_000L, stopped2.state.dataSyncElapsedMsToday)
         assertEquals(75 * 60_000L, stopped2.state.approxDataSyncElapsedMs(t0 + 90 * 60_000L))
     }
+
+    @Test
+    fun appForegrounded_sameUtcDay_preservesActiveSessionAndAccumulatedElapsed() {
+        val t0 = Instant.parse("2026-12-18T10:00:00Z").toEpochMilli()
+        val coordinator = RuntimeLifecycleCoordinator(
+            RuntimeLifecycleState(bgScanEnabled = true, quotaDateUtc = "2026-12-18")
+        )
+
+        // While service is actively running, foregrounding Activity must NOT reset sessionStart or elapsedToday
+        coordinator.onServiceStarted(t0)
+        val fgWhileRunning = coordinator.onAppForegrounded(t0 + 25 * 60_000L)
+        assertFalse(fgWhileRunning.shouldResumeServiceOnForeground)
+        assertEquals(t0, fgWhileRunning.state.dataSyncSessionStartMs)
+        assertEquals(25 * 60_000L, fgWhileRunning.state.approxDataSyncElapsedMs(t0 + 25 * 60_000L))
+
+        // After stopping on the same UTC day, reopening the app preserves today's accumulated runtime
+        coordinator.onServiceStopped(t0 + 40 * 60_000L)
+        val fgAfterStop = coordinator.onAppForegrounded(t0 + 45 * 60_000L)
+        assertTrue(fgAfterStop.shouldResumeServiceOnForeground)
+        assertEquals(40 * 60_000L, fgAfterStop.state.dataSyncElapsedMsToday)
+        assertEquals(40 * 60_000L, fgAfterStop.state.approxDataSyncElapsedMs(t0 + 45 * 60_000L))
+    }
+
+    @Test
+    fun checkpointActiveServiceElapsed_persistsWithoutDoubleCounting_andRollsUtcMidnight() {
+        val preMidnight = Instant.parse("2026-12-18T23:55:00Z").toEpochMilli()
+        val coordinator = RuntimeLifecycleCoordinator(
+            RuntimeLifecycleState(bgScanEnabled = true, quotaDateUtc = "2026-12-18")
+        )
+
+        coordinator.onServiceStarted(preMidnight)
+        val cp1 = coordinator.checkpointActiveServiceElapsed(preMidnight + 120_000L)
+        assertEquals(120_000L, cp1.dataSyncElapsedMsToday)
+        assertEquals(preMidnight + 120_000L, cp1.dataSyncSessionStartMs)
+        assertEquals(150_000L, cp1.approxDataSyncElapsedMs(preMidnight + 150_000L))
+
+        // Cross UTC midnight -> only post-midnight portion remains in dataSyncElapsedMsToday
+        val afterMidnight = Instant.parse("2026-12-19T00:02:00Z").toEpochMilli()
+        val cp2 = coordinator.checkpointActiveServiceElapsed(afterMidnight)
+        assertEquals("2026-12-19", cp2.quotaDateUtc)
+        assertEquals(120_000L, cp2.dataSyncElapsedMsToday)
+        assertEquals(afterMidnight, cp2.dataSyncSessionStartMs)
+        assertEquals(180_000L, cp2.approxDataSyncElapsedMs(afterMidnight + 60_000L))
+    }
 }

@@ -130,7 +130,8 @@ data class ScannerRowState(
     val barElapsedRatio: Double? = null,
     val effortPace: Double? = null,
     val closedEffortRatio: Double? = null,
-    val oiDeltaStreakScans: Int = 0
+    val oiDeltaStreakScans: Int = 0,
+    val symbolCapturedAtMs: Long = 0L
 )
 
 enum class LimiterState {

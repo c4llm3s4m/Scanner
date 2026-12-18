@@ -1,5 +1,7 @@
 package com.siam.perpradarscanner.data.ml
 
+import com.siam.perpradarscanner.data.model.KlineCandle
+import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.rule.MarketContextSnapshot
 import kotlinx.serialization.json.Json
 import java.io.BufferedReader
@@ -153,6 +155,20 @@ class MlHarvestStore internal constructor(
         val seenBatchClose = updatedLastClose.toMutableMap()
         val rowsByTf = LinkedHashMap<String, MutableList<MlHarvestRowInput>>()
         for (input in rows) {
+            val effectiveCapturedAtMs = effectiveCapturedAtMs(input.row, input.capturedAtMs)
+            if (input.closedCandle.closeTime > effectiveCapturedAtMs - CLOSE_SETTLE_MARGIN_MS) {
+                extraMeta.add(
+                    MlHarvestMetaEvent(
+                        tsMs = effectiveCapturedAtMs,
+                        utcDate = currentDate,
+                        eventType = MlHarvestMetaEventType.OPEN_CANDLE_SKIPPED,
+                        symbol = input.row.symbol,
+                        tf = input.row.timeframe.lowercase(Locale.US),
+                        detail = "closedCandle closeTime=${input.closedCandle.closeTime} within settle margin of effectiveCapturedAtMs=$effectiveCapturedAtMs"
+                    )
+                )
+                continue
+            }
             val sym = input.row.symbol
             val tf = input.row.timeframe.lowercase(Locale.US)
             val key = "$sym|$tf"
@@ -781,8 +797,64 @@ class MlHarvestStore internal constructor(
     private fun maxOfNullable(a: Long?, b: Long): Long = if (a == null) b else maxOf(a, b)
 
     companion object {
+        const val CLOSE_SETTLE_MARGIN_MS: Long = 2_000L
+
         private val DATE_REGEX = Regex("""\d{4}-\d{2}-\d{2}""")
         private val BAR_FILE_TF_REGEX = Regex("""bars_([a-z0-9]+?)(?:_s\d+)?\.csv""")
         private val ARCHIVE_NAME_REGEX = Regex("""perp_radar_ml_(\d{4}-\d{2}-\d{2})(?:_partial_\d+)?\.zip""")
+
+        fun effectiveCapturedAtMs(row: ScannerRowState, batchCapturedAtMs: Long): Long =
+            if (row.symbolCapturedAtMs > 0L) row.symbolCapturedAtMs else batchCapturedAtMs
+
+        fun selectLatestClosedCandle(
+            klines: List<KlineCandle>,
+            effectiveCapturedAtMs: Long,
+            closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+        ): KlineCandle? {
+            val cutoffMs = effectiveCapturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+            return klines.lastOrNull { it.closeTime <= cutoffMs }
+        }
+
+        fun buildRowInput(
+            row: ScannerRowState,
+            batchCapturedAtMs: Long,
+            futuresDataPeriodUsed: String,
+            sourceUniverseReason: String,
+            hasWsTick: Boolean,
+            wsEventTimeMs: Long?,
+            markPrice: Double?,
+            indexPrice: Double?,
+            lastFundingRate: Double?,
+            nextFundingTimeMs: Long?,
+            closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+        ): MlHarvestRowInput? {
+            val effectiveTs = effectiveCapturedAtMs(row, batchCapturedAtMs)
+            val latestClosed = selectLatestClosedCandle(
+                klines = row.recentKlines,
+                effectiveCapturedAtMs = effectiveTs,
+                closeSettleMarginMs = closeSettleMarginMs
+            ) ?: return null
+            val latestClosedIsLastCandle = row.recentKlines.lastOrNull()?.closeTime == latestClosed.closeTime
+            val wsAgeMs = if (hasWsTick && wsEventTimeMs != null) {
+                (effectiveTs - wsEventTimeMs).coerceAtLeast(0L)
+            } else {
+                null
+            }
+            return MlHarvestRowInput(
+                row = row,
+                closedCandle = latestClosed,
+                latestClosedIsLastCandle = latestClosedIsLastCandle,
+                futuresDataPeriodUsed = futuresDataPeriodUsed,
+                sourceUniverseReason = sourceUniverseReason,
+                capturedAtMs = effectiveTs,
+                hasWsTick = hasWsTick,
+                wsTickAgeMs = wsAgeMs,
+                markPrice = markPrice,
+                indexPrice = indexPrice,
+                lastFundingRate = lastFundingRate,
+                nextFundingTimeMs = nextFundingTimeMs,
+                hasFundingRate = lastFundingRate != null
+            )
+        }
     }
 }

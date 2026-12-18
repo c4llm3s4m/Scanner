@@ -3,6 +3,7 @@ package com.siam.perpradarscanner.ui.components
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -3756,7 +3757,8 @@ private fun MlHarvestTabContent(
                 LaunchedEffect(lifecycleState.serviceRunning, lifecycleState.dataSyncSessionStartMs) {
                     nowTickerMs = System.currentTimeMillis()
                     while (lifecycleState.serviceRunning) {
-                        kotlinx.coroutines.delay(15_000L)
+                        val currentElapsedMs = lifecycleState.approxDataSyncElapsedMs(nowTickerMs)
+                        kotlinx.coroutines.delay(if (currentElapsedMs < 60_000L) 1_000L else 15_000L)
                         nowTickerMs = System.currentTimeMillis()
                     }
                 }
@@ -3772,15 +3774,21 @@ private fun MlHarvestTabContent(
                     BackgroundHarvestStatus.STOPPED -> GrayText
                 }
                 val elapsedMs = lifecycleState.approxDataSyncElapsedMs(nowTickerMs)
-                val elapsedMin = (elapsedMs / 60_000L).toInt()
+                val totalSec = (elapsedMs / 1_000L).toInt()
+                val elapsedMin = totalSec / 60
+                val remSec = totalSec % 60
+                val durationText = if (elapsedMin == 0 && (lifecycleState.serviceRunning || elapsedMs > 0L)) {
+                    String.format(Locale.US, "0h 00m (%ds)", remSec)
+                } else {
+                    String.format(Locale.US, "%dh %02dm", elapsedMin / 60, elapsedMin % 60)
+                }
+                val hasDataSyncTimeoutLimit = Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM
                 val limitHours = (RuntimeLifecycleCoordinator.DATA_SYNC_SOFT_LIMIT_MS / 3_600_000L).toInt()
-                val dataSyncRuntimeText = String.format(
-                    Locale.US,
-                    "%dh %02dm / ~%dh",
-                    elapsedMin / 60,
-                    elapsedMin % 60,
-                    limitHours
-                )
+                val runtimeLineText = if (hasDataSyncTimeoutLimit) {
+                    "Approx dataSync runtime: $durationText / ~${limitHours}h"
+                } else {
+                    "BG runtime today: $durationText (no 6h OS limit on Android ${Build.VERSION.RELEASE})"
+                }
                 Surface(
                     color = DebugPanelBg,
                     shape = RoundedCornerShape(8.dp),
@@ -3805,7 +3813,7 @@ private fun MlHarvestTabContent(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "Approx dataSync runtime: $dataSyncRuntimeText",
+                                text = runtimeLineText,
                                 style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
                                 color = GrayText
                             )

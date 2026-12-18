@@ -6,6 +6,7 @@ import java.util.Locale
 object TelemetryDerivedMetrics {
 
     const val DEFAULT_MIN_ELAPSED_RATIO: Double = 0.15
+    const val CLOSE_SETTLE_MARGIN_MS: Long = 2_000L
     private const val BASELINE_WINDOW_BARS: Int = 20
 
     fun barElapsedRatio(
@@ -47,10 +48,12 @@ object TelemetryDerivedMetrics {
 
     fun closedEffortRatio(
         klines: List<KlineCandle>,
-        capturedAtMs: Long
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = 0L
     ): Double? {
         if (klines.isEmpty()) return null
-        val closed = klines.filter { it.closeTime <= capturedAtMs }
+        val cutoffMs = capturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+        val closed = klines.filter { it.closeTime <= cutoffMs }
         if (closed.size < 2) return null
 
         val latestClosed = closed.last()
