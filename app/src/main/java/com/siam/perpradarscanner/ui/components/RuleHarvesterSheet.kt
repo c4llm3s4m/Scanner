@@ -70,6 +70,7 @@ import androidx.compose.material3.ToggleButtonSize
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -118,6 +119,9 @@ import com.siam.perpradarscanner.data.rule.RuleSkipStats
 import com.siam.perpradarscanner.data.rule.RuleStore
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryRule
+import com.siam.perpradarscanner.data.runtime.BackgroundHarvestStatus
+import com.siam.perpradarscanner.data.runtime.RuntimeLifecycleCoordinator
+import com.siam.perpradarscanner.data.runtime.RuntimeLifecycleState
 import com.siam.perpradarscanner.data.rule.TrackedOutcomeEvent
 import com.siam.perpradarscanner.ui.theme.AccentBlue
 import com.siam.perpradarscanner.ui.theme.AmberWarning
@@ -179,6 +183,7 @@ fun RuleHarvesterSheet(
     botDisableDca: Boolean = PaperBotEngine.DEFAULT_DISABLE_DCA,
     botLastSkipReason: String? = null,
     mlHarvestStatus: MlHarvestStatusSnapshot = MlHarvestStatusSnapshot(),
+    lifecycleState: RuntimeLifecycleState = RuntimeLifecycleState(),
     compilerStatus: RuleCompilerStatus,
     compiledDraftRule: RuleCompileResult.Success?,
     compilerError: String?,
@@ -229,6 +234,7 @@ fun RuleHarvesterSheet(
         }
     },
     onDeleteMlHarvestArchive: (File) -> Unit = {},
+    onResumeBgHarvest: () -> Unit = {},
     onCompilePrompt: (String) -> Unit,
     onConfirmCompiledRule: () -> Unit,
     onDiscardCompiledRule: () -> Unit,
@@ -468,6 +474,7 @@ fun RuleHarvesterSheet(
 
                 RuleHarvesterTab.ML_HARVEST -> MlHarvestTabContent(
                     status = mlHarvestStatus,
+                    lifecycleState = lifecycleState,
                     onSetEnabled = onSetMlHarvestEnabled,
                     onSetHarvest5m = onSetMlHarvest5m,
                     onSetHarvest30m = onSetMlHarvest30m,
@@ -475,6 +482,7 @@ fun RuleHarvesterSheet(
                     onSealPartialSnapshot = onSealMlHarvestPartialSnapshot,
                     onExportArchiveToStream = onExportMlHarvestArchiveToStream,
                     onDeleteArchive = onDeleteMlHarvestArchive,
+                    onResumeBgHarvest = onResumeBgHarvest,
                     modifier = Modifier.weight(1f, fill = false)
                 )
             }
@@ -3560,6 +3568,7 @@ private fun shareTextPayloadAsFile(
 @Composable
 private fun MlHarvestTabContent(
     status: MlHarvestStatusSnapshot,
+    lifecycleState: RuntimeLifecycleState,
     onSetEnabled: (Boolean) -> Unit,
     onSetHarvest5m: (Boolean) -> Unit,
     onSetHarvest30m: (Boolean) -> Unit,
@@ -3567,6 +3576,7 @@ private fun MlHarvestTabContent(
     onSealPartialSnapshot: ((Result<MlHarvestArchiveInfo>) -> Unit) -> Unit,
     onExportArchiveToStream: (File, OutputStream) -> Result<Int>,
     onDeleteArchive: (File) -> Unit,
+    onResumeBgHarvest: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -3740,6 +3750,80 @@ private fun MlHarvestTabContent(
                         value = "${status.archives.size} (${formatBytesMb(totalArchivesBytes)})",
                         valueColor = EmeraldBull
                     )
+                }
+
+                var nowTickerMs by remember { mutableStateOf(System.currentTimeMillis()) }
+                LaunchedEffect(lifecycleState.serviceRunning, lifecycleState.dataSyncSessionStartMs) {
+                    nowTickerMs = System.currentTimeMillis()
+                    while (lifecycleState.serviceRunning) {
+                        kotlinx.coroutines.delay(15_000L)
+                        nowTickerMs = System.currentTimeMillis()
+                    }
+                }
+                val bgStatus = lifecycleState.backgroundStatus
+                val bgStatusLabel = when (bgStatus) {
+                    BackgroundHarvestStatus.RUNNING -> "Running"
+                    BackgroundHarvestStatus.PAUSED_DATA_SYNC_TIMEOUT -> "Paused (6h dataSync limit)"
+                    BackgroundHarvestStatus.STOPPED -> "Stopped"
+                }
+                val bgStatusColor = when (bgStatus) {
+                    BackgroundHarvestStatus.RUNNING -> GreenPositive
+                    BackgroundHarvestStatus.PAUSED_DATA_SYNC_TIMEOUT -> AmberWarning
+                    BackgroundHarvestStatus.STOPPED -> GrayText
+                }
+                val elapsedMs = lifecycleState.approxDataSyncElapsedMs(nowTickerMs)
+                val elapsedMin = (elapsedMs / 60_000L).toInt()
+                val limitHours = (RuntimeLifecycleCoordinator.DATA_SYNC_SOFT_LIMIT_MS / 3_600_000L).toInt()
+                val dataSyncRuntimeText = String.format(
+                    Locale.US,
+                    "%dh %02dm / ~%dh",
+                    elapsedMin / 60,
+                    elapsedMin % 60,
+                    limitHours
+                )
+                Surface(
+                    color = DebugPanelBg,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, ElevatedBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "BG HARVEST: $bgStatusLabel",
+                                style = MaterialTheme.typography.labelMedium.merge(TabularStyle),
+                                color = bgStatusColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "Approx dataSync runtime: $dataSyncRuntimeText",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                color = GrayText
+                            )
+                        }
+                        if (bgStatus == BackgroundHarvestStatus.PAUSED_DATA_SYNC_TIMEOUT) {
+                            OutlinedButton(
+                                onClick = onResumeBgHarvest,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                border = BorderStroke(1.dp, AmberWarning)
+                            ) {
+                                Text(
+                                    text = "Resume",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = AmberWarning
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (!st.lastError.isNullOrBlank()) {

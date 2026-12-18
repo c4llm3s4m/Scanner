@@ -72,6 +72,7 @@ fun ScannerScreen(
     val paperAccountEpoch by viewModel.paperAccountEpoch.collectAsState()
     val paperBotLastSkipReason by viewModel.paperBotLastSkipReason.collectAsState()
     val mlHarvestStatus by viewModel.mlHarvestStatus.collectAsState()
+    val lifecycleState by viewModel.lifecycleState.collectAsState()
     val compilerStatus by viewModel.compilerStatus.collectAsState()
     val compiledDraftRule by viewModel.compiledDraftRule.collectAsState()
     val compilerError by viewModel.compilerError.collectAsState()
@@ -317,6 +318,7 @@ fun ScannerScreen(
             botDisableDca = state.botDisableDca,
             botLastSkipReason = paperBotLastSkipReason,
             mlHarvestStatus = mlHarvestStatus,
+            lifecycleState = lifecycleState,
             compilerStatus = compilerStatus,
             compiledDraftRule = compiledDraftRule,
             compilerError = compilerError,
@@ -343,6 +345,7 @@ fun ScannerScreen(
             onSealMlHarvestPartialSnapshot = viewModel::sealMlHarvestPartialSnapshot,
             onExportMlHarvestArchiveToStream = viewModel::exportMlHarvestArchiveToStream,
             onDeleteMlHarvestArchive = viewModel::deleteMlHarvestArchive,
+            onResumeBgHarvest = viewModel::resumeBgHarvestFromUi,
             onCompilePrompt = viewModel::compileRuleFromPrompt,
             onConfirmCompiledRule = viewModel::confirmSaveCompiledRule,
             onDiscardCompiledRule = viewModel::discardCompiledRule,

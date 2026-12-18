@@ -124,6 +124,48 @@ class ScannerPreferences(context: Context) {
         }
     }
 
+    fun isPausedBySystemTimeout(): Boolean =
+        prefs.getBoolean(KEY_PAUSED_BY_SYSTEM_TIMEOUT, false)
+
+    fun setPausedBySystemTimeout(paused: Boolean) {
+        prefs.edit {
+            putBoolean(KEY_PAUSED_BY_SYSTEM_TIMEOUT, paused)
+        }
+    }
+
+    fun getTimeoutAtMs(): Long? {
+        val raw = prefs.getLong(KEY_TIMEOUT_AT_MS, -1L)
+        return if (raw > 0L) raw else null
+    }
+
+    fun setTimeoutAtMs(timeoutAtMs: Long?) {
+        prefs.edit {
+            if (timeoutAtMs == null || timeoutAtMs <= 0L) {
+                remove(KEY_TIMEOUT_AT_MS)
+            } else {
+                putLong(KEY_TIMEOUT_AT_MS, timeoutAtMs)
+            }
+        }
+    }
+
+    fun getDataSyncElapsedMsToday(): Long =
+        prefs.getLong(KEY_DATA_SYNC_ELAPSED_MS_TODAY, 0L).coerceAtLeast(0L)
+
+    fun setDataSyncElapsedMsToday(elapsedMs: Long) {
+        prefs.edit {
+            putLong(KEY_DATA_SYNC_ELAPSED_MS_TODAY, elapsedMs.coerceAtLeast(0L))
+        }
+    }
+
+    fun getDataSyncQuotaDateUtc(): String =
+        prefs.getString(KEY_DATA_SYNC_QUOTA_DATE_UTC, "") ?: ""
+
+    fun setDataSyncQuotaDateUtc(dateUtc: String) {
+        prefs.edit {
+            putString(KEY_DATA_SYNC_QUOTA_DATE_UTC, dateUtc)
+        }
+    }
+
     fun getBotMaxConcurrentPositions(): Int =
         prefs.getInt(KEY_BOT_MAX_CONCURRENT, PaperBotEngine.DEFAULT_MAX_CONCURRENT_POSITIONS)
             .coerceIn(1, PaperBotEngine.MAX_OPEN_POSITIONS)
@@ -164,6 +206,10 @@ class ScannerPreferences(context: Context) {
         private const val KEY_ALERTS_ENABLED = "alerts_enabled"
         private const val KEY_CLEAN_SIGNALS_ONLY = "clean_signals_only"
         private const val KEY_BG_SCAN_ENABLED = "bg_scan_enabled"
+        private const val KEY_PAUSED_BY_SYSTEM_TIMEOUT = "bg_scan_paused_by_timeout"
+        private const val KEY_TIMEOUT_AT_MS = "bg_scan_timeout_at_ms"
+        private const val KEY_DATA_SYNC_ELAPSED_MS_TODAY = "data_sync_elapsed_ms_today"
+        private const val KEY_DATA_SYNC_QUOTA_DATE_UTC = "data_sync_quota_date_utc"
         private const val KEY_BOT_MAX_CONCURRENT = "bot_max_concurrent_positions"
         private const val KEY_BOT_MAX_PER_RULE = "bot_max_open_positions_per_rule"
         private const val KEY_BOT_DISABLE_DCA = "bot_disable_dca"

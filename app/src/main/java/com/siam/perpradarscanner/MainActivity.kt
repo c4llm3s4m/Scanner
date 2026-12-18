@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.siam.perpradarscanner.data.alert.SignalAlertNotifier
+import com.siam.perpradarscanner.service.ScannerForegroundService
 import com.siam.perpradarscanner.ui.screens.ScannerScreen
 import com.siam.perpradarscanner.ui.theme.PerpRadarScannerTheme
 import com.siam.perpradarscanner.ui.viewmodel.ScannerViewModel
@@ -22,7 +23,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pendingSymbolFromNotification = intent?.getStringExtra(SignalAlertNotifier.EXTRA_SYMBOL)
+        handleIncomingIntent(intent, resumeIfAlreadyStarted = false)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -42,12 +43,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        PerpRadarApp.from(this).scannerRuntime.onAppForegrounded(this)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleIncomingIntent(intent, resumeIfAlreadyStarted = true)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?, resumeIfAlreadyStarted: Boolean) {
+        if (intent == null) return
         val symbol = intent.getStringExtra(SignalAlertNotifier.EXTRA_SYMBOL)
         if (!symbol.isNullOrBlank()) {
             pendingSymbolFromNotification = symbol
+        }
+        val resumeRequested = intent.getBooleanExtra(ScannerForegroundService.EXTRA_RESUME_BG_SCAN, false)
+        if (resumeRequested) {
+            intent.removeExtra(ScannerForegroundService.EXTRA_RESUME_BG_SCAN)
+            if (resumeIfAlreadyStarted) {
+                PerpRadarApp.from(this).scannerRuntime.onAppForegrounded(this)
+            }
         }
     }
 }
