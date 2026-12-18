@@ -181,14 +181,16 @@ class RuleEvaluator {
         condition: NumericCondition,
         historySnapshots: List<ScannerRowState>
     ): String? {
+        if (!condition.value.isFinite()) return null
         val current = historySnapshots.last()
         return when (condition.op) {
             NumericOp.DELTA_GTE, NumericOp.DELTA_LTE -> {
                 if (condition.lookbackScans <= 0) return null
                 val past = snapshotAt(historySnapshots, condition.lookbackScans) ?: return null
-                val curVal = TelemetryExtractor.readNumeric(current, condition.field)
-                val pastVal = TelemetryExtractor.readNumeric(past, condition.field)
+                val curVal = TelemetryExtractor.readNumericOrNull(current, condition.field) ?: return null
+                val pastVal = TelemetryExtractor.readNumericOrNull(past, condition.field) ?: return null
                 val delta = curVal - pastVal
+                if (!delta.isFinite()) return null
                 val passed = if (condition.op == NumericOp.DELTA_GTE) {
                     delta >= condition.value
                 } else {
@@ -201,7 +203,7 @@ class RuleEvaluator {
 
             else -> {
                 val target = snapshotAt(historySnapshots, condition.lookbackScans) ?: return null
-                val actual = TelemetryExtractor.readNumeric(target, condition.field)
+                val actual = TelemetryExtractor.readNumericOrNull(target, condition.field) ?: return null
                 val (passed, opSymbol) = when (condition.op) {
                     NumericOp.GT -> (actual > condition.value) to ">"
                     NumericOp.GTE -> (actual >= condition.value) to ">="

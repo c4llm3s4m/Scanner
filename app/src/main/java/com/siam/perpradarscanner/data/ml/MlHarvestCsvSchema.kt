@@ -6,7 +6,7 @@ import java.util.Locale
 
 object MlHarvestCsvSchema {
 
-    const val SCHEMA_VERSION = 1
+    const val SCHEMA_VERSION = 2
 
     private data class ColumnSpec(
         val meta: MlHarvestSchemaColumn,
@@ -318,7 +318,41 @@ object MlHarvestCsvSchema {
         col("universeSize", "INT", "symbols", MlHarvestColumnTiming.PASSIVE_CONTEXT, nullable = true) { _, _, ctx -> intStr(ctx?.universeSize) },
         col("choppyCount", "INT", "symbols", MlHarvestColumnTiming.PASSIVE_CONTEXT, nullable = true) { _, _, ctx -> intStr(ctx?.choppyCount) },
         col("squeezeRiskCount", "INT", "symbols", MlHarvestColumnTiming.PASSIVE_CONTEXT, nullable = true) { _, _, ctx -> intStr(ctx?.squeezeRiskCount) },
-        col("medianTradeability", "INT", "score_0_100", MlHarvestColumnTiming.PASSIVE_CONTEXT, nullable = true) { _, _, ctx -> intStr(ctx?.medianTradeability) }
+        col("medianTradeability", "INT", "score_0_100", MlHarvestColumnTiming.PASSIVE_CONTEXT, nullable = true) { _, _, ctx -> intStr(ctx?.medianTradeability) },
+
+        // 11) Derived Effort Pace & OI Streak (4 columns, appended in schema v2)
+        col(
+            "barElapsedRatio",
+            "DOUBLE",
+            "ratio_0_1",
+            MlHarvestColumnTiming.CAPTURE_SNAPSHOT,
+            nullable = true,
+            notes = "Fraction [0, 1] of active bar duration elapsed at capture"
+        ) { _, input, _ -> num(input.row.barElapsedRatio) },
+        col(
+            "effortPace",
+            "DOUBLE",
+            "x_baseline_per_full_bar",
+            MlHarvestColumnTiming.CAPTURE_SNAPSHOT,
+            nullable = true,
+            notes = "null when barElapsedRatio < 0.15"
+        ) { _, input, _ -> num(input.row.effortPace) },
+        col(
+            "closedEffortRatio",
+            "DOUBLE",
+            "x_baseline",
+            MlHarvestColumnTiming.CLOSED_BAR,
+            nullable = true,
+            notes = "strictly closed bars using OrderFlowWyckoffEngine formula"
+        ) { _, input, _ -> num(input.row.closedEffortRatio) },
+        col(
+            "oiDeltaStreakScans",
+            "INT",
+            "scans_signed",
+            MlHarvestColumnTiming.CAPTURE_SNAPSHOT,
+            nullable = false,
+            notes = ">0 consecutive positive oiDeltaPercent scans; <0 consecutive negative; 0/null/NaN resets; in-memory per runtime"
+        ) { _, input, _ -> intStr(input.row.oiDeltaStreakScans) }
     )
 
     val columns: List<MlHarvestSchemaColumn> = specs.map { it.meta }

@@ -25,7 +25,13 @@ enum class NumericField(override val label: String) : TelemetryField {
     RAW_INTENSITY("VALT Raw Intensity %"),
     LATEST_MOVE_PCT("Latest Raw Move %"),
     CHANGE_24H_PCT("24h Change %"),
-    QUOTE_VOL_24H("24h Quote Volume")
+    QUOTE_VOL_24H("24h Quote Volume"),
+    BAR_ELAPSED_RATIO("Bar Elapsed Ratio"),
+    EFFORT_PACE("Effort Pace"),
+    CLOSED_EFFORT_RATIO("Closed Effort Ratio"),
+    OI_DELTA_STREAK_SCANS("OI Δ Streak (Scans)"),
+    MARK_INDEX_BASIS("Mark/Index Basis %"),
+    FUNDING_RATE("Funding Rate %")
 }
 
 @Serializable
@@ -59,24 +65,36 @@ enum class BooleanField(override val label: String) : TelemetryField {
 
 object TelemetryExtractor {
 
-    fun readNumeric(row: ScannerRowState, field: NumericField): Double = when (field) {
-        NumericField.LIVE_PRICE -> row.livePrice
-        NumericField.STRUCT -> row.card8.structuralDirectionScore.toDouble()
-        NumericField.TACT -> row.card8.tacticalDirectionScore.toDouble()
-        NumericField.INV -> row.card8.inventoryScore.toDouble()
-        NumericField.CROWD -> row.card8.crowdingRiskScore.toDouble()
-        NumericField.TRADE -> row.card8.tradeabilityScore.toDouble()
-        NumericField.OI_DELTA_PCT -> row.card6.oiDeltaPercent
-        NumericField.OI_20B_PCT -> row.card6.oiDelta20Pct
-        NumericField.SMPE_RATIO -> row.card3.capitalRatio
-        NumericField.DELTA_PCT -> row.card7.deltaPct
-        NumericField.EFFORT_RATIO -> row.card7.debugState.effortRatio
-        NumericField.VOL_SCALE -> row.valtState.volScaleFactor
-        NumericField.RAW_INTENSITY -> row.valtState.rawIntensityYardstick
-        NumericField.LATEST_MOVE_PCT -> row.valtState.latestRawMovePct
-        NumericField.CHANGE_24H_PCT -> row.priceChange24hPct
-        NumericField.QUOTE_VOL_24H -> row.quoteVolume24h
+    fun readNumericOrNull(row: ScannerRowState, field: NumericField): Double? {
+        val raw = when (field) {
+            NumericField.LIVE_PRICE -> row.livePrice
+            NumericField.STRUCT -> row.card8.structuralDirectionScore.toDouble()
+            NumericField.TACT -> row.card8.tacticalDirectionScore.toDouble()
+            NumericField.INV -> row.card8.inventoryScore.toDouble()
+            NumericField.CROWD -> row.card8.crowdingRiskScore.toDouble()
+            NumericField.TRADE -> row.card8.tradeabilityScore.toDouble()
+            NumericField.OI_DELTA_PCT -> row.card6.oiDeltaPercent
+            NumericField.OI_20B_PCT -> row.card6.oiDelta20Pct
+            NumericField.SMPE_RATIO -> row.card3.capitalRatio
+            NumericField.DELTA_PCT -> row.card7.deltaPct
+            NumericField.EFFORT_RATIO -> row.card7.debugState.effortRatio
+            NumericField.VOL_SCALE -> row.valtState.volScaleFactor
+            NumericField.RAW_INTENSITY -> row.valtState.rawIntensityYardstick
+            NumericField.LATEST_MOVE_PCT -> row.valtState.latestRawMovePct
+            NumericField.CHANGE_24H_PCT -> row.priceChange24hPct
+            NumericField.QUOTE_VOL_24H -> row.quoteVolume24h
+            NumericField.BAR_ELAPSED_RATIO -> row.barElapsedRatio
+            NumericField.EFFORT_PACE -> row.effortPace
+            NumericField.CLOSED_EFFORT_RATIO -> row.closedEffortRatio
+            NumericField.OI_DELTA_STREAK_SCANS -> row.oiDeltaStreakScans.toDouble()
+            NumericField.MARK_INDEX_BASIS -> row.card6.markIndexBasisPct
+            NumericField.FUNDING_RATE -> row.card6.fundingRatePct
+        }
+        return raw?.takeIf { it.isFinite() }
     }
+
+    fun readNumeric(row: ScannerRowState, field: NumericField): Double =
+        readNumericOrNull(row, field) ?: Double.NaN
 
     fun readEnum(row: ScannerRowState, field: EnumField): String = when (field) {
         EnumField.CONFIRMED_STAGE -> row.confirmedStage

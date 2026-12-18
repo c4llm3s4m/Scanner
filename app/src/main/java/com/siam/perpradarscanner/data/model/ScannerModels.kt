@@ -126,7 +126,11 @@ data class ScannerRowState(
     val isAPlusShortSignal: Boolean = false,
     val isNearEarlyBull: Boolean,
     val recentKlines: List<KlineCandle> = emptyList(),
-    val updatedAtMs: Long
+    val updatedAtMs: Long,
+    val barElapsedRatio: Double? = null,
+    val effortPace: Double? = null,
+    val closedEffortRatio: Double? = null,
+    val oiDeltaStreakScans: Int = 0
 )
 
 enum class LimiterState {

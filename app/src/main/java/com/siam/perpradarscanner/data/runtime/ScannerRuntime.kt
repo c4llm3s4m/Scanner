@@ -3,11 +3,13 @@ package com.siam.perpradarscanner.data.runtime
 import android.app.Application
 import com.siam.perpradarscanner.data.alert.SignalAlertNotifier
 import com.siam.perpradarscanner.data.engine.FlowConsensusEngine
+import com.siam.perpradarscanner.data.engine.OiDeltaStreakTracker
 import com.siam.perpradarscanner.data.engine.OiFlowRegimeEngine
 import com.siam.perpradarscanner.data.engine.OrderFlowWyckoffEngine
 import com.siam.perpradarscanner.data.engine.ScannerEvaluator
 import com.siam.perpradarscanner.data.engine.SmpeEngine
 import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
+import com.siam.perpradarscanner.data.engine.TelemetryDerivedMetrics
 import com.siam.perpradarscanner.data.engine.UniverseResolver
 import com.siam.perpradarscanner.data.engine.ValtEngine
 import com.siam.perpradarscanner.data.ml.MlHarvestArchiveInfo
@@ -167,6 +169,7 @@ class ScannerRuntime(private val application: Application) {
     private val latestWsTicks = ConcurrentHashMap<String, MarkPriceWsTick>()
     private val latestLastPrices = ConcurrentHashMap<String, Double>()
     private val hysteresisTracker = StageHysteresisTracker()
+    private val oiDeltaStreakTracker = OiDeltaStreakTracker()
     private val alertTracker = SignalAlertNotifier.TransitionAlertTracker()
     private val telemetryHistoryBuffer = TelemetryHistoryBuffer()
     private val ruleEvaluator = RuleEvaluator()
@@ -1320,7 +1323,7 @@ class ScannerRuntime(private val application: Application) {
             moveMode = currentState.valtMoveMode
         )
 
-        val (row, transition) = ScannerEvaluator.buildRowState(
+        val (baseRow, transition) = ScannerEvaluator.buildRowState(
             symbol = symbol,
             timeframe = timeframe,
             livePrice = livePrice,
@@ -1336,6 +1339,32 @@ class ScannerRuntime(private val application: Application) {
             recentKlines = session.klines.takeLast(MAX_CHART_KLINES),
             hysteresisTracker = hysteresisTracker,
             nowMs = nowMs
+        )
+        val activeCandle = baseRow.recentKlines.lastOrNull()
+        val barElapsed = TelemetryDerivedMetrics.barElapsedRatio(
+            openTimeMs = activeCandle?.openTime,
+            closeTimeMs = activeCandle?.closeTime,
+            capturedAtMs = nowMs,
+            fallbackTfDurationMs = Timeframe.durationMsFor(timeframe)
+        )
+        val effortPaceVal = TelemetryDerivedMetrics.effortPace(
+            effortRatio = baseRow.card7.debugState.effortRatio,
+            barElapsedRatio = barElapsed
+        )
+        val closedEffortVal = TelemetryDerivedMetrics.closedEffortRatio(
+            klines = session.klines,
+            capturedAtMs = nowMs
+        )
+        val oiStreak = oiDeltaStreakTracker.updateAndGet(
+            symbol = symbol,
+            timeframe = timeframe,
+            oiDeltaPct = baseRow.card6.oiDeltaPercent
+        )
+        val row = baseRow.copy(
+            barElapsedRatio = barElapsed,
+            effortPace = effortPaceVal,
+            closedEffortRatio = closedEffortVal,
+            oiDeltaStreakScans = oiStreak
         )
 
         val previousRow = rowCache[sessionKey]
