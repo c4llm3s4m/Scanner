@@ -12,6 +12,7 @@ import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
 import com.siam.perpradarscanner.data.engine.TelemetryDerivedMetrics
 import com.siam.perpradarscanner.data.engine.UniverseResolver
 import com.siam.perpradarscanner.data.engine.ValtEngine
+import com.siam.perpradarscanner.data.ml.BlendAbModel
 import com.siam.perpradarscanner.data.ml.MlHarvestArchiveInfo
 import com.siam.perpradarscanner.data.ml.MlHarvestMetaEvent
 import com.siam.perpradarscanner.data.ml.MlHarvestMetaEventType
@@ -183,6 +184,9 @@ class ScannerRuntime(private val application: Application) {
         baseDir = File(appContext.filesDir, "ml_harvest"),
         appVersion = resolveAppVersion(application)
     )
+    private val blendAbModel: BlendAbModel? by lazy {
+        BlendAbModel.getOrLoadCached { appContext.assets.open(BlendAbModel.ASSET_FILE_NAME) }
+    }
 
     private val lifecycleCoordinator = RuntimeLifecycleCoordinator(
         RuntimeLifecycleState(
@@ -1382,6 +1386,15 @@ class ScannerRuntime(private val application: Application) {
             capturedAtMs = nowMs,
             closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
         )
+        val pazBlendAbVal = blendAbModel?.evaluateLive(
+            timeframe = timeframe,
+            klines = bundle.klines,
+            openInterestHist = bundle.openInterestHist,
+            topTraderPosition = bundle.topTraderPosition,
+            globalLongShort = bundle.globalLongShort,
+            capturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
         val oiStreak = oiDeltaStreakTracker.updateAndGet(
             symbol = symbol,
             timeframe = timeframe,
@@ -1395,6 +1408,7 @@ class ScannerRuntime(private val application: Application) {
             srRangePos50 = srRangePos50Val,
             srRangePos20 = srRangePos20Val,
             srDistToLow20Pct = srDistToLow20PctVal,
+            pazBlendAb = pazBlendAbVal,
             oiDeltaStreakScans = oiStreak,
             symbolCapturedAtMs = nowMs
         )

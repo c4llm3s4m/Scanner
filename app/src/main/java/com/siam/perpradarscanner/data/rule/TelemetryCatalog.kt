@@ -33,6 +33,7 @@ enum class NumericField(override val label: String) : TelemetryField {
     SR_RANGE_POS_50("S/R Range Pos (50b)"),
     SR_RANGE_POS_20("S/R Range Pos (20b)"),
     SR_DIST_TO_LOW_20_PCT("Dist to Low (20b) %"),
+    PAZ_BLEND_AB("PAZ Blend A+B"),
     OI_DELTA_STREAK_SCANS("OI Δ Streak (Scans)"),
     MARK_INDEX_BASIS("Mark/Index Basis %"),
     FUNDING_RATE("Funding Rate %")
@@ -94,6 +95,7 @@ object TelemetryExtractor {
             NumericField.SR_RANGE_POS_50 -> row.srRangePos50
             NumericField.SR_RANGE_POS_20 -> row.srRangePos20
             NumericField.SR_DIST_TO_LOW_20_PCT -> row.srDistToLow20Pct
+            NumericField.PAZ_BLEND_AB -> row.pazBlendAb
             NumericField.OI_DELTA_STREAK_SCANS -> row.oiDeltaStreakScans.toDouble()
             NumericField.MARK_INDEX_BASIS -> row.card6.markIndexBasisPct
             NumericField.FUNDING_RATE -> row.card6.fundingRatePct
