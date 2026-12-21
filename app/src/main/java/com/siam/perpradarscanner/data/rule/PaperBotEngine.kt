@@ -137,6 +137,19 @@ data class AccountingIntegrityReport(
 )
 
 @Serializable
+data class PaperBotSkipEntry(
+    val id: String,
+    val timestampMs: Long,
+    val ruleId: String,
+    val ruleName: String,
+    val symbol: String,
+    val timeframe: String,
+    val side: String,
+    val reason: String,
+    val isDca: Boolean = false
+)
+
+@Serializable
 private data class PaperBotArchive(
     val virtualEquityUsd: Double = PaperBotEngine.INITIAL_EQUITY_USD,
     val openPositions: List<PaperBotPosition> = emptyList(),
@@ -184,6 +197,8 @@ class PaperBotEngine(
     private val idCounter = AtomicLong(1L)
     private val openSymbols = ConcurrentHashMap.newKeySet<String>()
     private val ledger = PaperBotAccountingLedger(storageFile)
+    private val skipLogBaseName: String = storageFile.nameWithoutExtension.ifBlank { "paper_bot_positions" }
+    internal val skipLogFile: File = File(storageFile.parentFile ?: File("."), "${skipLogBaseName}_skip_log.json")
 
     @Volatile
     var maxConcurrentPositions: Int = DEFAULT_MAX_CONCURRENT_POSITIONS
@@ -205,6 +220,9 @@ class PaperBotEngine(
 
     private val _lastSkipReason = MutableStateFlow<String?>(null)
     val lastSkipReason: StateFlow<String?> = _lastSkipReason.asStateFlow()
+
+    private val _skipLog = MutableStateFlow<List<PaperBotSkipEntry>>(emptyList())
+    val skipLog: StateFlow<List<PaperBotSkipEntry>> = _skipLog.asStateFlow()
 
     private val _persistenceStatus = MutableStateFlow(PaperBotPersistenceStatus.HEALTHY)
     val persistenceStatus: StateFlow<PaperBotPersistenceStatus> = _persistenceStatus.asStateFlow()
@@ -257,7 +275,103 @@ class PaperBotEngine(
         return false
     }
 
+    private fun loadSkipLogLocked() {
+        if (!skipLogFile.exists() || skipLogFile.length() == 0L) {
+            _skipLog.value = emptyList()
+            return
+        }
+        val loaded = runCatching {
+            val raw = skipLogFile.readText(Charsets.UTF_8)
+            if (raw.isBlank()) {
+                emptyList()
+            } else {
+                RuleJson.json.decodeFromString<List<PaperBotSkipEntry>>(raw).take(MAX_SKIP_LOG_ENTRIES)
+            }
+        }.getOrDefault(emptyList())
+        _skipLog.value = loaded
+    }
+
+    private fun persistSkipLogLocked(entries: List<PaperBotSkipEntry>) {
+        if (readOnly) return
+        runCatching {
+            val parent = skipLogFile.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
+            val tmpFile = File(parent ?: File("."), "${skipLogFile.name}.tmp")
+            tmpFile.writeText(RuleJson.json.encodeToString(entries), Charsets.UTF_8)
+            try {
+                Files.move(
+                    tmpFile.toPath(),
+                    skipLogFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmpFile.toPath(),
+                    skipLogFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        }
+    }
+
+    private fun recordSkipLocked(
+        rule: TelemetryRule,
+        currentRow: ScannerRowState,
+        side: String,
+        reason: String,
+        isDca: Boolean = false,
+        updateLastSkipReason: Boolean = true
+    ) {
+        if (updateLastSkipReason) {
+            _lastSkipReason.value = if (isDca) {
+                "${currentRow.symbol} (${currentRow.timeframe}) DCA: $reason"
+            } else {
+                "${currentRow.symbol} (${currentRow.timeframe}): $reason"
+            }
+        }
+        val ts = currentRow.updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val latest = _skipLog.value.firstOrNull()
+        if (latest != null &&
+            latest.timestampMs == ts &&
+            latest.ruleId == rule.id &&
+            latest.symbol == currentRow.symbol &&
+            latest.timeframe == currentRow.timeframe &&
+            latest.reason == reason &&
+            latest.isDca == isDca
+        ) {
+            return
+        }
+        val entry = PaperBotSkipEntry(
+            id = "skip_${ts}_${idCounter.getAndIncrement()}",
+            timestampMs = ts,
+            ruleId = rule.id,
+            ruleName = rule.name,
+            symbol = currentRow.symbol,
+            timeframe = currentRow.timeframe,
+            side = side,
+            reason = reason,
+            isDca = isDca
+        )
+        val updated = (listOf(entry) + _skipLog.value).take(MAX_SKIP_LOG_ENTRIES)
+        _skipLog.value = updated
+        if (!readOnly) {
+            persistSkipLogLocked(updated)
+        }
+    }
+
+    fun clearSkipLog() = synchronized(lock) {
+        _skipLog.value = emptyList()
+        _lastSkipReason.value = null
+        if (!readOnly && skipLogFile.exists()) {
+            runCatching { skipLogFile.delete() }
+        }
+    }
+
     private fun loadFromDisk() = synchronized(lock) {
+        loadSkipLogLocked()
         val nowMs = System.currentTimeMillis()
         if (!storageFile.exists()) {
             if (readOnly) {
@@ -676,17 +790,33 @@ class PaperBotEngine(
         triggerObservationId: String? = null,
         marketContext: MarketContextSnapshot? = null
     ): PaperBotPosition? = synchronized(lock) {
-        if (!ensureMutationsAllowedLocked()) return@synchronized null
+        val normalizedSide = action.side.trim().uppercase()
+        if (!ensureMutationsAllowedLocked()) {
+            recordSkipLocked(
+                rule = rule,
+                currentRow = currentRow,
+                side = normalizedSide,
+                reason = _lastSkipReason.value ?: "Blocked mutation (${_persistenceStatus.value})",
+                updateLastSkipReason = false
+            )
+            return@synchronized null
+        }
 
         val rawEntryPrice = currentRow.livePrice
-        if (!rawEntryPrice.isFinite() || rawEntryPrice <= 0.0) return@synchronized null
+        if (!rawEntryPrice.isFinite() || rawEntryPrice <= 0.0) {
+            recordSkipLocked(rule, currentRow, normalizedSide, "invalid entry price ($rawEntryPrice)")
+            return@synchronized null
+        }
 
-        val safeSide = action.side.trim().uppercase()
-        if (safeSide != SIDE_LONG && safeSide != SIDE_SHORT) return@synchronized null
+        val safeSide = normalizedSide
+        if (safeSide != SIDE_LONG && safeSide != SIDE_SHORT) {
+            recordSkipLocked(rule, currentRow, safeSide, "invalid side '${action.side}' (expected LONG or SHORT)")
+            return@synchronized null
+        }
 
         val rules = exchangeInfoCache.getRulesOrDefault(currentRow.symbol)
         if (!rules.status.equals(SymbolTradingRules.STATUS_TRADING, ignoreCase = true)) {
-            _lastSkipReason.value = "${currentRow.symbol} (${currentRow.timeframe}): contract status ${rules.status} is not TRADING"
+            recordSkipLocked(rule, currentRow, safeSide, "contract status ${rules.status} is not TRADING")
             return@synchronized null
         }
 
@@ -703,11 +833,13 @@ class PaperBotEngine(
         }
         if (existing != null) {
             if (existing.ruleId != rule.id) {
-                _lastSkipReason.value =
-                    "${currentRow.symbol} (${currentRow.timeframe}): open position owned by ${existing.ruleName}"
+                recordSkipLocked(rule, currentRow, safeSide, "open position owned by ${existing.ruleName}")
                 return@synchronized null
             }
-            if (existing.side != safeSide) return@synchronized null
+            if (existing.side != safeSide) {
+                recordSkipLocked(rule, currentRow, safeSide, "opposite side ${existing.side} position already open")
+                return@synchronized null
+            }
             val configuredMaxDca = if (disableDca) 1 else action.maxDcaEntries
             val effectiveMaxDcaEntries = minOf(existing.maxDcaEntries, configuredMaxDca)
                 .coerceIn(PaperBotAction.MIN_DCA_ENTRIES, PaperBotAction.MAX_DCA_ENTRIES)
@@ -728,12 +860,15 @@ class PaperBotEngine(
 
             val availableFreeEquity = _virtualEquityUsd.value
             if (!availableFreeEquity.isFinite() || availableFreeEquity <= 0.0) {
-                _lastSkipReason.value = "${currentRow.symbol} (${currentRow.timeframe}) DCA: no free equity available"
+                recordSkipLocked(rule, currentRow, safeSide, "no free equity available", isDca = true)
                 return@synchronized null
             }
             val openEquity = currentOpen.sumOf { (it.marginUsd + it.unrealizedPnlUsd).coerceAtLeast(0.0) }
             val totalAccountEquity = availableFreeEquity + openEquity
-            if (!totalAccountEquity.isFinite() || totalAccountEquity <= 0.0) return@synchronized null
+            if (!totalAccountEquity.isFinite() || totalAccountEquity <= 0.0) {
+                recordSkipLocked(rule, currentRow, safeSide, "invalid account equity ($totalAccountEquity)", isDca = true)
+                return@synchronized null
+            }
 
             val safeDcaRiskPct = action.dcaRiskPct.coerceIn(
                 PaperBotAction.MIN_POSITION_RISK_PCT,
@@ -750,10 +885,18 @@ class PaperBotEngine(
                 .coerceAtMost(perTrancheMaxMargin)
                 .coerceAtMost(initialTrancheMargin)
                 .coerceAtMost(maxSinglePositionMargin)
-            if (!desiredAddMarginUsd.isFinite() || desiredAddMarginUsd <= 0.0) return@synchronized null
+            if (!desiredAddMarginUsd.isFinite() || desiredAddMarginUsd <= 0.0) {
+                recordSkipLocked(rule, currentRow, safeSide, "computed margin <= 0 ($desiredAddMarginUsd)", isDca = true)
+                return@synchronized null
+            }
             if (availableFreeEquity + 1e-9 < desiredAddMarginUsd) {
-                _lastSkipReason.value =
-                    "${currentRow.symbol} (${currentRow.timeframe}) DCA: insufficient free cash ($${"%.2f".format(Locale.US, availableFreeEquity)} < $${"%.2f".format(Locale.US, desiredAddMarginUsd)})"
+                recordSkipLocked(
+                    rule,
+                    currentRow,
+                    safeSide,
+                    "insufficient free cash ($${"%.2f".format(Locale.US, availableFreeEquity)} < $${"%.2f".format(Locale.US, desiredAddMarginUsd)})",
+                    isDca = true
+                )
                 return@synchronized null
             }
             val addMarginUsd = desiredAddMarginUsd
@@ -765,7 +908,7 @@ class PaperBotEngine(
                 rules = rules
             )
             if (!dcaSizing.isValid) {
-                _lastSkipReason.value = "${currentRow.symbol} (${currentRow.timeframe}) DCA: ${dcaSizing.reason ?: "Order sizing invalid"}"
+                recordSkipLocked(rule, currentRow, safeSide, dcaSizing.reason ?: "Order sizing invalid", isDca = true)
                 return@synchronized null
             }
 
@@ -890,23 +1033,26 @@ class PaperBotEngine(
 
         val effectiveConcurrencyCap = maxConcurrentPositions.coerceIn(1, MAX_OPEN_POSITIONS)
         if (currentOpen.size >= effectiveConcurrencyCap) {
-            _lastSkipReason.value = "${currentRow.symbol} (${currentRow.timeframe}): max concurrent positions reached ($effectiveConcurrencyCap)"
+            recordSkipLocked(rule, currentRow, safeSide, "max concurrent positions reached ($effectiveConcurrencyCap)")
             return@synchronized null
         }
         val effectivePerRuleCap = maxOpenPositionsPerRule.coerceIn(0, MAX_OPEN_POSITIONS)
         if (effectivePerRuleCap > 0 && currentOpen.count { it.ruleId == rule.id } >= effectivePerRuleCap) {
-            _lastSkipReason.value = "${currentRow.symbol} (${currentRow.timeframe}): rule '${rule.name}' reached max $effectivePerRuleCap open positions"
+            recordSkipLocked(rule, currentRow, safeSide, "rule '${rule.name}' reached max $effectivePerRuleCap open positions")
             return@synchronized null
         }
 
         val availableFreeEquity = _virtualEquityUsd.value
         if (!availableFreeEquity.isFinite() || availableFreeEquity <= 0.0) {
-            _lastSkipReason.value = "${currentRow.symbol} (${currentRow.timeframe}): no free equity available"
+            recordSkipLocked(rule, currentRow, safeSide, "no free equity available")
             return@synchronized null
         }
         val openEquity = currentOpen.sumOf { (it.marginUsd + it.unrealizedPnlUsd).coerceAtLeast(0.0) }
         val totalAccountEquity = availableFreeEquity + openEquity
-        if (!totalAccountEquity.isFinite() || totalAccountEquity <= 0.0) return@synchronized null
+        if (!totalAccountEquity.isFinite() || totalAccountEquity <= 0.0) {
+            recordSkipLocked(rule, currentRow, safeSide, "invalid account equity ($totalAccountEquity)")
+            return@synchronized null
+        }
 
         val safeLeverage = action.maxLeverage.coerceIn(1, PaperBotAction.MAX_LEVERAGE)
         val safeSlPct = action.stopLossPct.coerceIn(PaperBotAction.MIN_SL_PCT, PaperBotAction.MAX_SL_PCT)
@@ -929,10 +1075,17 @@ class PaperBotEngine(
         val rawMargin = riskUsd / (safeSlPct / 100.0)
         val perTrancheMaxMargin = (totalAccountEquity * MAX_SINGLE_MARGIN_FRACTION) / effectiveMaxDcaEntries
         val desiredMarginUsd = rawMargin.coerceAtMost(perTrancheMaxMargin)
-        if (!desiredMarginUsd.isFinite() || desiredMarginUsd <= 0.0) return@synchronized null
+        if (!desiredMarginUsd.isFinite() || desiredMarginUsd <= 0.0) {
+            recordSkipLocked(rule, currentRow, safeSide, "computed margin <= 0 ($desiredMarginUsd)")
+            return@synchronized null
+        }
         if (availableFreeEquity + 1e-9 < desiredMarginUsd) {
-            _lastSkipReason.value =
-                "${currentRow.symbol} (${currentRow.timeframe}): insufficient free cash ($${"%.2f".format(Locale.US, availableFreeEquity)} < $${"%.2f".format(Locale.US, desiredMarginUsd)} full tranche)"
+            recordSkipLocked(
+                rule,
+                currentRow,
+                safeSide,
+                "insufficient free cash ($${"%.2f".format(Locale.US, availableFreeEquity)} < $${"%.2f".format(Locale.US, desiredMarginUsd)} full tranche)"
+            )
             return@synchronized null
         }
         val marginUsd = desiredMarginUsd
@@ -944,7 +1097,7 @@ class PaperBotEngine(
             rules = rules
         )
         if (!sizingCheck.isValid) {
-            _lastSkipReason.value = "${currentRow.symbol} (${currentRow.timeframe}): ${sizingCheck.reason ?: "Order sizing invalid"}"
+            recordSkipLocked(rule, currentRow, safeSide, sizingCheck.reason ?: "Order sizing invalid")
             return@synchronized null
         }
 
@@ -2292,6 +2445,7 @@ class PaperBotEngine(
         const val DEFAULT_MAX_POSITIONS_PER_RULE = 2
         const val DEFAULT_DISABLE_DCA = true
         const val MAX_CLOSED_POSITIONS = 1000
+        const val MAX_SKIP_LOG_ENTRIES = 50
         const val DEFAULT_TAKER_FEE_RATE_PCT = 0.05
         const val FUNDING_INTERVAL_MS = 28_800_000L
 

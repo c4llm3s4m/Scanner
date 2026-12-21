@@ -1709,4 +1709,92 @@ class PaperBotEngineTest {
         assertEquals(3, engine.closedPositions.value.size)
         assertEquals(PaperBotEngine.REASON_STOP_LOSS, engine.closedPositions.value.first().exitReason)
     }
+
+    @Test
+    fun skipLog_persistsAcrossReloadAndTradeOpens_withoutAlteringBotArchiveOrTradesSchemas() {
+        val file = File(tempFolder.root, "paper_bot_skip_log_test.json")
+        val cache = ExchangeInfoCache()
+        cache.updateFromJson(
+            """
+            {
+              "symbols": [
+                {
+                  "symbol": "TINYUSDT",
+                  "contractType": "PERPETUAL",
+                  "status": "TRADING",
+                  "quoteAsset": "USDT",
+                  "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "50.0"}
+                  ]
+                },
+                {
+                  "symbol": "OKUSDT",
+                  "contractType": "PERPETUAL",
+                  "status": "TRADING",
+                  "quoteAsset": "USDT",
+                  "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "minQty": "0.001", "stepSize": "0.001"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5.0"}
+                  ]
+                }
+              ]
+            }
+            """.trimIndent(),
+            nowMs = 1_000_000L
+        )
+        val engine = PaperBotEngine(file, cache)
+
+        val tinyRule = TelemetryRule(
+            id = "short_oineg_eff1x_bot_5m",
+            name = "short_oineg_eff1x_bot_5m",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false))),
+            actions = listOf(
+                PaperBotAction(
+                    side = "SHORT",
+                    maxLeverage = 1,
+                    stopLossPct = 10.0,
+                    takeProfitPct = 10.0,
+                    positionRiskPct = 0.1,
+                    maxDcaEntries = 1
+                )
+            )
+        )
+        val tinyAction = tinyRule.actions.single() as PaperBotAction
+        // 1) Min-notional skip is recorded in skipLog
+        assertNull(engine.openPosition(tinyRule, tinyAction, sampleRow("TINYUSDT", livePrice = 100.0, updatedAtMs = 2_000_000L)))
+        assertEquals(1, engine.skipLog.value.size)
+        assertTrue(engine.skipLog.value.first().reason.contains("minNotional"))
+        assertEquals("short_oineg_eff1x_bot_5m", engine.skipLog.value.first().ruleId)
+
+        // 2) Previously silent invalid-side skip is also recorded
+        val badSideAction = tinyAction.copy(side = "FLAT")
+        assertNull(engine.openPosition(tinyRule, badSideAction, sampleRow("OKUSDT", livePrice = 100.0, updatedAtMs = 2_005_000L)))
+        assertEquals(2, engine.skipLog.value.size)
+        assertTrue(engine.skipLog.value.first().reason.contains("invalid side"))
+
+        // 3) Successful open clears _lastSkipReason, but preserves skipLog!
+        val okPos = engine.openPosition(tinyRule, tinyAction, sampleRow("OKUSDT", livePrice = 100.0, updatedAtMs = 2_010_000L))
+        assertNotNull(okPos)
+        assertNull(engine.lastSkipReason.value)
+        assertEquals(2, engine.skipLog.value.size)
+
+        // 4) Reloading from disk preserves skipLog AND archive JSON remains strictly unchanged schema
+        val reloaded = PaperBotEngine(file, cache)
+        assertEquals(2, reloaded.skipLog.value.size)
+        assertEquals(1, reloaded.openPositions.value.size)
+        val archiveJson = reloaded.exportArchiveJson()
+        assertFalse(archiveJson.contains("skipLog"))
+        assertFalse(archiveJson.contains("minNotional"))
+        val csvLines = reloaded.exportClosedPositionsCsv().trimEnd().lines()
+        assertEquals(1, csvLines.size)
+        assertTrue(csvLines[0].endsWith(",exportSchemaVersion"))
+
+        // 5) clearSkipLog clears both memory and sidecar file
+        reloaded.clearSkipLog()
+        assertTrue(reloaded.skipLog.value.isEmpty())
+        assertTrue(PaperBotEngine(file, cache).skipLog.value.isEmpty())
+    }
 }

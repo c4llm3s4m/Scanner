@@ -26,6 +26,7 @@ import com.siam.perpradarscanner.data.rule.LiteRtRuleCompiler
 import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
+import com.siam.perpradarscanner.data.rule.PaperBotSkipEntry
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
@@ -133,6 +134,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     val paperEquityUsd: StateFlow<Double> = runtime.paperEquityUsd
     val paperAccountEpoch: StateFlow<PaperBotAccountEpoch> = runtime.paperAccountEpoch
     val paperBotLastSkipReason: StateFlow<String?> = runtime.paperBotLastSkipReason
+    val paperBotSkipLog: StateFlow<List<PaperBotSkipEntry>> = runtime.paperBotSkipLog
     val compilerStatus: StateFlow<RuleCompilerStatus> = ruleCompiler.status
     val mlHarvestStatus: StateFlow<MlHarvestStatusSnapshot> = runtime.mlHarvestStatus
     val lifecycleState: StateFlow<RuntimeLifecycleState> = runtime.lifecycleState
@@ -467,6 +469,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     fun setBotMaxOpenPositionsPerRule(value: Int) = runtime.setBotMaxOpenPositionsPerRule(value)
 
     fun setBotDisableDca(disabled: Boolean) = runtime.setBotDisableDca(disabled)
+
+    fun clearPaperBotSkipLog() = runtime.clearPaperBotSkipLog()
 
     fun clearResolvedOutcomes() = runtime.clearResolvedOutcomes()
 

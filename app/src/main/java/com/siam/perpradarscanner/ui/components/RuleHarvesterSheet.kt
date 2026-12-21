@@ -107,6 +107,7 @@ import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
+import com.siam.perpradarscanner.data.rule.PaperBotSkipEntry
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RecordedScanPoint
@@ -114,6 +115,7 @@ import com.siam.perpradarscanner.data.rule.RuleAction
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
 import com.siam.perpradarscanner.data.rule.RuleCondition
+import com.siam.perpradarscanner.data.rule.RuleEvaluationTrace
 import com.siam.perpradarscanner.data.rule.RuleEventRecorder
 import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.RuleSkipStats
@@ -183,6 +185,8 @@ fun RuleHarvesterSheet(
     botMaxOpenPositionsPerRule: Int = PaperBotEngine.DEFAULT_MAX_POSITIONS_PER_RULE,
     botDisableDca: Boolean = PaperBotEngine.DEFAULT_DISABLE_DCA,
     botLastSkipReason: String? = null,
+    botSkipLog: List<PaperBotSkipEntry> = emptyList(),
+    evaluationTraces: List<RuleEvaluationTrace> = emptyList(),
     mlHarvestStatus: MlHarvestStatusSnapshot = MlHarvestStatusSnapshot(),
     lifecycleState: RuntimeLifecycleState = RuntimeLifecycleState(),
     compilerStatus: RuleCompilerStatus,
@@ -213,6 +217,7 @@ fun RuleHarvesterSheet(
     onUpdateBotMaxConcurrentPositions: (Int) -> Unit = {},
     onUpdateBotMaxOpenPositionsPerRule: (Int) -> Unit = {},
     onSetBotDisableDca: (Boolean) -> Unit = {},
+    onClearBotSkipLog: () -> Unit = {},
     onSetMlHarvestEnabled: (Boolean) -> Unit = {},
     onSetMlHarvest5m: (Boolean) -> Unit = {},
     onSetMlHarvest30m: (Boolean) -> Unit = {},
@@ -457,12 +462,15 @@ fun RuleHarvesterSheet(
                 RuleHarvesterTab.BOTS -> BotsTabContent(
                     openPositions = openPositions,
                     closedPositions = closedPositions,
+                    rules = rules,
                     virtualEquityUsd = virtualEquityUsd,
                     accountEpoch = accountEpoch,
                     maxConcurrentPositions = botMaxConcurrentPositions,
                     maxOpenPositionsPerRule = botMaxOpenPositionsPerRule,
                     disableDca = botDisableDca,
                     lastSkipReason = botLastSkipReason,
+                    skipLog = botSkipLog,
+                    evaluationTraces = evaluationTraces,
                     onExportBotTradesCsv = onExportBotTradesCsv,
                     onExportBotLedgerJsonl = onExportBotLedgerJsonl,
                     onClosePosition = onClosePosition,
@@ -470,6 +478,7 @@ fun RuleHarvesterSheet(
                     onUpdateMaxConcurrentPositions = onUpdateBotMaxConcurrentPositions,
                     onUpdateMaxOpenPositionsPerRule = onUpdateBotMaxOpenPositionsPerRule,
                     onSetDisableDca = onSetBotDisableDca,
+                    onClearSkipLog = onClearBotSkipLog,
                     modifier = Modifier.weight(1f, fill = false)
                 )
 
@@ -1564,6 +1573,7 @@ private fun EventTrajectoryTable(
                 TrajectoryCell("Trade", 52.dp, GrayText, FontWeight.Bold, TextAlign.End)
                 TrajectoryCell("OI Δ%", 66.dp, GrayText, FontWeight.Bold, TextAlign.End)
                 TrajectoryCell("Effort", 58.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                TrajectoryCell("ClsEff", 58.dp, GrayText, FontWeight.Bold, TextAlign.End)
                 TrajectoryCell("24h Δ%", 68.dp, GrayText, FontWeight.Bold, TextAlign.End)
             }
 
@@ -1689,6 +1699,19 @@ private fun EventTrajectoryTable(
                         width = 58.dp,
                         color = if (pt.effortRatio >= 1.25) CyanAbsorption else LightText,
                         fontWeight = FontWeight.Normal,
+                        align = TextAlign.End
+                    )
+                    val closedEff = pt.closedEffortRatio?.takeIf { it.isFinite() }
+                    TrajectoryCell(
+                        text = closedEff?.let { TelemetryFormat.effort(it) } ?: "—",
+                        width = 58.dp,
+                        color = when {
+                            closedEff == null -> MutedText
+                            closedEff >= 1.25 -> CyanAbsorption
+                            closedEff >= 1.0 -> GreenPositive
+                            else -> LightText
+                        },
+                        fontWeight = if (closedEff != null && closedEff >= 1.0) FontWeight.SemiBold else FontWeight.Normal,
                         align = TextAlign.End
                     )
                     TrajectoryCell(
@@ -2758,12 +2781,15 @@ private fun formatEventTimestamp(timestampMs: Long): String {
 private fun BotsTabContent(
     openPositions: List<PaperBotPosition>,
     closedPositions: List<PaperBotPosition>,
+    rules: List<TelemetryRule>,
     virtualEquityUsd: Double,
     accountEpoch: PaperBotAccountEpoch,
     maxConcurrentPositions: Int,
     maxOpenPositionsPerRule: Int,
     disableDca: Boolean,
     lastSkipReason: String?,
+    skipLog: List<PaperBotSkipEntry>,
+    evaluationTraces: List<RuleEvaluationTrace>,
     onExportBotTradesCsv: () -> String,
     onExportBotLedgerJsonl: () -> String,
     onClosePosition: (String) -> Unit,
@@ -2771,6 +2797,7 @@ private fun BotsTabContent(
     onUpdateMaxConcurrentPositions: (Int) -> Unit,
     onUpdateMaxOpenPositionsPerRule: (Int) -> Unit,
     onSetDisableDca: (Boolean) -> Unit,
+    onClearSkipLog: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -3094,7 +3121,17 @@ private fun BotsTabContent(
         }
 
         val visibleClosedPositions = remember(closedPositions) { closedPositions.take(200) }
-        if (openPositions.isEmpty() && closedPositions.isEmpty()) {
+        val paperBotRuleIds = remember(rules) {
+            rules.filter { rule -> rule.actions.any { it is PaperBotAction } }
+                .map { it.id }
+                .toSet()
+        }
+        val botTraces = remember(evaluationTraces, paperBotRuleIds) {
+            evaluationTraces.filter { it.ruleId in paperBotRuleIds }.take(20)
+        }
+        val visibleSkips = remember(skipLog) { skipLog.take(20) }
+
+        if (openPositions.isEmpty() && closedPositions.isEmpty() && visibleSkips.isEmpty() && botTraces.isEmpty()) {
             EmptyTabNotice(
                 message = "No paper bot positions yet. Enabled rules with PAPER BOT actions (max 5x isolated) will simulate trades here."
             )
@@ -3104,6 +3141,155 @@ private fun BotsTabContent(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(bottom = 8.dp)
             ) {
+                if (openPositions.isEmpty() && closedPositions.isEmpty()) {
+                    item(key = "empty_bots_notice") {
+                        EmptyTabNotice(
+                            message = "No open or closed paper bot positions yet."
+                        )
+                    }
+                }
+
+                if (visibleSkips.isNotEmpty()) {
+                    item(key = "bot_skip_log") {
+                        Surface(
+                            color = CardBackground,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, GoldNeutral.copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Recent Bot Skips (${skipLog.size})",
+                                        style = MaterialTheme.typography.titleSmall.merge(TabularStyle),
+                                        color = GoldNeutral,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    TextButton(
+                                        onClick = onClearSkipLog,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.height(26.dp)
+                                    ) {
+                                        Text(
+                                            text = "Clear",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = GrayText
+                                        )
+                                    }
+                                }
+                                visibleSkips.forEach { skip ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(DebugPanelBg, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${skip.symbol} (${skip.timeframe}) · ${skip.side}${if (skip.isDca) " DCA" else ""}",
+                                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                                color = LightText,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = formatEventTimestamp(skip.timestampMs),
+                                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                                color = MutedText
+                                            )
+                                        }
+                                        Text(
+                                            text = "${skip.ruleName}: ${skip.reason}",
+                                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                            color = GoldNeutral
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (botTraces.isNotEmpty()) {
+                    item(key = "bot_eval_traces") {
+                        Surface(
+                            color = CardBackground,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Recent Bot Rule Traces (${botTraces.size})",
+                                    style = MaterialTheme.typography.titleSmall.merge(TabularStyle),
+                                    color = AccentBlue,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                botTraces.forEach { trace ->
+                                    val isCooldown = trace.outcome == "COOLDOWN_SUPPRESSED"
+                                    val outcomeColor = if (isCooldown) AmberWarning else CyanAbsorption
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .background(DebugPanelBg, RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "${trace.symbol} (${trace.timeframe}) · ${trace.outcome}",
+                                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                                color = outcomeColor,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            Text(
+                                                text = formatEventTimestamp(trace.evaluatedAtMs),
+                                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                                color = MutedText
+                                            )
+                                        }
+                                        Text(
+                                            text = buildString {
+                                                append(trace.ruleName)
+                                                if (trace.matchedConditionsSummary.isNotEmpty()) {
+                                                    append(" · ")
+                                                    append(trace.matchedConditionsSummary.joinToString(" • "))
+                                                }
+                                            },
+                                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                            color = GrayText,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if (openPositions.isNotEmpty()) {
                     item(key = "open_bots_header") {
                         Text(

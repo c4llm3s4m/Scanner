@@ -130,6 +130,10 @@ data class ScannerRowState(
     val barElapsedRatio: Double? = null,
     val effortPace: Double? = null,
     val closedEffortRatio: Double? = null,
+    val maxClosedEffortRatio20: Double? = null,
+    val srRangePos50: Double? = null,
+    val srRangePos20: Double? = null,
+    val srDistToLow20Pct: Double? = null,
     val oiDeltaStreakScans: Int = 0,
     val symbolCapturedAtMs: Long = 0L
 )

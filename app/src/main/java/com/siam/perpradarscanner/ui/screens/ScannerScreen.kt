@@ -66,11 +66,13 @@ fun ScannerScreen(
     val ruleSkipStats by viewModel.ruleSkipStats.collectAsState()
     val recordedEvents by viewModel.recordedEvents.collectAsState()
     val trackedOutcomes by viewModel.trackedOutcomes.collectAsState()
+    val evaluationTraces by viewModel.evaluationTraces.collectAsState()
     val openPaperPositions by viewModel.openPaperPositions.collectAsState()
     val closedPaperPositions by viewModel.closedPaperPositions.collectAsState()
     val paperEquityUsd by viewModel.paperEquityUsd.collectAsState()
     val paperAccountEpoch by viewModel.paperAccountEpoch.collectAsState()
     val paperBotLastSkipReason by viewModel.paperBotLastSkipReason.collectAsState()
+    val paperBotSkipLog by viewModel.paperBotSkipLog.collectAsState()
     val mlHarvestStatus by viewModel.mlHarvestStatus.collectAsState()
     val lifecycleState by viewModel.lifecycleState.collectAsState()
     val compilerStatus by viewModel.compilerStatus.collectAsState()
@@ -317,6 +319,8 @@ fun ScannerScreen(
             botMaxOpenPositionsPerRule = state.botMaxOpenPositionsPerRule,
             botDisableDca = state.botDisableDca,
             botLastSkipReason = paperBotLastSkipReason,
+            botSkipLog = paperBotSkipLog,
+            evaluationTraces = evaluationTraces,
             mlHarvestStatus = mlHarvestStatus,
             lifecycleState = lifecycleState,
             compilerStatus = compilerStatus,
@@ -338,6 +342,7 @@ fun ScannerScreen(
             onUpdateBotMaxConcurrentPositions = viewModel::setBotMaxConcurrentPositions,
             onUpdateBotMaxOpenPositionsPerRule = viewModel::setBotMaxOpenPositionsPerRule,
             onSetBotDisableDca = viewModel::setBotDisableDca,
+            onClearBotSkipLog = viewModel::clearPaperBotSkipLog,
             onSetMlHarvestEnabled = viewModel::setMlHarvestEnabled,
             onSetMlHarvest5m = viewModel::setMlHarvest5m,
             onSetMlHarvest30m = viewModel::setMlHarvest30m,

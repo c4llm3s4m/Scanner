@@ -74,6 +74,137 @@ object TelemetryDerivedMetrics {
         val ratio = totalVol / avgVol
         return if (ratio.isFinite()) ratio else null
     }
+
+    fun maxClosedEffortRatio20(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        if (klines.isEmpty()) return null
+        val cutoffMs = capturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+        val closed = klines.filter { it.closeTime <= cutoffMs }
+        if (closed.size < 2) return null
+
+        val startIdx = (closed.size - BASELINE_WINDOW_BARS).coerceAtLeast(1)
+        var maxRatio: Double? = null
+        for (idx in startIdx until closed.size) {
+            val bar = closed[idx]
+            val totalVol = bar.takerBuyBaseVolume + bar.takerSellBaseVolume
+            if (!totalVol.isFinite()) continue
+
+            val baselineStart = (idx - BASELINE_WINDOW_BARS).coerceAtLeast(0)
+            val precedingCount = idx - baselineStart
+            if (precedingCount <= 0) continue
+
+            var sumVol = 0.0
+            var allFinite = true
+            for (j in baselineStart until idx) {
+                val vol = closed[j].volume
+                if (!vol.isFinite()) {
+                    allFinite = false
+                    break
+                }
+                sumVol += vol
+            }
+            if (!allFinite) continue
+
+            val avgVol = sumVol / precedingCount.toDouble()
+            if (!avgVol.isFinite() || avgVol <= 0.0) continue
+
+            val ratio = totalVol / avgVol
+            if (ratio.isFinite()) {
+                maxRatio = if (maxRatio == null) ratio else maxOf(maxRatio, ratio)
+            }
+        }
+        return maxRatio
+    }
+
+    fun srRangePos50(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? = srRangePos(
+        klines = klines,
+        windowBars = 50,
+        capturedAtMs = capturedAtMs,
+        closeSettleMarginMs = closeSettleMarginMs
+    )
+
+    fun srRangePos20(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? = srRangePos(
+        klines = klines,
+        windowBars = 20,
+        capturedAtMs = capturedAtMs,
+        closeSettleMarginMs = closeSettleMarginMs
+    )
+
+    fun srRangePos(
+        klines: List<KlineCandle>,
+        windowBars: Int,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        if (windowBars <= 0 || klines.isEmpty()) return null
+        val cutoffMs = capturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+        val closed = klines.filter { it.closeTime <= cutoffMs }
+        if (closed.size < windowBars) return null
+
+        val window = closed.takeLast(windowBars)
+        val close = window.last().close
+        if (!close.isFinite()) return null
+
+        var minLow = Double.POSITIVE_INFINITY
+        var maxHigh = Double.NEGATIVE_INFINITY
+        for (bar in window) {
+            if (!bar.low.isFinite() || !bar.high.isFinite()) return null
+            if (bar.low < minLow) minLow = bar.low
+            if (bar.high > maxHigh) maxHigh = bar.high
+        }
+        if (!minLow.isFinite() || !maxHigh.isFinite() || maxHigh <= minLow) return null
+
+        val rangePos = (close - minLow) / (maxHigh - minLow)
+        return if (rangePos.isFinite()) rangePos else null
+    }
+
+    fun srDistToLow20Pct(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? = srDistToLowPct(
+        klines = klines,
+        windowBars = 20,
+        capturedAtMs = capturedAtMs,
+        closeSettleMarginMs = closeSettleMarginMs
+    )
+
+    fun srDistToLowPct(
+        klines: List<KlineCandle>,
+        windowBars: Int,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        if (windowBars <= 0 || klines.isEmpty()) return null
+        val cutoffMs = capturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+        val closed = klines.filter { it.closeTime <= cutoffMs }
+        if (closed.size < windowBars) return null
+
+        val window = closed.takeLast(windowBars)
+        val close = window.last().close
+        if (!close.isFinite()) return null
+
+        var minLow = Double.POSITIVE_INFINITY
+        for (bar in window) {
+            if (!bar.low.isFinite()) return null
+            if (bar.low < minLow) minLow = bar.low
+        }
+        if (!minLow.isFinite() || minLow <= 0.0) return null
+
+        val distPct = ((close - minLow) / minLow) * 100.0
+        return if (distPct.isFinite()) distPct else null
+    }
 }
 
 class OiDeltaStreakTracker {

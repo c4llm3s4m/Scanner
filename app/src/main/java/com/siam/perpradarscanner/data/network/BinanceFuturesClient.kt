@@ -116,6 +116,7 @@ class BinanceFuturesClient(
 ) {
     companion object {
         private const val EXCHANGE_INFO_TTL_MS = ExchangeInfoCache.TTL_MS
+        const val KLINES_FETCH_LIMIT = 55
 
         fun futuresDataPeriodFor(timeframe: String): String {
             val normalized = timeframe.trim().lowercase(Locale.US)
@@ -281,9 +282,10 @@ class BinanceFuturesClient(
         return json.decodeFromString(body)
     }
 
-    suspend fun fetchKlines(symbol: String, timeframe: String): List<KlineCandle> {
+    suspend fun fetchKlines(symbol: String, timeframe: String, limit: Int = KLINES_FETCH_LIMIT): List<KlineCandle> {
         val interval = Timeframe.fromApi(timeframe).apiValue
-        val body = executeGet("$baseUrl/fapi/v1/klines?symbol=$symbol&interval=$interval&limit=50")
+        val safeLimit = limit.coerceIn(1, 99)
+        val body = executeGet("$baseUrl/fapi/v1/klines?symbol=$symbol&interval=$interval&limit=$safeLimit")
         val root: JsonArray = json.parseToJsonElement(body).jsonArray
         return root.mapNotNull { elem ->
             val arr = elem.jsonArray

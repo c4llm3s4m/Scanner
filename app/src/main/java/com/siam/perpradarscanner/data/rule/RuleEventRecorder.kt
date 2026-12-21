@@ -93,7 +93,11 @@ data class RecordedScanPoint(
     val intensityRatio: Double = 0.0,
     val quoteVolume24h: Double = 0.0,
     val activeCandleOpen: Double = 0.0,
-    val exitClassification: String = ""
+    val exitClassification: String = "",
+    val closedEffortRatio: Double? = null,
+    val barElapsedRatio: Double? = null,
+    val effortPace: Double? = null,
+    val oiDeltaStreakScans: Int? = null
 ) {
     companion object {
         fun fromRow(row: ScannerRowState): RecordedScanPoint = RecordedScanPoint(
@@ -166,7 +170,11 @@ data class RecordedScanPoint(
                 row.card6.exitClassification.classification
             } else {
                 ""
-            }
+            },
+            closedEffortRatio = row.closedEffortRatio?.takeIf { it.isFinite() },
+            barElapsedRatio = row.barElapsedRatio?.takeIf { it.isFinite() },
+            effortPace = row.effortPace?.takeIf { it.isFinite() },
+            oiDeltaStreakScans = row.oiDeltaStreakScans
         )
     }
 }

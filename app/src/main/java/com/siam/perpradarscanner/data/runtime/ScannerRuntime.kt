@@ -47,6 +47,7 @@ import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
+import com.siam.perpradarscanner.data.rule.PaperBotSkipEntry
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RuleEvaluationTrace
@@ -213,6 +214,7 @@ class ScannerRuntime(private val application: Application) {
     val paperEquityUsd: StateFlow<Double> = paperBotEngine.virtualEquityUsd
     val paperAccountEpoch: StateFlow<PaperBotAccountEpoch> = paperBotEngine.accountEpoch
     val paperBotLastSkipReason: StateFlow<String?> = paperBotEngine.lastSkipReason
+    val paperBotSkipLog: StateFlow<List<PaperBotSkipEntry>> = paperBotEngine.skipLog
 
     private val _mlHarvestStatus = MutableStateFlow(mlHarvestStore.statusSnapshot())
     val mlHarvestStatus: StateFlow<MlHarvestStatusSnapshot> = _mlHarvestStatus.asStateFlow()
@@ -1359,6 +1361,27 @@ class ScannerRuntime(private val application: Application) {
             capturedAtMs = nowMs,
             closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
         )
+        val maxClosedEffort20Val = TelemetryDerivedMetrics.maxClosedEffortRatio20(
+            klines = session.klines,
+            capturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
+        // Use full fetched bundle.klines (>=50 strictly closed bars available without raising session/chart cap)
+        val srRangePos50Val = TelemetryDerivedMetrics.srRangePos50(
+            klines = bundle.klines,
+            capturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
+        val srRangePos20Val = TelemetryDerivedMetrics.srRangePos20(
+            klines = bundle.klines,
+            capturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
+        val srDistToLow20PctVal = TelemetryDerivedMetrics.srDistToLow20Pct(
+            klines = bundle.klines,
+            capturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
         val oiStreak = oiDeltaStreakTracker.updateAndGet(
             symbol = symbol,
             timeframe = timeframe,
@@ -1368,6 +1391,10 @@ class ScannerRuntime(private val application: Application) {
             barElapsedRatio = barElapsed,
             effortPace = effortPaceVal,
             closedEffortRatio = closedEffortVal,
+            maxClosedEffortRatio20 = maxClosedEffort20Val,
+            srRangePos50 = srRangePos50Val,
+            srRangePos20 = srRangePos20Val,
+            srDistToLow20Pct = srDistToLow20PctVal,
             oiDeltaStreakScans = oiStreak,
             symbolCapturedAtMs = nowMs
         )
@@ -1476,6 +1503,12 @@ class ScannerRuntime(private val application: Application) {
         prefs.setBotDisableDca(disabled)
         paperBotEngine.disableDca = disabled
         _runtimeState.update { it.copy(botDisableDca = disabled) }
+    }
+
+    fun clearPaperBotSkipLog() {
+        runtimeScope.launch(Dispatchers.IO) {
+            paperBotEngine.clearSkipLog()
+        }
     }
 
     fun clearResolvedOutcomes() {

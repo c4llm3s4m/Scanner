@@ -6,7 +6,7 @@ import java.util.Locale
 
 object MlHarvestCsvSchema {
 
-    const val SCHEMA_VERSION = 2
+    const val SCHEMA_VERSION = 3
 
     private data class ColumnSpec(
         val meta: MlHarvestSchemaColumn,
@@ -352,7 +352,17 @@ object MlHarvestCsvSchema {
             MlHarvestColumnTiming.CAPTURE_SNAPSHOT,
             nullable = false,
             notes = ">0 consecutive positive oiDeltaPercent scans; <0 consecutive negative; 0/null/NaN resets; in-memory per runtime"
-        ) { _, input, _ -> intStr(input.row.oiDeltaStreakScans) }
+        ) { _, input, _ -> intStr(input.row.oiDeltaStreakScans) },
+
+        // 12) Peak Closed Effort Ratio over last 20 closed bars (1 column, appended in schema v3)
+        col(
+            "maxClosedEffortRatio20",
+            "DOUBLE",
+            "x_baseline",
+            MlHarvestColumnTiming.CLOSED_BAR,
+            nullable = true,
+            notes = "max effort ratio over the last 20 strictly closed bars (each vs its preceding 20 closed bars); null if insufficient closed bars or zero/non-finite denominators"
+        ) { _, input, _ -> num(input.row.maxClosedEffortRatio20) }
     )
 
     val columns: List<MlHarvestSchemaColumn> = specs.map { it.meta }

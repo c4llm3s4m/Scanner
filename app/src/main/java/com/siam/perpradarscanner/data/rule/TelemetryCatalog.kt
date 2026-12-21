@@ -29,6 +29,10 @@ enum class NumericField(override val label: String) : TelemetryField {
     BAR_ELAPSED_RATIO("Bar Elapsed Ratio"),
     EFFORT_PACE("Effort Pace"),
     CLOSED_EFFORT_RATIO("Closed Effort Ratio"),
+    MAX_CLOSED_EFFORT_RATIO_20("Max Closed Effort Ratio (20b)"),
+    SR_RANGE_POS_50("S/R Range Pos (50b)"),
+    SR_RANGE_POS_20("S/R Range Pos (20b)"),
+    SR_DIST_TO_LOW_20_PCT("Dist to Low (20b) %"),
     OI_DELTA_STREAK_SCANS("OI Δ Streak (Scans)"),
     MARK_INDEX_BASIS("Mark/Index Basis %"),
     FUNDING_RATE("Funding Rate %")
@@ -86,6 +90,10 @@ object TelemetryExtractor {
             NumericField.BAR_ELAPSED_RATIO -> row.barElapsedRatio
             NumericField.EFFORT_PACE -> row.effortPace
             NumericField.CLOSED_EFFORT_RATIO -> row.closedEffortRatio
+            NumericField.MAX_CLOSED_EFFORT_RATIO_20 -> row.maxClosedEffortRatio20
+            NumericField.SR_RANGE_POS_50 -> row.srRangePos50
+            NumericField.SR_RANGE_POS_20 -> row.srRangePos20
+            NumericField.SR_DIST_TO_LOW_20_PCT -> row.srDistToLow20Pct
             NumericField.OI_DELTA_STREAK_SCANS -> row.oiDeltaStreakScans.toDouble()
             NumericField.MARK_INDEX_BASIS -> row.card6.markIndexBasisPct
             NumericField.FUNDING_RATE -> row.card6.fundingRatePct

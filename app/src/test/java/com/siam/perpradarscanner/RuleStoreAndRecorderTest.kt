@@ -2389,4 +2389,77 @@ class RuleStoreAndRecorderTest {
         loaded = RuleStore(rulesFile).rules.value.single { it.id == "probe_keep_id" }
         assertNull(loaded.timeframeFilter)
     }
+
+    @Test
+    fun recordedScanPoint_capturesDerivedMetrics_andDeserializesLegacyRowsWithNullDefaults() {
+        val rowWithDerived = sampleRow(symbol = "NEARUSDT", timeframe = "5m", updatedAtMs = 9_000_000L).copy(
+            closedEffortRatio = 1.42,
+            barElapsedRatio = 0.26,
+            effortPace = 1.85,
+            oiDeltaStreakScans = -3
+        )
+        val pt = RecordedScanPoint.fromRow(rowWithDerived)
+        assertEquals(1.42, pt.closedEffortRatio!!, 1e-9)
+        assertEquals(0.26, pt.barElapsedRatio!!, 1e-9)
+        assertEquals(1.85, pt.effortPace!!, 1e-9)
+        assertEquals(-3, pt.oiDeltaStreakScans)
+
+        // Non-finite derived doubles sanitize to null
+        val rowWithNaN = rowWithDerived.copy(
+            closedEffortRatio = Double.NaN,
+            barElapsedRatio = Double.POSITIVE_INFINITY,
+            effortPace = Double.NEGATIVE_INFINITY
+        )
+        val sanitizedPt = RecordedScanPoint.fromRow(rowWithNaN)
+        assertNull(sanitizedPt.closedEffortRatio)
+        assertNull(sanitizedPt.barElapsedRatio)
+        assertNull(sanitizedPt.effortPace)
+        assertEquals(-3, sanitizedPt.oiDeltaStreakScans)
+
+        // Legacy JSON without closedEffortRatio / barElapsedRatio / effortPace / oiDeltaStreakScans deserializes with null
+        val legacyJson = """
+            {
+              "recordedEvents": [
+                {
+                  "id": "evt_legacy_1",
+                  "ruleId": "short_oineg_eff1x_5m",
+                  "ruleName": "Short OI Neg Eff 1x",
+                  "tag": "RULE_TRIGGER",
+                  "symbol": "NEARUSDT",
+                  "timeframe": "5m",
+                  "triggeredAtMs": 9000000,
+                  "historyPoints": [
+                    {
+                      "timestampMs": 9000000,
+                      "livePrice": 3.5,
+                      "struct": 30,
+                      "tact": 25,
+                      "inv": 40,
+                      "crowd": 55,
+                      "trade": 65,
+                      "oiDeltaPct": -0.01,
+                      "oi20bPct": -0.5,
+                      "effortRatio": 0.45,
+                      "volScale": 1.1,
+                      "change24hPct": 2.0,
+                      "confirmedStage": "EARLY / ESTABLISHED BEAR",
+                      "oiRegime": "LONG EXIT",
+                      "flowRegime": "THIN-BID DROP"
+                    }
+                  ]
+                }
+              ],
+              "trackedOutcomes": []
+            }
+        """.trimIndent()
+        val eventsFile = File(tempFolder.root, "legacy_recorded_point.json")
+        eventsFile.writeText(legacyJson, Charsets.UTF_8)
+        val loadedRecorder = RuleEventRecorder(eventsFile, readOnly = true)
+        val loadedPoint = loadedRecorder.recordedEvents.value.single().historyPoints.single()
+        assertNull(loadedPoint.closedEffortRatio)
+        assertNull(loadedPoint.barElapsedRatio)
+        assertNull(loadedPoint.effortPace)
+        assertNull(loadedPoint.oiDeltaStreakScans)
+        assertEquals(0.45, loadedPoint.effortRatio, 1e-9)
+    }
 }
