@@ -62,7 +62,10 @@ data class PaperBotTriggerTelemetry(
     val isLongTrap: Boolean = false,
     val isShortTrap: Boolean = false,
     val latestRawMovePct: Double = 0.0,
-    val rawIntensityYardstick: Double = 0.0
+    val rawIntensityYardstick: Double = 0.0,
+    val closedDeltaPct: Double? = null,
+    val buySharePct: Double? = null,
+    val sellSharePct: Double? = null
 )
 
 @Serializable

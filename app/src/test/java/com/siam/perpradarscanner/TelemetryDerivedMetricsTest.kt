@@ -1,6 +1,7 @@
 package com.siam.perpradarscanner
 
 import com.siam.perpradarscanner.data.engine.OiDeltaStreakTracker
+import com.siam.perpradarscanner.data.engine.OiFlowRegimeEngine
 import com.siam.perpradarscanner.data.engine.OrderFlowWyckoffEngine
 import com.siam.perpradarscanner.data.engine.TelemetryDerivedMetrics
 import com.siam.perpradarscanner.data.model.BearSubStage
@@ -10,21 +11,27 @@ import com.siam.perpradarscanner.data.model.Card7OrderFlowRegimeState
 import com.siam.perpradarscanner.data.model.Card8FlowConsensusState
 import com.siam.perpradarscanner.data.model.CleanGateChecklist
 import com.siam.perpradarscanner.data.model.KlineCandle
+import com.siam.perpradarscanner.data.model.OpenInterestHistResponse
 import com.siam.perpradarscanner.data.model.ScannerRowState
 import com.siam.perpradarscanner.data.model.SymbolSession
 import com.siam.perpradarscanner.data.model.SymbolWindowHistory
 import com.siam.perpradarscanner.data.model.Timeframe
 import com.siam.perpradarscanner.data.model.ValtVolatilityState
 import com.siam.perpradarscanner.data.model.WyckoffDebugState
+import com.siam.perpradarscanner.data.rule.BooleanCondition
+import com.siam.perpradarscanner.data.rule.BooleanField
+import com.siam.perpradarscanner.data.rule.BooleanOp
 import com.siam.perpradarscanner.data.rule.ConditionGroup
 import com.siam.perpradarscanner.data.rule.NumericCondition
 import com.siam.perpradarscanner.data.rule.NumericField
 import com.siam.perpradarscanner.data.rule.NumericOp
+import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.RuleEvaluator
 import com.siam.perpradarscanner.data.rule.RuleJson
 import com.siam.perpradarscanner.data.rule.TagEventAction
 import com.siam.perpradarscanner.data.rule.TelemetryExtractor
 import com.siam.perpradarscanner.data.rule.TelemetryRule
+import kotlinx.serialization.SerializationException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -603,5 +610,525 @@ class TelemetryDerivedMetricsTest {
                 assertFalse(evaluator.evaluate(r, listOf(nanSrRow)).matched)
             }
         }
+    }
+
+    @Test
+    fun boundedBuySellMath_andClosedDeltaPct_enforceBoundsAndZeroVolGuards() {
+        // Exact UI example: 144.57K buy, 307.98K sell
+        val buy = 144_570.0
+        val sell = 307_980.0
+        val netDeltaPct = TelemetryDerivedMetrics.boundedNetDeltaPct(buy, sell)
+        val buyShare = TelemetryDerivedMetrics.buySharePct(netDeltaPct)
+        val sellShare = TelemetryDerivedMetrics.sellSharePct(netDeltaPct)
+        assertEquals(-36.1087, netDeltaPct, 1e-3)
+        assertEquals(31.9456, buyShare, 1e-3)
+        assertEquals(68.0543, sellShare, 1e-3)
+        assertEquals(100.0, buyShare + sellShare, 1e-9)
+
+        // Zero-volume & non-finite guards
+        assertEquals(0.0, TelemetryDerivedMetrics.boundedNetDeltaPct(0.0, 0.0), 0.0)
+        assertEquals(0.0, TelemetryDerivedMetrics.boundedNetDeltaPct(-5.0, 0.0), 0.0)
+        assertEquals(0.0, TelemetryDerivedMetrics.boundedNetDeltaPct(Double.NaN, 10.0), 0.0)
+        assertEquals(0.0, TelemetryDerivedMetrics.boundedNetDeltaPct(Double.POSITIVE_INFINITY, 10.0), 0.0)
+        assertEquals(50.0, TelemetryDerivedMetrics.buySharePct(0.0), 0.0)
+        assertEquals(50.0, TelemetryDerivedMetrics.sellSharePct(0.0), 0.0)
+        assertEquals(50.0, TelemetryDerivedMetrics.buySharePct(Double.NaN), 0.0)
+        assertEquals(50.0, TelemetryDerivedMetrics.sellSharePct(Double.NEGATIVE_INFINITY), 0.0)
+
+        // Clamping extremes to [-100, +100] and [0, 100]
+        assertEquals(100.0, TelemetryDerivedMetrics.boundedNetDeltaPct(100.0, 0.0), 0.0)
+        assertEquals(-100.0, TelemetryDerivedMetrics.boundedNetDeltaPct(0.0, 100.0), 0.0)
+        assertEquals(100.0, TelemetryDerivedMetrics.buySharePct(250.0), 0.0)
+        assertEquals(0.0, TelemetryDerivedMetrics.sellSharePct(250.0), 0.0)
+        assertEquals(0.0, TelemetryDerivedMetrics.buySharePct(-250.0), 0.0)
+        assertEquals(100.0, TelemetryDerivedMetrics.sellSharePct(-250.0), 0.0)
+
+        // closedDeltaPct strictly excludes open/forming bar & respects settle margin
+        val t0 = 1_700_000_000_000L
+        val closedBar = candle(openTime = t0, closeTime = t0 + 299_999L, volume = 100.0, takerBuyBaseVolume = 70.0) // +40%
+        val openBar = candle(openTime = t0 + 300_000L, closeTime = t0 + 599_999L, volume = 500.0, takerBuyBaseVolume = 0.0) // -100%
+        assertEquals(40.0, TelemetryDerivedMetrics.closedDeltaPct(listOf(closedBar, openBar), closedBar.closeTime + 2_500L)!!, 1e-9)
+        assertNull(TelemetryDerivedMetrics.closedDeltaPct(listOf(closedBar, openBar), closedBar.closeTime + 1_000L))
+        assertNull(TelemetryDerivedMetrics.closedDeltaPct(emptyList(), t0 + 600_000L))
+
+        val zeroVolClosed = candle(openTime = t0, closeTime = t0 + 299_999L, volume = 0.0, takerBuyBaseVolume = 0.0)
+        assertEquals(0.0, TelemetryDerivedMetrics.closedDeltaPct(listOf(zeroVolClosed), zeroVolClosed.closeTime + 5_000L)!!, 0.0)
+
+        // RuleJson + RuleEvaluator support CLOSED_DELTA_PCT with null/NaN safety
+        val ruleJson = """
+            [
+              {
+                "id": "closed_delta_test",
+                "name": "Closed Delta Rule",
+                "enabled": true,
+                "timeframeFilter": "5m",
+                "conditions": {
+                  "all": [
+                    { "type": "numeric", "field": "CLOSED_DELTA_PCT", "op": "LTE", "value": -20.0 }
+                  ]
+                },
+                "actions": [
+                  { "type": "tag_event", "tag": "SELL_PRESSURE" }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val parsed = RuleJson.decodeRules(ruleJson).single()
+        val evaluator = RuleEvaluator()
+        assertEquals("Closed Order Flow Δ%", NumericField.CLOSED_DELTA_PCT.label)
+        assertTrue(evaluator.evaluate(parsed, listOf(sampleRow().copy(closedDeltaPct = -36.1))).matched)
+        assertFalse(evaluator.evaluate(parsed, listOf(sampleRow().copy(closedDeltaPct = null))).matched)
+        assertFalse(evaluator.evaluate(parsed, listOf(sampleRow().copy(closedDeltaPct = Double.NaN))).matched)
+    }
+
+    @Test
+    fun closed5mContiguousGeometryFields_exactMath_gapNull_flatNull_andRuleNullSafety() {
+        val baseOpen = 1_700_000_000_000L
+        val step = TelemetryDerivedMetrics.STEP_5M_MS
+
+        fun bar(idx: Int, open: Double, high: Double, low: Double, close: Double, shiftMs: Long = 0L): KlineCandle {
+            val openTime = baseOpen + idx * step + shiftMs
+            return KlineCandle(
+                openTime = openTime,
+                open = open,
+                high = high,
+                low = low,
+                close = close,
+                volume = 100.0,
+                closeTime = openTime + step - 1L,
+                quoteVolume = 10_000.0,
+                trades = 100L,
+                takerBuyBaseVolume = 50.0,
+                takerBuyQuoteVolume = 5_000.0
+            )
+        }
+
+        // 50 contiguous closed 5m bars + 1 spiked open forming bar (must be excluded)
+        val closed50 = (0 until 50).map { idx ->
+            when (idx) {
+                5 -> bar(idx, open = 100.0, high = 120.0, low = 80.0, close = 100.0)   // sets 50b high=120, low=80
+                35 -> bar(idx, open = 100.0, high = 115.0, low = 90.0, close = 100.0)  // sets 20b high=115, low=90
+                48 -> bar(idx, open = 99.0, high = 102.0, low = 98.0, close = 100.0)   // close[t-1] = 100
+                49 -> bar(idx, open = 102.0, high = 106.0, low = 101.0, close = 105.0) // close[t] = 105 (open=102 to distinguish close-to-close!)
+                else -> bar(idx, open = 100.0, high = 103.0, low = 97.0, close = 100.0)
+            }
+        }
+        val formingBar = bar(50, open = 105.0, high = 999.0, low = 1.0, close = 500.0)
+        val klines = closed50 + formingBar
+        val capturedAtMs = closed50.last().closeTime + 5_000L
+
+        // Exact math checks
+        val srPos50 = TelemetryDerivedMetrics.closed5mSrRangePos50(klines, capturedAtMs)!!
+        val distLow20 = TelemetryDerivedMetrics.closed5mSrDistToLow20Pct(klines, capturedAtMs)!!
+        val width20 = TelemetryDerivedMetrics.closed5mRangeWidth20Pct(klines, capturedAtMs)!!
+        val ret1 = TelemetryDerivedMetrics.closed5mRet1Pct(klines, capturedAtMs)!!
+
+        // (105 - 80) / (120 - 80) = 25 / 40 = 0.625
+        assertEquals(0.625, srPos50, 1e-12)
+        // ((105 - 90) / 105) * 100 = 14.2857142857... (divides by close[t], NOT minLow20!)
+        assertEquals(((105.0 - 90.0) / 105.0) * 100.0, distLow20, 1e-12)
+        // ((115 - 90) / 105) * 100 = 23.8095238095...
+        assertEquals(((115.0 - 90.0) / 105.0) * 100.0, width20, 1e-12)
+        // ((105 / 100) - 1) * 100 = 5.0 (close-to-close, NOT (105 - 102) / 102 = 2.941%)
+        assertEquals(5.0, ret1, 1e-12)
+
+        // Within tolerance (1_000ms) stays valid
+        val slightJitter = closed50.dropLast(1) + bar(49, open = 102.0, high = 106.0, low = 101.0, close = 105.0, shiftMs = 1_000L)
+        assertNotNull(TelemetryDerivedMetrics.closed5mRet1Pct(slightJitter, slightJitter.last().closeTime + 5_000L))
+
+        // Timestamp gap between bars 10 and 11 (shift by +2_000ms -> dt > 300_000 + 1_000)
+        // 50b returns null, while 20b and ret1 still compute cleanly
+        val gapIn50 = closed50.mapIndexed { idx, k ->
+            if (idx >= 11) k.copy(openTime = k.openTime + 2_000L, closeTime = k.closeTime + 2_000L) else k
+        }
+        val gap50Capture = gapIn50.last().closeTime + 5_000L
+        assertNull(TelemetryDerivedMetrics.closed5mSrRangePos50(gapIn50, gap50Capture))
+        assertNotNull(TelemetryDerivedMetrics.closed5mSrDistToLow20Pct(gapIn50, gap50Capture))
+        assertNotNull(TelemetryDerivedMetrics.closed5mRangeWidth20Pct(gapIn50, gap50Capture))
+        assertNotNull(TelemetryDerivedMetrics.closed5mRet1Pct(gapIn50, gap50Capture))
+
+        // Gap inside last 20 bars (between 40 and 41): 50b & 20b return null, ret1 still computes
+        val gapIn20 = closed50.mapIndexed { idx, k ->
+            if (idx >= 41) k.copy(openTime = k.openTime + 5_000L, closeTime = k.closeTime + 5_000L) else k
+        }
+        val gap20Capture = gapIn20.last().closeTime + 5_000L
+        assertNull(TelemetryDerivedMetrics.closed5mSrRangePos50(gapIn20, gap20Capture))
+        assertNull(TelemetryDerivedMetrics.closed5mSrDistToLow20Pct(gapIn20, gap20Capture))
+        assertNull(TelemetryDerivedMetrics.closed5mRangeWidth20Pct(gapIn20, gap20Capture))
+        assertNotNull(TelemetryDerivedMetrics.closed5mRet1Pct(gapIn20, gap20Capture))
+
+        // Gap between t-1 and t (missing 1 bar): ALL 4 return null
+        val gapAtTail = closed50.dropLast(1) + bar(50, open = 102.0, high = 106.0, low = 101.0, close = 105.0)
+        val gapTailCapture = gapAtTail.last().closeTime + 5_000L
+        assertNull(TelemetryDerivedMetrics.closed5mSrRangePos50(gapAtTail, gapTailCapture))
+        assertNull(TelemetryDerivedMetrics.closed5mSrDistToLow20Pct(gapAtTail, gapTailCapture))
+        assertNull(TelemetryDerivedMetrics.closed5mRangeWidth20Pct(gapAtTail, gapTailCapture))
+        assertNull(TelemetryDerivedMetrics.closed5mRet1Pct(gapAtTail, gapTailCapture))
+
+        // Flat range (max_high_50 == min_low_50) -> srRangePos50 returns null
+        val flat50 = (0 until 50).map { idx -> bar(idx, open = 100.0, high = 100.0, low = 100.0, close = 100.0) }
+        val flatCapture = flat50.last().closeTime + 5_000L
+        assertNull(TelemetryDerivedMetrics.closed5mSrRangePos50(flat50, flatCapture))
+        assertEquals(0.0, TelemetryDerivedMetrics.closed5mSrDistToLow20Pct(flat50, flatCapture)!!, 1e-12)
+        assertEquals(0.0, TelemetryDerivedMetrics.closed5mRangeWidth20Pct(flat50, flatCapture)!!, 1e-12)
+        assertEquals(0.0, TelemetryDerivedMetrics.closed5mRet1Pct(flat50, flatCapture)!!, 1e-12)
+
+        // Rule DSL JSON parsing & null/NaN -> false evaluation
+        val rulesJson = """
+            [
+              {
+                "id": "s2_lite_long_v1_5m",
+                "name": "S2 Lite Long (5m)",
+                "enabled": true,
+                "timeframeFilter": "5m",
+                "conditions": {
+                  "all": [
+                    { "type": "numeric", "field": "CLOSED_5M_SR_RANGE_POS_50", "op": "GTE", "value": 0.5 },
+                    { "type": "numeric", "field": "CLOSED_5M_SR_DIST_TO_LOW_20_PCT", "op": "LTE", "value": 20.0 },
+                    { "type": "numeric", "field": "RANGE_WIDTH_20_PCT", "op": "GTE", "value": 10.0 },
+                    { "type": "numeric", "field": "RET_1_PCT", "op": "GT", "value": 0.0 }
+                  ]
+                },
+                "actions": [
+                  { "type": "tag_event", "tag": "S2_LITE_LONG", "trackOutcomeMinutes": 120 }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val parsedRule = RuleJson.decodeRules(rulesJson).single()
+        val evaluator = RuleEvaluator()
+
+        val matchingRow = sampleRow().copy(
+            closed5mSrRangePos50 = srPos50,
+            closed5mSrDistToLow20Pct = distLow20,
+            rangeWidth20Pct = width20,
+            ret1Pct = ret1
+        )
+        assertTrue(evaluator.evaluate(parsedRule, listOf(matchingRow)).matched)
+
+        // Each single field null or NaN forces match = false
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(closed5mSrRangePos50 = null))).matched)
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(closed5mSrDistToLow20Pct = null))).matched)
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(rangeWidth20Pct = null))).matched)
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(ret1Pct = null))).matched)
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(closed5mSrRangePos50 = Double.NaN))).matched)
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(closed5mSrDistToLow20Pct = Double.NaN))).matched)
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(rangeWidth20Pct = Double.POSITIVE_INFINITY))).matched)
+        assertFalse(evaluator.evaluate(parsedRule, listOf(matchingRow.copy(ret1Pct = Double.NEGATIVE_INFINITY))).matched)
+    }
+
+    @Test
+    fun s2LiteLongRuleJson_reportsKindDiscriminatorFailure_andRoundTripsWithType() {
+        val userPayloadWithKind = """
+            [
+              {
+                "id": "s2_lite_long_v1_5m",
+                "name": "S2-Lite Calm Highs + OI20 Expansion (5m)",
+                "enabled": false,
+                "timeframeFilter": "5m",
+                "cooldownScans": 24,
+                "conditions": {
+                  "all": [
+                    { "kind": "boolean", "field": "IS_DEAD_MARKET", "op": "IS", "value": false },
+                    { "kind": "numeric", "field": "CLOSED_5M_SR_RANGE_POS_50", "op": "GT", "value": 0.9266 },
+                    { "kind": "numeric", "field": "RET_1_PCT", "op": "GTE", "value": -2.892 },
+                    { "kind": "numeric", "field": "RET_1_PCT", "op": "LTE", "value": 2.892 },
+                    { "kind": "numeric", "field": "CLOSED_5M_SR_DIST_TO_LOW_20_PCT", "op": "GT", "value": 2.85 },
+                    { "kind": "numeric", "field": "CLOSED_5M_SR_DIST_TO_LOW_20_PCT", "op": "LTE", "value": 9.777 },
+                    { "kind": "numeric", "field": "RANGE_WIDTH_20_PCT", "op": "GT", "value": 3.05 },
+                    { "kind": "numeric", "field": "OI_DELTA_PCT", "op": "GT", "value": 0.0 },
+                    { "kind": "numeric", "field": "OI_20B_PCT", "op": "GT", "value": 0.20 }
+                  ],
+                  "any": []
+                },
+                "actions": [
+                  {
+                    "type": "paper_bot",
+                    "side": "LONG",
+                    "maxLeverage": 3,
+                    "stopLossPct": 2.0,
+                    "takeProfitPct": 20.0,
+                    "positionRiskPct": 0.5,
+                    "isolatedMarginOnly": true,
+                    "exitOnContradictoryFlags": false,
+                    "exitConditions": null,
+                    "invalidationThreshold": 75,
+                    "invalidationConfirmationScans": 2,
+                    "maxDcaEntries": 1,
+                    "minDcaStepPct": 0.8,
+                    "dcaRiskPct": 0.5,
+                    "maxHoldMinutes": 120
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        // 1) Exact payload using "kind" fails because RuleJson.classDiscriminator == "type"
+        var kindError: Throwable? = null
+        try {
+            RuleJson.decodeRules(userPayloadWithKind)
+        } catch (t: SerializationException) {
+            kindError = t
+        }
+        assertNotNull("Expected SerializationException for 'kind' discriminator", kindError)
+        println("KIND_ERROR: ${kindError!!.message}")
+
+        // 2) Same payload with "kind" -> "type" decodes cleanly and survives full round-trip
+        val validPayload = userPayloadWithKind.replace("\"kind\":", "\"type\":")
+        val decoded = RuleJson.decodeRules(validPayload)
+        val reencoded = RuleJson.encodeRules(decoded)
+        val roundTripped = RuleJson.decodeRules(reencoded).single()
+
+        assertEquals("s2_lite_long_v1_5m", roundTripped.id)
+        assertEquals("S2-Lite Calm Highs + OI20 Expansion (5m)", roundTripped.name)
+        assertFalse(roundTripped.enabled)
+        assertEquals("5m", roundTripped.timeframeFilter)
+        assertEquals(24, roundTripped.cooldownScans)
+        assertTrue(roundTripped.conditions.any.isEmpty())
+        assertEquals(9, roundTripped.conditions.all.size)
+
+        val expectedAll = listOf(
+            BooleanCondition(BooleanField.IS_DEAD_MARKET, BooleanOp.IS, false),
+            NumericCondition(NumericField.CLOSED_5M_SR_RANGE_POS_50, NumericOp.GT, 0.9266),
+            NumericCondition(NumericField.RET_1_PCT, NumericOp.GTE, -2.892),
+            NumericCondition(NumericField.RET_1_PCT, NumericOp.LTE, 2.892),
+            NumericCondition(NumericField.CLOSED_5M_SR_DIST_TO_LOW_20_PCT, NumericOp.GT, 2.85),
+            NumericCondition(NumericField.CLOSED_5M_SR_DIST_TO_LOW_20_PCT, NumericOp.LTE, 9.777),
+            NumericCondition(NumericField.RANGE_WIDTH_20_PCT, NumericOp.GT, 3.05),
+            NumericCondition(NumericField.OI_DELTA_PCT, NumericOp.GT, 0.0),
+            NumericCondition(NumericField.OI_20B_PCT, NumericOp.GT, 0.20)
+        )
+        assertEquals(expectedAll, roundTripped.conditions.all)
+
+        val bot = roundTripped.actions.single() as PaperBotAction
+        assertEquals("LONG", bot.side)
+        assertEquals(3, bot.maxLeverage)
+        assertEquals(2.0, bot.stopLossPct, 0.0)
+        assertEquals(20.0, bot.takeProfitPct, 0.0)
+        assertEquals(0.5, bot.positionRiskPct, 0.0)
+        assertTrue(bot.isolatedMarginOnly)
+        assertFalse(bot.exitOnContradictoryFlags)
+        assertNull(bot.exitConditions)
+        assertEquals(75, bot.invalidationThreshold)
+        assertEquals(2, bot.invalidationConfirmationScans)
+        assertEquals(1, bot.maxDcaEntries)
+        assertEquals(0.8, bot.minDcaStepPct, 0.0)
+        assertEquals(0.5, bot.dcaRiskPct, 0.0)
+        assertEquals(120, bot.maxHoldMinutes)
+    }
+
+    @Test
+    fun printClosed5mParitySnapshot_forPerpRadarMlDiff() {
+        val symbol = "SOLUSDT"
+        val step = TelemetryDerivedMetrics.STEP_5M_MS
+        // Exact UTC 5m boundary: 2026-12-22T12:00:00Z
+        val startOpenMs = 1_797_940_800_000L
+        val barCount = 55 // 54 strictly closed bars + 1 open forming bar
+
+        val klines = (0 until barCount).map { idx ->
+            val openTime = startOpenMs + idx * step
+            val closeTime = openTime + step - 1L
+            val drift = idx * 0.25 + ((idx % 7) - 3) * 0.40
+            val open = 150.0 + drift
+            val close = open + if (idx == 53) 1.15 else ((idx % 5) - 2) * 0.35
+            val high = maxOf(open, close) + 0.80 + (idx % 4) * 0.25
+            val low = minOf(open, close) - 0.70 - (idx % 3) * 0.30
+            val vol = 10_000.0 + (idx % 6) * 1_500.0
+            KlineCandle(
+                openTime = openTime,
+                open = open,
+                high = high,
+                low = low,
+                close = close,
+                volume = vol,
+                closeTime = closeTime,
+                quoteVolume = vol * close,
+                trades = 500L,
+                takerBuyBaseVolume = vol * 0.56,
+                takerBuyQuoteVolume = vol * 0.56 * close
+            )
+        }
+        val targetClosedBar = klines[53]
+        val capturedAtMs = targetClosedBar.closeTime + 5_000L // bar[54] is still open/forming
+
+        val oiHist = klines.mapIndexed { idx, k ->
+            val oi = 1_000_000.0 + idx * 2_500.0 + (idx % 5) * 400.0
+            OpenInterestHistResponse(
+                symbol = symbol,
+                sumOpenInterest = "%.4f".format(java.util.Locale.US, oi),
+                sumOpenInterestValue = "%.4f".format(java.util.Locale.US, oi * k.close),
+                timestamp = k.openTime
+            )
+        }
+
+        // Compute new strictly causal closed-5m geometry fields
+        val c5mSrPos50 = TelemetryDerivedMetrics.closed5mSrRangePos50(klines, capturedAtMs)
+        val c5mDistLow20 = TelemetryDerivedMetrics.closed5mSrDistToLow20Pct(klines, capturedAtMs)
+        val rangeWidth20 = TelemetryDerivedMetrics.closed5mRangeWidth20Pct(klines, capturedAtMs)
+        val ret1 = TelemetryDerivedMetrics.closed5mRet1Pct(klines, capturedAtMs)
+
+        // Legacy Phase 1 fields (for side-by-side comparison)
+        val legacySrPos50 = TelemetryDerivedMetrics.srRangePos50(klines, capturedAtMs)
+        val legacyDistLow20 = TelemetryDerivedMetrics.srDistToLow20Pct(klines, capturedAtMs)
+
+        // Live OiFlowRegimeEngine fields (OI_DELTA_PCT, OI_20B_PCT)
+        val session = SymbolSession(symbol)
+        session.updateTelemetry(
+            timeframe = "5m",
+            livePrice = klines.last().close,
+            quoteVolume24h = 250_000_000.0,
+            priceChange24hPct = 2.4,
+            premiumIndex = null,
+            openInterestHist = oiHist,
+            globalLongShort = emptyList(),
+            topTraderPosition = emptyList(),
+            klines = klines,
+            nowMs = capturedAtMs
+        )
+        OiFlowRegimeEngine.seedAndAppendLiveSnapshot(
+            session = session,
+            liveOi = oiHist.last().oiContractsDouble,
+            nowMs = capturedAtMs
+        )
+        val card6 = OiFlowRegimeEngine.evaluate(
+            session = session,
+            timeframe = "5m",
+            smpeState = Card3SmpeState(),
+            ofState = Card7OrderFlowRegimeState(),
+            nowMs = capturedAtMs
+        )
+
+        // Reference build_causal_panel() OI formulas aligned to closed bar[53]
+        val oiT = oiHist[53].oiContractsDouble
+        val oiTm1 = oiHist[52].oiContractsDouble
+        val oiTm20 = oiHist[33].oiContractsDouble
+        val refOiDeltaPct = ((oiT / oiTm1) - 1.0) * 100.0
+        val refOiDelta20Pct = ((oiT / oiTm20) - 1.0) * 100.0
+
+        val c5mOiDeltaPct = TelemetryDerivedMetrics.closed5mOiDeltaPct(klines, oiHist, capturedAtMs)
+        val c5mOiDelta20Pct = TelemetryDerivedMetrics.closed5mOiDelta20Pct(klines, oiHist, capturedAtMs)
+
+        assertNotNull(c5mSrPos50)
+        assertNotNull(c5mDistLow20)
+        assertNotNull(rangeWidth20)
+        assertNotNull(ret1)
+        assertNotNull(c5mOiDeltaPct)
+        assertNotNull(c5mOiDelta20Pct)
+        assertEquals(refOiDeltaPct, c5mOiDeltaPct!!, 1e-12)
+        assertEquals(refOiDelta20Pct, c5mOiDelta20Pct!!, 1e-12)
+
+        fun fmt(v: Double?): String = v?.let { "%.8f".format(java.util.Locale.US, it) } ?: "null"
+
+        println("=== CLOSED-5M PARITY SNAPSHOT (PerpRadarScanner vs build_causal_panel) ===")
+        println("symbol=$symbol | barCloseTimeMs=${targetClosedBar.closeTime} | capturedAtMs=$capturedAtMs")
+        println("  CLOSED_5M_SR_RANGE_POS_50       = ${fmt(c5mSrPos50)}   (legacy SR_RANGE_POS_50       = ${fmt(legacySrPos50)})")
+        println("  CLOSED_5M_SR_DIST_TO_LOW_20_PCT = ${fmt(c5mDistLow20)}   (legacy SR_DIST_TO_LOW_20_PCT = ${fmt(legacyDistLow20)})")
+        println("  RANGE_WIDTH_20_PCT              = ${fmt(rangeWidth20)}")
+        println("  RET_1_PCT                       = ${fmt(ret1)}")
+        println("  CLOSED_5M_OI_DELTA_PCT          = ${fmt(c5mOiDeltaPct)}   (closed-bar [t]/[t-1]-1 ref   = ${fmt(refOiDeltaPct)} | engine live = ${fmt(card6.oiDeltaPercent)})")
+        println("  CLOSED_5M_OI_20B_PCT            = ${fmt(c5mOiDelta20Pct)}   (closed-bar [t]/[t-20]-1 ref  = ${fmt(refOiDelta20Pct)} | engine 19-int = ${fmt(card6.oiDelta20Pct)})")
+        println(
+            "CSV: symbol,barCloseTimeMs,sr_range_pos_50,sr_dist_to_low_20_pct,range_width_20_pct,ret_1_pct,oi_delta_pct,oi_delta_20_pct"
+        )
+        println(
+            "ROW: $symbol,${targetClosedBar.closeTime},${fmt(c5mSrPos50)},${fmt(c5mDistLow20)},${fmt(rangeWidth20)},${fmt(ret1)},${fmt(c5mOiDeltaPct)},${fmt(c5mOiDelta20Pct)}"
+        )
+    }
+
+    @Test
+    fun closed5mOiDeltas_exact20Interval_backwardAsof_gapNull_andRuleNullSafety() {
+        val baseOpen = 1_700_000_000_000L
+        val step = TelemetryDerivedMetrics.STEP_5M_MS
+        val klines = (0 until 22).map { idx ->
+            val openTime = baseOpen + idx * step
+            candle(openTime = openTime, closeTime = openTime + step - 1L)
+        }
+        // 21 strictly closed bars [0..20] + 1 open forming bar [21]
+        val capturedAtMs = klines[20].closeTime + 5_000L
+
+        val oiHist = (0 until 22).map { idx ->
+            val oi = when (idx) {
+                0 -> 100.0   // t-20
+                1 -> 125.0   // t-19 (must NOT be used for 20-interval span!)
+                19 -> 200.0  // t-1
+                20 -> 210.0  // t
+                21 -> 999.0  // future OI after bar[20].closeTime (must be ignored!)
+                else -> 150.0
+            }
+            OpenInterestHistResponse(
+                symbol = "BTCUSDT",
+                sumOpenInterest = oi.toString(),
+                timestamp = klines[idx].openTime
+            )
+        }
+
+        // Exact 1-interval: ((210 / 200) - 1) * 100 = 5.0
+        assertEquals(5.0, TelemetryDerivedMetrics.closed5mOiDeltaPct(klines, oiHist, capturedAtMs)!!, 1e-12)
+        // Exact 20-interval: ((210 / 100) - 1) * 100 = 110.0 (NOT ((210 / 125) - 1) * 100 = 68.0!)
+        assertEquals(110.0, TelemetryDerivedMetrics.closed5mOiDelta20Pct(klines, oiHist, capturedAtMs)!!, 1e-12)
+
+        // Future OI timestamp strictly after bar[20].closeTime (even 1ms after) must be ignored
+        val withFutureSpike = oiHist + OpenInterestHistResponse(
+            symbol = "BTCUSDT",
+            sumOpenInterest = "999999.0",
+            timestamp = klines[20].closeTime + 1L
+        )
+        assertEquals(5.0, TelemetryDerivedMetrics.closed5mOiDeltaPct(klines, withFutureSpike, capturedAtMs)!!, 1e-12)
+        assertEquals(110.0, TelemetryDerivedMetrics.closed5mOiDelta20Pct(klines, withFutureSpike, capturedAtMs)!!, 1e-12)
+
+        // Insufficient bars: 20 closed bars -> 1-interval valid, 20-interval returns null
+        assertNotNull(TelemetryDerivedMetrics.closed5mOiDeltaPct(klines.take(20), oiHist, klines[19].closeTime + 5_000L))
+        assertNull(TelemetryDerivedMetrics.closed5mOiDelta20Pct(klines.take(20), oiHist, klines[19].closeTime + 5_000L))
+        assertNull(TelemetryDerivedMetrics.closed5mOiDeltaPct(klines.take(1), oiHist, klines[0].closeTime + 5_000L))
+
+        // Timestamp gap inside last 20 intervals -> 20b returns null while 1-interval stays valid
+        val gappedIn20 = klines.mapIndexed { idx, k ->
+            if (idx >= 5) k.copy(openTime = k.openTime + 2_000L, closeTime = k.closeTime + 2_000L) else k
+        }
+        val gappedCapture = gappedIn20[20].closeTime + 5_000L
+        assertNull(TelemetryDerivedMetrics.closed5mOiDelta20Pct(gappedIn20, oiHist, gappedCapture))
+        assertNotNull(TelemetryDerivedMetrics.closed5mOiDeltaPct(gappedIn20, oiHist, gappedCapture))
+
+        // Missing or <= 0 / NaN OI -> returns null (never coerced to 0.0)
+        assertNull(TelemetryDerivedMetrics.closed5mOiDeltaPct(klines, emptyList(), capturedAtMs))
+        val badPrevOi = oiHist.map { p ->
+            when (p.timestamp) {
+                klines[19].openTime -> p.copy(sumOpenInterest = "0.0")
+                klines[0].openTime -> p.copy(sumOpenInterest = "NaN")
+                else -> p
+            }
+        }
+        assertNull(TelemetryDerivedMetrics.closed5mOiDeltaPct(klines, badPrevOi, capturedAtMs))
+        assertNull(TelemetryDerivedMetrics.closed5mOiDelta20Pct(klines, badPrevOi, capturedAtMs))
+
+        // RuleJson + RuleEvaluator null/NaN safety for both fields
+        val rulesJson = """
+            [
+              {
+                "id": "closed_5m_oi_test",
+                "name": "Closed 5m OI Rule",
+                "enabled": true,
+                "timeframeFilter": "5m",
+                "conditions": {
+                  "all": [
+                    { "type": "numeric", "field": "CLOSED_5M_OI_DELTA_PCT", "op": "GT", "value": 0.0 },
+                    { "type": "numeric", "field": "CLOSED_5M_OI_20B_PCT", "op": "GT", "value": 0.2 }
+                  ]
+                },
+                "actions": [
+                  { "type": "tag_event", "tag": "OI_5M" }
+                ]
+              }
+            ]
+        """.trimIndent()
+        val parsed = RuleJson.decodeRules(rulesJson).single()
+        val evaluator = RuleEvaluator()
+        val okRow = sampleRow().copy(closed5mOiDeltaPct = 0.256, closed5mOiDelta20Pct = 4.614)
+        assertTrue(evaluator.evaluate(parsed, listOf(okRow)).matched)
+        assertFalse(evaluator.evaluate(parsed, listOf(okRow.copy(closed5mOiDeltaPct = null))).matched)
+        assertFalse(evaluator.evaluate(parsed, listOf(okRow.copy(closed5mOiDelta20Pct = null))).matched)
+        assertFalse(evaluator.evaluate(parsed, listOf(okRow.copy(closed5mOiDeltaPct = Double.NaN))).matched)
+        assertFalse(evaluator.evaluate(parsed, listOf(okRow.copy(closed5mOiDelta20Pct = Double.POSITIVE_INFINITY))).matched)
     }
 }

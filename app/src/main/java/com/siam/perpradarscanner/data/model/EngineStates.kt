@@ -76,6 +76,8 @@ data class Card7OrderFlowRegimeState(
     val activeRegimeColorHex: Long = 0xFF9CA3AF,
     val netDelta: Double = 0.0,
     val deltaPct: Double = 0.0,
+    val buySharePct: Double = 50.0,
+    val sellSharePct: Double = 50.0,
     val priceDeltaPct: Double = 0.0,
     val effortVsResult: String = "NORMAL EFFORT / AUCTION",
     val momentumLabel: String = "STABLE →",

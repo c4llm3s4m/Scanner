@@ -42,7 +42,9 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
@@ -91,6 +93,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.siam.perpradarscanner.data.engine.TelemetryDerivedMetrics
 import com.siam.perpradarscanner.data.ml.MlHarvestArchiveInfo
 import com.siam.perpradarscanner.data.ml.MlHarvestStatusSnapshot
 import com.siam.perpradarscanner.data.model.BearSubStage
@@ -108,6 +111,7 @@ import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
 import com.siam.perpradarscanner.data.rule.PaperBotSkipEntry
+import com.siam.perpradarscanner.data.rule.PreTriggerBackfillResult
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RecordedScanPoint
@@ -146,6 +150,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedWriter
 import java.io.File
+import java.io.InputStream
 import java.io.OutputStream
 import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
@@ -208,6 +213,9 @@ fun RuleHarvesterSheet(
         val res = RuleEventRecorder.writeBulkTrajectoriesCsv(writer, trackedOutcomes, recordedEvents)
         writer.flush()
         res
+    },
+    onBackfillPreTriggerCsv: (InputStream) -> PreTriggerBackfillResult = {
+        PreTriggerBackfillResult(updatedOutcomes = 0, restoredScanPoints = 0, parsedRows = 0)
     },
     onClearResolvedOutcomes: () -> Unit = {},
     onExportBotTradesCsv: () -> String,
@@ -455,6 +463,7 @@ fun RuleHarvesterSheet(
                     onExportCsv = onExportCsv,
                     onExportOutcomeCsv = onExportOutcomeCsv,
                     onExportBulkTrajectoriesCsvToStream = onExportBulkTrajectoriesCsvToStream,
+                    onBackfillPreTriggerCsv = onBackfillPreTriggerCsv,
                     onClearResolvedOutcomes = onClearResolvedOutcomes,
                     modifier = Modifier.weight(1f, fill = false)
                 )
@@ -1572,8 +1581,9 @@ private fun EventTrajectoryTable(
                 TrajectoryCell("Crowd", 54.dp, GrayText, FontWeight.Bold, TextAlign.End)
                 TrajectoryCell("Trade", 52.dp, GrayText, FontWeight.Bold, TextAlign.End)
                 TrajectoryCell("OI Δ%", 66.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("Effort", 58.dp, GrayText, FontWeight.Bold, TextAlign.End)
-                TrajectoryCell("ClsEff", 58.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                TrajectoryCell("Net Δ%", 60.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                TrajectoryCell("B/S %", 86.dp, GrayText, FontWeight.Bold, TextAlign.End)
+                TrajectoryCell("ClsΔ%", 60.dp, GrayText, FontWeight.Bold, TextAlign.End)
                 TrajectoryCell("24h Δ%", 68.dp, GrayText, FontWeight.Bold, TextAlign.End)
             }
 
@@ -1694,24 +1704,40 @@ private fun EventTrajectoryTable(
                         fontWeight = FontWeight.Normal,
                         align = TextAlign.End
                     )
+                    val netDeltaPct = if (pt.deltaPct.isFinite()) pt.deltaPct.coerceIn(-100.0, 100.0) else 0.0
+                    val buyShare = pt.buySharePct?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
+                        ?: TelemetryDerivedMetrics.buySharePct(netDeltaPct)
+                    val sellShare = pt.sellSharePct?.takeIf { it.isFinite() }?.coerceIn(0.0, 100.0)
+                        ?: TelemetryDerivedMetrics.sellSharePct(netDeltaPct)
+                    val closedDelta = pt.closedDeltaPct?.takeIf { it.isFinite() }?.coerceIn(-100.0, 100.0)
                     TrajectoryCell(
-                        text = TelemetryFormat.effort(pt.effortRatio),
-                        width = 58.dp,
-                        color = if (pt.effortRatio >= 1.25) CyanAbsorption else LightText,
+                        text = TelemetryFormat.signedPct(netDeltaPct, 1),
+                        width = 60.dp,
+                        color = when {
+                            netDeltaPct > 0.0 -> GreenPositive
+                            netDeltaPct < 0.0 -> CoralNegative
+                            else -> GrayText
+                        },
                         fontWeight = FontWeight.Normal,
                         align = TextAlign.End
                     )
-                    val closedEff = pt.closedEffortRatio?.takeIf { it.isFinite() }
                     TrajectoryCell(
-                        text = closedEff?.let { TelemetryFormat.effort(it) } ?: "—",
-                        width = 58.dp,
+                        text = "${"%.1f".format(Locale.US, buyShare)} / ${"%.1f".format(Locale.US, sellShare)}",
+                        width = 86.dp,
+                        color = LightText,
+                        fontWeight = FontWeight.Normal,
+                        align = TextAlign.End
+                    )
+                    TrajectoryCell(
+                        text = closedDelta?.let { TelemetryFormat.signedPct(it, 1) } ?: "--",
+                        width = 60.dp,
                         color = when {
-                            closedEff == null -> MutedText
-                            closedEff >= 1.25 -> CyanAbsorption
-                            closedEff >= 1.0 -> GreenPositive
-                            else -> LightText
+                            closedDelta == null -> MutedText
+                            closedDelta > 0.0 -> GreenPositive
+                            closedDelta < 0.0 -> CoralNegative
+                            else -> GrayText
                         },
-                        fontWeight = if (closedEff != null && closedEff >= 1.0) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (closedDelta != null) FontWeight.SemiBold else FontWeight.Normal,
                         align = TextAlign.End
                     )
                     TrajectoryCell(
@@ -1777,6 +1803,9 @@ private fun OutcomesTabContent(
     onExportCsv: () -> String,
     onExportOutcomeCsv: (String) -> String?,
     onExportBulkTrajectoriesCsvToStream: (OutputStream) -> BulkTrajectoryExportResult,
+    onBackfillPreTriggerCsv: (InputStream) -> PreTriggerBackfillResult = {
+        PreTriggerBackfillResult(updatedOutcomes = 0, restoredScanPoints = 0, parsedRows = 0)
+    },
     modifier: Modifier = Modifier,
     onClearResolvedOutcomes: () -> Unit = {}
 ) {
@@ -1785,9 +1814,42 @@ private fun OutcomesTabContent(
     val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
     var isSavingTrajectoryCsv by remember { mutableStateOf(false) }
+    var isBackfillingCsv by remember { mutableStateOf(false) }
     var isSharingOutcomesCsv by remember { mutableStateOf(false) }
+    val backfillCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        isBackfillingCsv = true
+        coroutineScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    onBackfillPreTriggerCsv(stream)
+                } ?: error("Unable to open selected CSV file.")
+            }
+            withContext(Dispatchers.Main) {
+                isBackfillingCsv = false
+                result.onSuccess { stats ->
+                    val msg = if (stats.updatedOutcomes > 0) {
+                        "Backfilled ${stats.updatedOutcomes} outcome(s) (+${stats.restoredScanPoints} pre-trigger scans)"
+                    } else {
+                        "No missing pre-trigger rows matched (${stats.parsedRows} CSV rows scanned)"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        "Backfill CSV failed: ${err.message ?: "Invalid CSV"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    }
     var statusFilter by rememberSaveable { mutableStateOf(OutcomeStatusFilter.ALL) }
-    var visibleLimit by remember(statusFilter) { mutableStateOf(200) }
+    var symbolQuery by rememberSaveable { mutableStateOf("") }
+    val normalizedSymbolQuery = symbolQuery.trim().uppercase(Locale.US)
+    var visibleLimit by remember(statusFilter, normalizedSymbolQuery) { mutableStateOf(200) }
     var showClearResolvedConfirm by remember { mutableStateOf(false) }
     val saveTrajectoriesLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("text/csv")
@@ -1823,11 +1885,16 @@ private fun OutcomesTabContent(
     val resolvedList = remember(outcomes) { outcomes.filter { it.isResolved && it.effectiveReturnPct != null } }
     val resolvedCount = resolvedList.size
     val pendingCount = totalCount - resolvedCount
-    val filteredOutcomes = remember(outcomes, resolvedList, statusFilter) {
-        when (statusFilter) {
+    val filteredOutcomes = remember(outcomes, resolvedList, statusFilter, normalizedSymbolQuery) {
+        val byStatus = when (statusFilter) {
             OutcomeStatusFilter.ALL -> outcomes
             OutcomeStatusFilter.RESOLVED -> resolvedList
             OutcomeStatusFilter.PENDING -> outcomes.filterNot { it.isResolved && it.effectiveReturnPct != null }
+        }
+        if (normalizedSymbolQuery.isEmpty()) {
+            byStatus
+        } else {
+            byStatus.filter { it.symbol.uppercase(Locale.US).contains(normalizedSymbolQuery) }
         }
     }
     val winCount = remember(resolvedList) {
@@ -2030,6 +2097,43 @@ private fun OutcomesTabContent(
                             )
                         }
 
+                        OutlinedButton(
+                            onClick = {
+                                if (!isBackfillingCsv) {
+                                    backfillCsvLauncher.launch(arrayOf("text/*", "application/octet-stream"))
+                                }
+                            },
+                            enabled = !isBackfillingCsv,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, CyanAbsorption.copy(alpha = 0.7f)),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = DebugPanelBg,
+                                contentColor = CyanAbsorption
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            if (isBackfillingCsv) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(12.dp),
+                                    strokeWidth = 1.8.dp,
+                                    color = CyanAbsorption
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Upload,
+                                    contentDescription = "Backfill Pre-Trigger CSV",
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = if (isBackfillingCsv) "Importing..." else "Backfill CSV",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
                         if (resolvedCount > 0) {
                             OutlinedButton(
                                 onClick = { showClearResolvedConfirm = true },
@@ -2058,80 +2162,138 @@ private fun OutcomesTabContent(
                     }
                 }
 
-                // Expressive Status Filter
-                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 30.dp) {
-                    val leadingShapes = ButtonGroupDefaults.connectedLeadingButtonShapes()
-                    val middleShapes = ButtonGroupDefaults.connectedMiddleButtonShapes()
-                    val trailingShapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
-                    val filters = OutcomeStatusFilter.entries
+                // Expressive Status Filter + Symbol Search
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 30.dp) {
+                        val leadingShapes = ButtonGroupDefaults.connectedLeadingButtonShapes()
+                        val middleShapes = ButtonGroupDefaults.connectedMiddleButtonShapes()
+                        val trailingShapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
+                        val filters = OutcomeStatusFilter.entries
 
-                    ButtonGroup(
-                        overflowIndicator = { menuState ->
-                            ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
-                        },
-                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        filters.forEachIndexed { index, filter ->
-                            val selected = statusFilter == filter
-                            val count = when (filter) {
-                                OutcomeStatusFilter.ALL -> totalCount
-                                OutcomeStatusFilter.RESOLVED -> resolvedCount
-                                OutcomeStatusFilter.PENDING -> pendingCount
-                            }
-                            val shapes = when (index) {
-                                0 -> leadingShapes
-                                filters.lastIndex -> trailingShapes
-                                else -> middleShapes
-                            }
-                            customItem(
-                                buttonGroupContent = {
-                                    val interactionSource = remember { MutableInteractionSource() }
-                                    ToggleButton(
-                                        checked = selected,
-                                        onCheckedChange = { statusFilter = filter },
-                                        modifier = Modifier.animateWidth(interactionSource),
-                                        buttonSize = ToggleButtonSize.ExtraSmall,
-                                        shapes = shapes,
-                                        colors = ToggleButtonDefaults.colors(
-                                            containerColor = DebugPanelBg,
-                                            contentColor = GrayText,
-                                            checkedContainerColor = AccentBlue,
-                                            checkedContentColor = LightText
-                                        ),
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (selected) AccentBlue else ElevatedBorder
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                                        interactionSource = interactionSource
-                                    ) {
-                                        Text(
-                                            text = "${filter.label} ($count)",
-                                            style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
-                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                            maxLines = 1
-                                        )
-                                    }
-                                },
-                                menuContent = { menuState ->
-                                    DropdownMenuItem(
-                                        text = {
+                        ButtonGroup(
+                            overflowIndicator = { menuState ->
+                                ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+                            },
+                            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            filters.forEachIndexed { index, filter ->
+                                val selected = statusFilter == filter
+                                val count = when (filter) {
+                                    OutcomeStatusFilter.ALL -> totalCount
+                                    OutcomeStatusFilter.RESOLVED -> resolvedCount
+                                    OutcomeStatusFilter.PENDING -> pendingCount
+                                }
+                                val shapes = when (index) {
+                                    0 -> leadingShapes
+                                    filters.lastIndex -> trailingShapes
+                                    else -> middleShapes
+                                }
+                                customItem(
+                                    buttonGroupContent = {
+                                        val interactionSource = remember { MutableInteractionSource() }
+                                        ToggleButton(
+                                            checked = selected,
+                                            onCheckedChange = { statusFilter = filter },
+                                            modifier = Modifier.animateWidth(interactionSource),
+                                            buttonSize = ToggleButtonSize.ExtraSmall,
+                                            shapes = shapes,
+                                            colors = ToggleButtonDefaults.colors(
+                                                containerColor = DebugPanelBg,
+                                                contentColor = GrayText,
+                                                checkedContainerColor = AccentBlue,
+                                                checkedContentColor = LightText
+                                            ),
+                                            border = BorderStroke(
+                                                1.dp,
+                                                if (selected) AccentBlue else ElevatedBorder
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            interactionSource = interactionSource
+                                        ) {
                                             Text(
                                                 text = "${filter.label} ($count)",
-                                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
-                                                color = if (selected) AccentBlue else LightText
+                                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 1
                                             )
-                                        },
-                                        onClick = {
-                                            menuState.dismiss()
-                                            statusFilter = filter
                                         }
-                                    )
-                                }
-                            )
+                                    },
+                                    menuContent = { menuState ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "${filter.label} ($count)",
+                                                    style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                                    color = if (selected) AccentBlue else LightText
+                                                )
+                                            },
+                                            onClick = {
+                                                menuState.dismiss()
+                                                statusFilter = filter
+                                            }
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
+
+                    OutlinedTextField(
+                        value = symbolQuery,
+                        onValueChange = { symbolQuery = it },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                text = "Search symbol (${filteredOutcomes.size})",
+                                style = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                                color = MutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "Search by symbol",
+                                tint = if (normalizedSymbolQuery.isNotEmpty()) AccentBlue else GrayText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        trailingIcon = if (symbolQuery.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { symbolQuery = "" },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Clear symbol search",
+                                        tint = GrayText,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        } else {
+                            null
+                        },
+                        textStyle = MaterialTheme.typography.labelSmall.merge(TabularStyle),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = AccentBlue,
+                            unfocusedBorderColor = ElevatedBorder,
+                            focusedTextColor = LightText,
+                            unfocusedTextColor = LightText,
+                            cursorColor = AccentBlue,
+                            focusedContainerColor = DebugPanelBg,
+                            unfocusedContainerColor = DebugPanelBg
+                        ),
+                        shape = RoundedCornerShape(8.dp)
+                    )
                 }
             }
         }
@@ -2141,10 +2303,14 @@ private fun OutcomesTabContent(
                 message = "No tracked outcomes yet. Enabled rules with TAG actions will register forward return targets here."
             )
         } else if (filteredOutcomes.isEmpty()) {
-            val emptyLabel = when (statusFilter) {
-                OutcomeStatusFilter.RESOLVED -> "No resolved outcomes yet. Pending targets will appear here once their tracking horizon completes."
-                OutcomeStatusFilter.PENDING -> "No pending outcomes right now. Switch to Resolved ($resolvedCount) or All to inspect completed targets."
-                OutcomeStatusFilter.ALL -> "No tracked outcomes yet."
+            val emptyLabel = if (normalizedSymbolQuery.isNotEmpty()) {
+                "No ${statusFilter.label.lowercase(Locale.US)} outcomes matching \"$normalizedSymbolQuery\"."
+            } else {
+                when (statusFilter) {
+                    OutcomeStatusFilter.RESOLVED -> "No resolved outcomes yet. Pending targets will appear here once their tracking horizon completes."
+                    OutcomeStatusFilter.PENDING -> "No pending outcomes right now. Switch to Resolved ($resolvedCount) or All to inspect completed targets."
+                    OutcomeStatusFilter.ALL -> "No tracked outcomes yet."
+                }
             }
             EmptyTabNotice(message = emptyLabel)
         } else {
@@ -2421,7 +2587,8 @@ private fun OutcomeCard(
 
                     val firstLabel = trajectory.steps.firstOrNull()?.scanLabel ?: "t0"
                     val lastLabel = trajectory.steps.lastOrNull()?.scanLabel ?: "t0"
-                    val isFallback = trajectory.historySource != RuleEventRecorder.HISTORY_SOURCE_RECORDED_EVENT
+                    val isCsvBackfill = trajectory.historySource == RuleEventRecorder.HISTORY_SOURCE_CSV_BACKFILL
+                    val isFallback = trajectory.historySource == RuleEventRecorder.HISTORY_SOURCE_TRIGGER_FALLBACK
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -2457,6 +2624,11 @@ private fun OutcomeCard(
                                     SheetSummaryPill(
                                         text = "SNAPSHOT ONLY",
                                         accent = AmberWarning
+                                    )
+                                } else if (isCsvBackfill) {
+                                    SheetSummaryPill(
+                                        text = "CSV BACKFILL",
+                                        accent = CyanAbsorption
                                     )
                                 }
                                 outcome.maxFavorableExcursionPct?.let { mfe ->
@@ -2563,6 +2735,12 @@ private fun OutcomeCard(
                                 text = "Trigger snapshot only — no matching recorded event found for pre-trigger history.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = GrayText
+                            )
+                        } else if (isCsvBackfill) {
+                            Text(
+                                text = "Pre-trigger scans restored from imported trajectories CSV (original t0 and post-trigger data preserved).",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyanAbsorption
                             )
                         } else if (trajectory.preTriggerPoints.size <= 2) {
                             val n = trajectory.preTriggerPoints.size

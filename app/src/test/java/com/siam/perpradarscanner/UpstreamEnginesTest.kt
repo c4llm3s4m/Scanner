@@ -115,6 +115,8 @@ class UpstreamEnginesTest {
         val state = OrderFlowWyckoffEngine.evaluate(session, "5m")
         assertEquals("EXPANSIVE BUYING", state.activeRegime)
         assertEquals(40.0, state.deltaPct, 0.01)
+        assertEquals(70.0, state.buySharePct, 0.01)
+        assertEquals(30.0, state.sellSharePct, 0.01)
         assertEquals(2.0, state.debugState.effortRatio, 0.01)
         assertEquals("BULLISH ALIGNED", state.directionalEfficiencyBias)
     }

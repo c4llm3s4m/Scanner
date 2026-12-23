@@ -6,7 +6,7 @@ import java.util.Locale
 
 object MlHarvestCsvSchema {
 
-    const val SCHEMA_VERSION = 3
+    const val SCHEMA_VERSION = 4
 
     private data class ColumnSpec(
         val meta: MlHarvestSchemaColumn,
@@ -362,7 +362,17 @@ object MlHarvestCsvSchema {
             MlHarvestColumnTiming.CLOSED_BAR,
             nullable = true,
             notes = "max effort ratio over the last 20 strictly closed bars (each vs its preceding 20 closed bars); null if insufficient closed bars or zero/non-finite denominators"
-        ) { _, input, _ -> num(input.row.maxClosedEffortRatio20) }
+        ) { _, input, _ -> num(input.row.maxClosedEffortRatio20) },
+
+        // 13) Bounded net delta % on latest strictly closed bar (1 column, appended in schema v4; no collinear buy/sell share columns)
+        col(
+            "closedDeltaPct",
+            "DOUBLE",
+            "pct",
+            MlHarvestColumnTiming.CLOSED_BAR,
+            nullable = true,
+            notes = "Bounded net delta pct [-100, +100] on the latest strictly closed bar (closeTime <= capturedAtMs - 2_000L); 0.0 if zero volume, null if no closed bar"
+        ) { _, input, _ -> num(input.row.closedDeltaPct) }
     )
 
     val columns: List<MlHarvestSchemaColumn> = specs.map { it.meta }

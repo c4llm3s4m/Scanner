@@ -334,6 +334,7 @@ fun ScannerScreen(
             onExportCsv = viewModel::exportRuleOutcomesCsv,
             onExportOutcomeCsv = viewModel::exportSingleOutcomeCsv,
             onExportBulkTrajectoriesCsvToStream = viewModel::exportBulkTrajectoriesCsvToStream,
+            onBackfillPreTriggerCsv = viewModel::backfillPreTriggerPointsFromCsv,
             onClearResolvedOutcomes = viewModel::clearResolvedOutcomes,
             onExportBotTradesCsv = viewModel::exportPaperBotTradesCsv,
             onExportBotLedgerJsonl = viewModel::exportPaperBotLedgerJsonl,

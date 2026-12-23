@@ -134,6 +134,13 @@ data class ScannerRowState(
     val srRangePos50: Double? = null,
     val srRangePos20: Double? = null,
     val srDistToLow20Pct: Double? = null,
+    val closed5mSrRangePos50: Double? = null,
+    val closed5mSrDistToLow20Pct: Double? = null,
+    val rangeWidth20Pct: Double? = null,
+    val ret1Pct: Double? = null,
+    val closed5mOiDeltaPct: Double? = null,
+    val closed5mOiDelta20Pct: Double? = null,
+    val closedDeltaPct: Double? = null,
     val pazBlendAb: Double? = null,
     val oiDeltaStreakScans: Int = 0,
     val symbolCapturedAtMs: Long = 0L

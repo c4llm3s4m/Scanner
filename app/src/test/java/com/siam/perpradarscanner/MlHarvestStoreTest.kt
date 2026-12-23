@@ -462,13 +462,22 @@ class MlHarvestStoreTest {
 
     @Test
     fun schemaV1ToV2Rollover_preserves181ColFile_writes185ColS2_andVerifiesZip() {
-        assertEquals(3, MlHarvestCsvSchema.SCHEMA_VERSION)
-        assertEquals(186, MlHarvestCsvSchema.columns.size)
+        assertEquals(4, MlHarvestCsvSchema.SCHEMA_VERSION)
+        assertEquals(187, MlHarvestCsvSchema.columns.size)
         val colNames = MlHarvestCsvSchema.columnNames
         assertEquals(
-            listOf("barElapsedRatio", "effortPace", "closedEffortRatio", "oiDeltaStreakScans", "maxClosedEffortRatio20"),
-            colNames.takeLast(5)
+            listOf(
+                "barElapsedRatio",
+                "effortPace",
+                "closedEffortRatio",
+                "oiDeltaStreakScans",
+                "maxClosedEffortRatio20",
+                "closedDeltaPct"
+            ),
+            colNames.takeLast(6)
         )
+        assertFalse("buySharePct" in colNames)
+        assertFalse("sellSharePct" in colNames)
         assertEquals("medianTradeability", colNames[180])
 
         val storeDir = tempFolder.newFolder("schema_v1_v2_roll_test")
@@ -562,14 +571,28 @@ class MlHarvestStoreTest {
         assertFalse(s2Lines[1].contains("Infinity"))
         assertTrue(s2Lines[1].endsWith(",,,-3"))
 
-        // Upgrade mid-day again to current schema_v3 (186 columns, appending maxClosedEffortRatio20)
+        // Upgrade mid-day again to schema_v3 (186 columns, appending maxClosedEffortRatio20)
         clock.set(Instant.parse("2026-12-18T14:15:10Z").toEpochMilli())
         val c3 = candle(
             openTime = Instant.parse("2026-12-18T14:10:00Z").toEpochMilli(),
             closeTime = Instant.parse("2026-12-18T14:14:59.999Z").toEpochMilli()
         )
         val v3Row = v2Row.copy(maxClosedEffortRatio20 = 3.25)
-        val storeV3 = MlHarvestStore(storeDir, clockMs = { clock.get() })
+        val v3Cols = MlHarvestCsvSchema.columns.take(186)
+        val v3Header = v3Cols.joinToString(",") { MlHarvestCsvSchema.escapeCsv(it.name) }
+        val v3Adapter = MlHarvestSchemaAdapter(
+            schemaVersion = 3,
+            headerLine = v3Header,
+            headerFingerprint = "legacy-schema-v3-186",
+            schemaDoc = MlHarvestSchemaDoc(3, "legacy-schema-v3-186", 186, v3Cols),
+            formatRow = { utcDate, inp, ctx ->
+                MlHarvestCsvSchema.formatRow(utcDate, inp, ctx)
+                    .split(",")
+                    .take(186)
+                    .joinToString(",")
+            }
+        )
+        val storeV3 = MlHarvestStore(storeDir, clockMs = { clock.get() }, schemaAdapter = v3Adapter)
         storeV3.recordBatch(
             rows = listOf(rowInput(v3Row, closedCandle = c3, capturedAtMs = clock.get())),
             marketContext = null
@@ -585,32 +608,61 @@ class MlHarvestStoreTest {
         assertEquals("maxClosedEffortRatio20", s3Lines[0].split(",").last())
         assertTrue(s3Lines[1].endsWith(",,,-3,3.25"))
 
+        // Upgrade mid-day again to current schema_v4 (187 columns, appending closedDeltaPct)
+        clock.set(Instant.parse("2026-12-18T14:20:10Z").toEpochMilli())
+        val c4 = candle(
+            openTime = Instant.parse("2026-12-18T14:15:00Z").toEpochMilli(),
+            closeTime = Instant.parse("2026-12-18T14:19:59.999Z").toEpochMilli()
+        )
+        val v4Row = v3Row.copy(closedDeltaPct = -36.10)
+        val storeV4 = MlHarvestStore(storeDir, clockMs = { clock.get() })
+        storeV4.recordBatch(
+            rows = listOf(rowInput(v4Row, closedCandle = c4, capturedAtMs = clock.get())),
+            marketContext = null
+        )
+
+        val s4File = File(dayDir, "bars_5m_s4.csv")
+        assertTrue(s4File.exists())
+        assertTrue(File(dayDir, "schema_v4.json").exists())
+        assertTrue(File(dayDir, "schema_v4_s4.json").exists())
+        val s4Lines = s4File.readLines(Charsets.UTF_8)
+        assertEquals(187, s4Lines[0].split(",").size)
+        assertEquals(187, s4Lines[1].split(",").size)
+        assertEquals("closedDeltaPct", s4Lines[0].split(",").last())
+        assertTrue(s4Lines[1].endsWith(",,,-3,3.25,-36.1"))
+
         val metaText = File(dayDir, "harvest_meta.jsonl").readText(Charsets.UTF_8)
         assertTrue(metaText.contains(MlHarvestMetaEventType.SCHEMA_ROLL.name))
 
-        // Seal on UTC rollover and confirm all 3 CSVs are readable in the verified zip
+        // Seal on UTC rollover and confirm all 4 CSVs are readable in the verified zip
         clock.set(Instant.parse("2026-12-19T00:05:10Z").toEpochMilli())
-        storeV3.catchUpAndSealCompletedDays()
+        storeV4.catchUpAndSealCompletedDays()
         val zipFile = File(storeDir, "archives/perp_radar_ml_2026-12-18.zip")
         assertTrue(zipFile.exists())
         ZipFile(zipFile).use { zf ->
             val e1 = zf.getEntry("bars_5m.csv")
             val e2 = zf.getEntry("bars_5m_s2.csv")
             val e3 = zf.getEntry("bars_5m_s3.csv")
+            val e4 = zf.getEntry("bars_5m_s4.csv")
             assertNotNull(e1)
             assertNotNull(e2)
             assertNotNull(e3)
+            assertNotNull(e4)
             assertNotNull(zf.getEntry("schema_v2.json"))
             assertNotNull(zf.getEntry("schema_v3.json"))
+            assertNotNull(zf.getEntry("schema_v4.json"))
             val z1Lines = zf.getInputStream(e1).bufferedReader().readLines()
             val z2Lines = zf.getInputStream(e2).bufferedReader().readLines()
             val z3Lines = zf.getInputStream(e3).bufferedReader().readLines()
+            val z4Lines = zf.getInputStream(e4).bufferedReader().readLines()
             assertEquals(181, z1Lines.first().split(",").size)
             assertEquals(185, z2Lines.first().split(",").size)
             assertEquals(186, z3Lines.first().split(",").size)
+            assertEquals(187, z4Lines.first().split(",").size)
             assertEquals(2, z1Lines.size)
             assertEquals(2, z2Lines.size)
             assertEquals(2, z3Lines.size)
+            assertEquals(2, z4Lines.size)
         }
     }
 

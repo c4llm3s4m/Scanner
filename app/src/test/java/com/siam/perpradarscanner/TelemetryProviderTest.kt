@@ -255,14 +255,14 @@ class TelemetryProviderTest {
         val lines = csvText.trimEnd().lines()
         assertEquals(2, lines.size)
         val headers = lines[0].split(",")
-        assertEquals(30, headers.size)
+        assertEquals(33, headers.size)
         assertTrue(lines[0].startsWith("id,ruleId,ruleName,tag,symbol,timeframe,"))
         assertTrue(lines[0].contains("isResolved,entryPrice,resolvedPrice,forwardReturnPct"))
-        assertTrue(lines[0].endsWith(",expectedSide,directionalReturnPct,resolvedAtMs,exportSchemaVersion"))
+        assertTrue(lines[0].endsWith(",expectedSide,directionalReturnPct,resolvedAtMs,exportSchemaVersion,closedDeltaPct,buySharePct,sellSharePct"))
         assertTrue(lines[1].contains("EXHAUSTION_FADE"))
         assertTrue(lines[1].contains("ETHUSDT"))
         assertTrue(lines[1].contains(",true,2000,1940,-3.0000,"))
-        assertTrue(lines[1].endsWith(",DISTRIBUTION,LONG EXIT,ABSORPTION,SHORT,3.0000,$resolvedAtMs,scanner_outcomes_v2"))
+        assertTrue(lines[1].contains(",DISTRIBUTION,LONG EXIT,ABSORPTION,SHORT,3.0000,$resolvedAtMs,scanner_outcomes_v2,"))
     }
 
     @Test

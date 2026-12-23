@@ -302,11 +302,11 @@ class RuleStoreAndRecorderTest {
         val lines = csv.trim().lines()
         assertEquals(2, lines.size)
         assertTrue(lines[0].startsWith("id,ruleId,ruleName,tag,symbol,timeframe,triggeredAtMs,trackOutcomeMinutes,targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct,struct,"))
-        assertTrue(lines[0].endsWith(",confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct,resolvedAtMs,exportSchemaVersion"))
+        assertTrue(lines[0].endsWith(",confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct,resolvedAtMs,exportSchemaVersion,closedDeltaPct,buySharePct,sellSharePct"))
         assertTrue(lines[1].contains("SOLUSDT"))
         assertTrue(lines[1].contains(",100,105,5.0000,"))
         assertTrue(lines[1].contains(",84,76,78,24,86,"))
-        assertTrue(lines[1].endsWith(",EXPANSIVE BUYING,LONG,5.0000,$targetMs,scanner_outcomes_v2"))
+        assertTrue(lines[1].contains(",EXPANSIVE BUYING,LONG,5.0000,$targetMs,scanner_outcomes_v2,"))
     }
 
     @Test
@@ -388,16 +388,16 @@ class RuleStoreAndRecorderTest {
         assertEquals(7, csvLines.size)
         val ethCsvLine = csvLines.first { it.contains("ETHUSDT") }
         assertTrue(ethCsvLine.contains(",100,105.69,5.6900,"))
-        assertTrue(ethCsvLine.endsWith(",ASK ABSORPTION,SHORT,-5.6900,$targetMs,scanner_outcomes_v2"))
+        assertTrue(ethCsvLine.contains(",ASK ABSORPTION,SHORT,-5.6900,$targetMs,scanner_outcomes_v2,"))
 
         val solCsvLine = csvLines.first { it.contains("SOLUSDT") }
-        assertTrue(solCsvLine.endsWith(",EXPANSIVE BUYING,LONG,6.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2"))
+        assertTrue(solCsvLine.contains(",EXPANSIVE BUYING,LONG,6.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2,"))
 
         val avaxCsvLine = csvLines.first { it.contains("AVAXUSDT") }
-        assertTrue(avaxCsvLine.endsWith(",EXPANSIVE BUYING,LONG,8.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2"))
+        assertTrue(avaxCsvLine.contains(",EXPANSIVE BUYING,LONG,8.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2,"))
 
         val xrpCsvLine = csvLines.first { it.contains("XRPUSDT") }
-        assertTrue(xrpCsvLine.endsWith(",EXPANSIVE BUYING,,4.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2"))
+        assertTrue(xrpCsvLine.contains(",EXPANSIVE BUYING,,4.0000,${2_000_000L + 10 * 60_000L},scanner_outcomes_v2,"))
 
         // 3) Legacy / mislabeled archive repair on loadFromDisk()
         val legacyJson = """
@@ -562,10 +562,10 @@ class RuleStoreAndRecorderTest {
         assertEquals(6.0, repairedFade.effectiveReturnPct ?: 0.0, 1e-6)
 
         val legacyCsvLines = legacyRecorder.exportOutcomesCsv().trim().lines()
-        assertTrue(legacyCsvLines.first { it.contains("DOGEUSDT") }.endsWith(",THIN-ASK DRIFT,,5.0000,2800000,scanner_outcomes_v2"))
-        assertTrue(legacyCsvLines.first { it.contains("ADAUSDT") }.endsWith(",SHORT TRAP,LONG,4.0000,2800000,scanner_outcomes_v2"))
-        assertTrue(legacyCsvLines.first { it.contains("SUIUSDT") }.endsWith(",EXPANSIVE BUYING,LONG,5.0000,2800000,scanner_outcomes_v2"))
-        assertTrue(legacyCsvLines.first { it.contains("PEPEUSDT") }.endsWith(",ASK ABSORPTION,SHORT,6.0000,2800000,scanner_outcomes_v2"))
+        assertTrue(legacyCsvLines.first { it.contains("DOGEUSDT") }.endsWith(",THIN-ASK DRIFT,,5.0000,2800000,scanner_outcomes_v2,,,"))
+        assertTrue(legacyCsvLines.first { it.contains("ADAUSDT") }.endsWith(",SHORT TRAP,LONG,4.0000,2800000,scanner_outcomes_v2,,,"))
+        assertTrue(legacyCsvLines.first { it.contains("SUIUSDT") }.endsWith(",EXPANSIVE BUYING,LONG,5.0000,2800000,scanner_outcomes_v2,,,"))
+        assertTrue(legacyCsvLines.first { it.contains("PEPEUSDT") }.endsWith(",ASK ABSORPTION,SHORT,6.0000,2800000,scanner_outcomes_v2,,,"))
     }
 
     @Test
@@ -818,14 +818,15 @@ class RuleStoreAndRecorderTest {
             "struct", "tact", "inv", "crowd", "trade",
             "oiDeltaPct", "oi20bPct", "effortRatio", "volScale", "change24hPct",
             "confirmedStage", "oiRegime", "flowRegime", "expectedSide", "directionalReturnPct",
-            "resolvedAtMs", "exportSchemaVersion"
+            "resolvedAtMs", "exportSchemaVersion",
+            "closedDeltaPct", "buySharePct", "sellSharePct"
         )
         assertEquals(expectedHeaders, records[0])
         assertEquals("scanner_outcomes_v2", RuleEventRecorder.OUTCOMES_CSV_SCHEMA_VERSION)
 
         // Unresolved row was inserted second, so sits at index 1 (head)
         val unresolvedFields = records[1]
-        assertEquals(30, unresolvedFields.size)
+        assertEquals(33, unresolvedFields.size)
         // T05: Unresolved observation remains exported
         assertEquals("second_fade_rule", unresolvedFields[1])
         assertEquals("Secondary Fade Rule", unresolvedFields[2])
@@ -841,7 +842,7 @@ class RuleStoreAndRecorderTest {
 
         // Resolved row with quoted comma & quotes in ruleName sits at index 2
         val resolvedFields = records[2]
-        assertEquals(30, resolvedFields.size)
+        assertEquals(33, resolvedFields.size)
         assertEquals("quoted_fade_rule", resolvedFields[1])
         // T07: Unescaped field aligns cleanly without shifting downstream indices
         assertEquals("Fade, \"Alpha\" Rule", resolvedFields[2])
@@ -918,12 +919,15 @@ class RuleStoreAndRecorderTest {
         val recorder = RuleEventRecorder(legacyFile)
         val records = parseRfc4180Csv(recorder.exportOutcomesCsv())
         assertEquals(2, records.size)
-        assertEquals(30, records[1].size)
+        assertEquals(33, records[1].size)
         assertEquals("true", records[1][9])
         assertEquals("-3.0000", records[1][12])
         assertEquals("3.0000", records[1][27])
         assertEquals("", records[1][28])
         assertEquals("scanner_outcomes_v2", records[1][29])
+        assertEquals("", records[1][30])
+        assertEquals("", records[1][31])
+        assertEquals("", records[1][32])
     }
 
     @Test
@@ -1136,11 +1140,11 @@ class RuleStoreAndRecorderTest {
         assertEquals(2040.0, reloadedOutcome.maxObservedPrice ?: 0.0, 1e-9)
         assertEquals(3.0, reloadedOutcome.effectiveReturnPct ?: 0.0, 1e-6)
 
-        // Existing /outcomes CSV contract remains strictly 30 columns / scanner_outcomes_v2
+        // Existing /outcomes CSV contract preserves indices 0..29 + appends bounded flow columns (33 cols)
         val csvRecords = parseRfc4180Csv(reloaded.exportOutcomesCsv())
         assertEquals(2, csvRecords.size)
-        assertEquals(30, csvRecords[0].size)
-        assertEquals(30, csvRecords[1].size)
+        assertEquals(33, csvRecords[0].size)
+        assertEquals(33, csvRecords[1].size)
         assertEquals("scanner_outcomes_v2", csvRecords[1][29])
 
         // Pattern JSON export includes evaluation traces and postTriggerPoints
@@ -1268,10 +1272,10 @@ class RuleStoreAndRecorderTest {
         assertEquals("120", postRow2[colIdx.getValue("stepDeltaSec")])
         assertEquals("114", postRow2[colIdx.getValue("livePrice")])
 
-        // Bulk scanner_outcomes_v2 CSV remains strictly 30 columns and 1 outcome row
+        // Bulk scanner_outcomes_v2 CSV preserves indices 0..29 + appends bounded flow columns (33 cols)
         val bulkRows = parseRfc4180Csv(recorder.exportOutcomesCsv())
         assertEquals(2, bulkRows.size)
-        assertEquals(30, bulkRows[0].size)
+        assertEquals(33, bulkRows[0].size)
         assertEquals("scanner_outcomes_v2", bulkRows[1][29])
     }
 
@@ -1969,10 +1973,11 @@ class RuleStoreAndRecorderTest {
 
         // Existing exports remain untouched
         val outcomesV2 = parseRfc4180Csv(recorder.exportOutcomesCsv())
-        assertEquals(30, outcomesV2[0].size)
+        assertEquals(33, outcomesV2[0].size)
         assertEquals(RuleEventRecorder.OUTCOMES_CSV_SCHEMA_VERSION, outcomesV2[1][29])
         val singleV1 = parseRfc4180Csv(recorder.exportSingleOutcomeCsv(out1.id)!!)
-        assertEquals(RuleEventRecorder.SINGLE_OUTCOME_CSV_SCHEMA_VERSION, singleV1[1].last())
+        val singleSchemaIdx = singleV1[0].indexOf("exportSchemaVersion")
+        assertEquals(RuleEventRecorder.SINGLE_OUTCOME_CSV_SCHEMA_VERSION, singleV1[1][singleSchemaIdx])
 
         // 4) Memory-trimmed coverage status + legacy JSON without ruleSnapshotJson
         val trimmedFile = File(tempFolder.root, "trimmed_and_legacy.json")
@@ -2461,5 +2466,78 @@ class RuleStoreAndRecorderTest {
         assertNull(loadedPoint.effortPace)
         assertNull(loadedPoint.oiDeltaStreakScans)
         assertEquals(0.45, loadedPoint.effortRatio, 1e-9)
+    }
+
+    @Test
+    fun backfillPreTriggerPointsFromCsv_restoresOverlappingScansSafely_isIdempotent_andRejectsInvalidCsv() {
+        val eventsFile = File(tempFolder.root, "backfill_events.json")
+        val recorder = RuleEventRecorder(eventsFile)
+
+        val t0 = 1_797_608_699_017L
+        val rule = TelemetryRule(
+            id = "clean_bull_long",
+            name = "Clean Bull Long",
+            conditions = ConditionGroup(all = listOf(BooleanCondition(BooleanField.IS_CLEAN_BULL, BooleanOp.IS, true))),
+            actions = listOf(TagEventAction(tag = "CLEAN_BULL_LONG", trackOutcomeMinutes = 30))
+        )
+        val triggerRow = sampleRow(symbol = "TAKEUSDT", timeframe = "5m", livePrice = 0.06947, updatedAtMs = t0)
+        val tracked = recorder.registerOutcomeTag(
+            rule = rule,
+            action = TagEventAction(tag = "CLEAN_BULL_LONG", trackOutcomeMinutes = 30),
+            currentRow = triggerRow
+        )!!
+        // No paired recordedEvent exists -> currently TRIGGER_ONLY_FALLBACK (1 scan)
+        val before = RuleEventRecorder.resolveOutcomeTrajectory(tracked, recorder.recordedEvents.value)
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_TRIGGER_FALLBACK, before.historySource)
+        assertEquals(1, before.preTriggerPoints.size)
+
+        // CSV contains 2 overlapping earlier scans (including quoted ruleName) + 1 future scan (must be ignored)
+        // + 1 different symbol scan (must be ignored) + 1 duplicate timestamp (must dedup)
+        val csv = """
+            outcomeId,ruleId,ruleName,symbol,timeframe,timestampMs,livePrice,struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio,volScale,change24hPct,confirmedStage,oiRegime,flowRegime,warningFlags,deltaPct,closedDeltaPct,buySharePct,sellSharePct
+            other_1,probe,"Probe, @@Active@@",TAKEUSDT,5m,${t0 - 120_000L},0.06938,70,79,85,50,42,-0.6819,-1.0,1.2,1.0,5.0,ESTABLISHED BULL,LONG EXIT,THIN-ASK DRIFT,SQUEEZE_RISK|LONG_TRAP,-12.5,-10.0,43.75,56.25
+            other_1,probe,"Probe, @@Active@@",TAKEUSDT,5m,${t0 - 60_000L},0.06956,75,93,95,10,79,-0.1211,-0.5,1.4,1.0,5.2,ESTABLISHED BULL,NEUTRAL,THIN-ASK DRIFT,,8.0,6.0,54.0,46.0
+            other_dup,probe,"Dup",TAKEUSDT,5m,${t0 - 60_000L},0.09999,1,1,1,1,1,0,0,0,0,0,ROTATION,NEUTRAL,BALANCED FLOW,,,,,
+            other_future,probe,"Future",TAKEUSDT,5m,${t0 + 60_000L},0.06100,20,20,20,20,20,0,0,0,0,0,EARLY BEAR,NEUTRAL,BALANCED FLOW,,,,,
+            other_sym,probe,"Sym",BTCUSDT,5m,${t0 - 60_000L},90000.0,80,80,80,80,80,0,0,0,0,0,EARLY BULL,NEUTRAL,BALANCED FLOW,,,,,
+        """.trimIndent().replace("@@", "\"\"")
+
+        // Invalid CSV (missing required columns) throws and modifies nothing
+        var invalidErr: Throwable? = null
+        try {
+            recorder.backfillPreTriggerPointsFromCsv("foo,bar\n1,2\n".byteInputStream(Charsets.UTF_8))
+        } catch (t: IllegalArgumentException) {
+            invalidErr = t
+        }
+        assertNotNull(invalidErr)
+        assertTrue(recorder.trackedOutcomes.value.single().preTriggerPoints.isEmpty())
+
+        // First import restores exactly the 2 valid pre-trigger TAKEUSDT scans
+        val res1 = recorder.backfillPreTriggerPointsFromCsv(csv.byteInputStream(Charsets.UTF_8))
+        assertEquals(1, res1.updatedOutcomes)
+        assertEquals(2, res1.restoredScanPoints)
+        assertEquals(5, res1.parsedRows)
+
+        // Reload from disk to verify atomic persistence & backward-compatible deserialization
+        val reloaded = RuleEventRecorder(eventsFile)
+        val reloadedOut = reloaded.trackedOutcomes.value.single()
+        assertEquals(2, reloadedOut.preTriggerPoints.size)
+        assertEquals(0.06947, reloadedOut.entryPrice, 1e-9)
+        assertEquals(t0, reloadedOut.triggerFeatures.timestampMs)
+
+        val traj = RuleEventRecorder.resolveOutcomeTrajectory(reloadedOut, reloaded.recordedEvents.value)
+        assertEquals(RuleEventRecorder.HISTORY_SOURCE_CSV_BACKFILL, traj.historySource)
+        assertEquals(3, traj.preTriggerPoints.size) // t-2, t-1, t0
+        assertEquals(listOf("t-2", "t-1", "t0"), traj.steps.map { it.scanLabel })
+        assertEquals(0.06938, traj.steps[0].point.livePrice, 1e-9)
+        assertEquals(listOf("SQUEEZE_RISK", "LONG_TRAP"), traj.steps[0].point.warningFlags)
+        assertEquals(-10.0, traj.steps[0].point.closedDeltaPct!!, 1e-9)
+        assertEquals(0.06956, traj.steps[1].point.livePrice, 1e-9) // dedup kept first
+        assertEquals(t0, traj.steps[2].point.timestampMs)
+
+        // Idempotent: second import updates 0 outcomes
+        val res2 = reloaded.backfillPreTriggerPointsFromCsv(csv.byteInputStream(Charsets.UTF_8))
+        assertEquals(0, res2.updatedOutcomes)
+        assertEquals(0, res2.restoredScanPoints)
     }
 }

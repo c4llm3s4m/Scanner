@@ -47,6 +47,18 @@ object TelemetryFormat {
         }
     }
 
+    fun compactVol(value: Double): String {
+        if (!value.isFinite()) return "0.00"
+        val a = abs(value)
+        val sign = if (value < 0.0) "-" else ""
+        return when {
+            a >= 1_000_000_000.0 -> "$sign%.2fB".format(Locale.US, a / 1_000_000_000.0)
+            a >= 1_000_000.0 -> "$sign%.2fM".format(Locale.US, a / 1_000_000.0)
+            a >= 1_000.0 -> "$sign%.2fK".format(Locale.US, a / 1_000.0)
+            else -> "$sign%.2f".format(Locale.US, a)
+        }
+    }
+
     fun effort(ratio: Double): String = "%.2fx".format(Locale.US, ratio)
 
     fun timeHms(timestampMs: Long): String {

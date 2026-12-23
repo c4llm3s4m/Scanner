@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.siam.perpradarscanner.data.engine.StageHysteresisTracker
 import com.siam.perpradarscanner.data.alert.DiagnosticReportFormatter
@@ -451,14 +452,37 @@ fun SymbolDetailSheet(
                     )
                     HorizontalDivider(color = ElevatedBorder)
                     val c7 = row.card7
-                    BreakdownRow(
-                        title = "Card 7 • Wyckoff V3.5 (${c7.activeRegime} • ${c7.persistenceLabel})",
-                        formula = "Delta ${TelemetryFormat.signedPct(c7.deltaPct)} | " +
-                            "Effort ${TelemetryFormat.effort(c7.debugState.effortRatio)} | " +
-                            "FlowEff ${"%.3f".format(Locale.US, c7.debugState.flowEfficiency)} (${c7.debugState.flowEffLabel}) | " +
-                            "${c7.momentumLabel} | 20w Bull Conv ${c7.convictionBullPct}%",
-                        color = Color(c7.activeRegimeColorHex)
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        BreakdownRow(
+                            title = "Card 7 • Wyckoff V3.5 (${c7.activeRegime} • ${c7.persistenceLabel})",
+                            formula = "Delta ${TelemetryFormat.signedPct(c7.deltaPct, 1)} | " +
+                                "Effort ${TelemetryFormat.effort(c7.debugState.effortRatio)} | " +
+                                "FlowEff ${"%.3f".format(Locale.US, c7.debugState.flowEfficiency)} (${c7.debugState.flowEffLabel}) | " +
+                                "${c7.momentumLabel} | 20w Bull Conv ${c7.convictionBullPct}%",
+                            color = Color(c7.activeRegimeColorHex)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Net Delta: ${TelemetryFormat.compactVol(c7.netDelta)} (${TelemetryFormat.signedPct(c7.deltaPct, 1)})",
+                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                color = if (c7.deltaPct >= 0.0) GreenPositive else CoralNegative,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Buy: ${TelemetryFormat.compactVol(c7.debugState.buyVol)} (${"%.1f".format(Locale.US, c7.buySharePct)}%) | " +
+                                    "Sell: ${TelemetryFormat.compactVol(c7.debugState.sellVol)} (${"%.1f".format(Locale.US, c7.sellSharePct)}%)",
+                                style = MaterialTheme.typography.bodySmall.merge(TabularStyle),
+                                color = GrayText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
 
                     if (isExtraLoading) {
                         HorizontalDivider(color = ElevatedBorder)

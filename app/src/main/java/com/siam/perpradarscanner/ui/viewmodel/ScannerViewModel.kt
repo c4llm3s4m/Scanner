@@ -27,6 +27,7 @@ import com.siam.perpradarscanner.data.rule.PaperBotAccountEpoch
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
 import com.siam.perpradarscanner.data.rule.PaperBotSkipEntry
+import com.siam.perpradarscanner.data.rule.PreTriggerBackfillResult
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RuleCompileResult
 import com.siam.perpradarscanner.data.rule.RuleCompilerStatus
@@ -47,6 +48,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.InputStream
 import java.io.OutputStream
 
 data class ScannerUiState(
@@ -451,6 +453,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportBulkTrajectoriesCsvToStream(outputStream: OutputStream): BulkTrajectoryExportResult =
         runtime.exportBulkTrajectoriesCsvToStream(outputStream)
+
+    fun backfillPreTriggerPointsFromCsv(inputStream: InputStream): PreTriggerBackfillResult =
+        runtime.backfillPreTriggerPointsFromCsv(inputStream)
 
     fun exportTriggerPatternsJson(): String = runtime.exportTriggerPatternsJson()
 

@@ -20,6 +20,7 @@ enum class NumericField(override val label: String) : TelemetryField {
     OI_20B_PCT("OI 20b Δ%"),
     SMPE_RATIO("SMPE Capital Ratio"),
     DELTA_PCT("Order Flow Δ%"),
+    CLOSED_DELTA_PCT("Closed Order Flow Δ%"),
     EFFORT_RATIO("Effort Ratio"),
     VOL_SCALE("VALT Vol Scale"),
     RAW_INTENSITY("VALT Raw Intensity %"),
@@ -33,6 +34,12 @@ enum class NumericField(override val label: String) : TelemetryField {
     SR_RANGE_POS_50("S/R Range Pos (50b)"),
     SR_RANGE_POS_20("S/R Range Pos (20b)"),
     SR_DIST_TO_LOW_20_PCT("Dist to Low (20b) %"),
+    CLOSED_5M_SR_RANGE_POS_50("S/R Range Pos 50b (5m)"),
+    CLOSED_5M_SR_DIST_TO_LOW_20_PCT("Dist to Low 20b / Close % (5m)"),
+    RANGE_WIDTH_20_PCT("Range Width 20b % (5m)"),
+    RET_1_PCT("Closed 1-Bar Return % (5m)"),
+    CLOSED_5M_OI_DELTA_PCT("Closed OI Δ% (5m)"),
+    CLOSED_5M_OI_20B_PCT("Closed OI 20b Δ% (5m)"),
     PAZ_BLEND_AB("PAZ Blend A+B"),
     OI_DELTA_STREAK_SCANS("OI Δ Streak (Scans)"),
     MARK_INDEX_BASIS("Mark/Index Basis %"),
@@ -82,6 +89,7 @@ object TelemetryExtractor {
             NumericField.OI_20B_PCT -> row.card6.oiDelta20Pct
             NumericField.SMPE_RATIO -> row.card3.capitalRatio
             NumericField.DELTA_PCT -> row.card7.deltaPct
+            NumericField.CLOSED_DELTA_PCT -> row.closedDeltaPct
             NumericField.EFFORT_RATIO -> row.card7.debugState.effortRatio
             NumericField.VOL_SCALE -> row.valtState.volScaleFactor
             NumericField.RAW_INTENSITY -> row.valtState.rawIntensityYardstick
@@ -95,6 +103,12 @@ object TelemetryExtractor {
             NumericField.SR_RANGE_POS_50 -> row.srRangePos50
             NumericField.SR_RANGE_POS_20 -> row.srRangePos20
             NumericField.SR_DIST_TO_LOW_20_PCT -> row.srDistToLow20Pct
+            NumericField.CLOSED_5M_SR_RANGE_POS_50 -> row.closed5mSrRangePos50
+            NumericField.CLOSED_5M_SR_DIST_TO_LOW_20_PCT -> row.closed5mSrDistToLow20Pct
+            NumericField.RANGE_WIDTH_20_PCT -> row.rangeWidth20Pct
+            NumericField.RET_1_PCT -> row.ret1Pct
+            NumericField.CLOSED_5M_OI_DELTA_PCT -> row.closed5mOiDeltaPct
+            NumericField.CLOSED_5M_OI_20B_PCT -> row.closed5mOiDelta20Pct
             NumericField.PAZ_BLEND_AB -> row.pazBlendAb
             NumericField.OI_DELTA_STREAK_SCANS -> row.oiDeltaStreakScans.toDouble()
             NumericField.MARK_INDEX_BASIS -> row.card6.markIndexBasisPct

@@ -92,7 +92,7 @@ object OrderFlowWyckoffEngine {
                 val cSell = candle.takerSellBaseVolume
                 val cTotal = cBuy + cSell
                 val cNet = cBuy - cSell
-                val cDeltaPct = if (cTotal > 0.0) (cNet / cTotal) * 100.0 else 0.0
+                val cDeltaPct = TelemetryDerivedMetrics.boundedNetDeltaPct(cBuy, cSell)
                 val cPriceDeltaPct = if (candle.open > 0.0) ((candle.close - candle.open) / candle.open) * 100.0 else 0.0
                 val cNormPrice = abs(cPriceDeltaPct) / tfThresholds.scaleFactor
                 val cFlowEff = cNormPrice / max(abs(cDeltaPct), 1.0)
@@ -123,7 +123,9 @@ object OrderFlowWyckoffEngine {
 
         val totalVol = buyVol + sellVol
         val netDelta = buyVol - sellVol
-        val deltaPct = if (totalVol > 0.0) (netDelta / totalVol) * 100.0 else 0.0
+        val deltaPct = TelemetryDerivedMetrics.boundedNetDeltaPct(buyVol, sellVol)
+        val buySharePct = TelemetryDerivedMetrics.buySharePct(deltaPct)
+        val sellSharePct = TelemetryDerivedMetrics.sellSharePct(deltaPct)
         val priceDeltaPct = if (anchorPrice > 0.0) ((lastPrice - anchorPrice) / anchorPrice) * 100.0 else 0.0
 
         val volHist = session.getVolumeHistory()
@@ -235,6 +237,8 @@ object OrderFlowWyckoffEngine {
             activeRegimeColorHex = activeRegimeColorHex,
             netDelta = netDelta,
             deltaPct = deltaPct,
+            buySharePct = buySharePct,
+            sellSharePct = sellSharePct,
             priceDeltaPct = priceDeltaPct,
             effortVsResult = effortVsResult,
             momentumLabel = momentumLabel,

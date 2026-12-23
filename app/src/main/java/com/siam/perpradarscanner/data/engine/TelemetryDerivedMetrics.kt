@@ -1,13 +1,49 @@
 package com.siam.perpradarscanner.data.engine
 
 import com.siam.perpradarscanner.data.model.KlineCandle
+import com.siam.perpradarscanner.data.model.OpenInterestHistResponse
 import java.util.Locale
 
 object TelemetryDerivedMetrics {
 
     const val DEFAULT_MIN_ELAPSED_RATIO: Double = 0.15
     const val CLOSE_SETTLE_MARGIN_MS: Long = 2_000L
+    const val STEP_5M_MS: Long = 300_000L
+    const val STEP_5M_TOL_MS: Long = 1_000L
+    const val ASOF_OI_TOLERANCE_5M_MS: Long = 600_000L
     private const val BASELINE_WINDOW_BARS: Int = 20
+
+    fun boundedNetDeltaPct(buyVol: Double, sellVol: Double): Double {
+        if (!buyVol.isFinite() || !sellVol.isFinite()) return 0.0
+        val total = buyVol + sellVol
+        if (!total.isFinite() || total <= 0.0) return 0.0
+        val pct = ((buyVol - sellVol) / total) * 100.0
+        return if (pct.isFinite()) pct.coerceIn(-100.0, 100.0) else 0.0
+    }
+
+    fun buySharePct(netDeltaPct: Double): Double {
+        if (!netDeltaPct.isFinite()) return 50.0
+        return ((100.0 + netDeltaPct.coerceIn(-100.0, 100.0)) / 2.0).coerceIn(0.0, 100.0)
+    }
+
+    fun sellSharePct(netDeltaPct: Double): Double {
+        if (!netDeltaPct.isFinite()) return 50.0
+        return ((100.0 - netDeltaPct.coerceIn(-100.0, 100.0)) / 2.0).coerceIn(0.0, 100.0)
+    }
+
+    fun closedDeltaPct(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        if (klines.isEmpty()) return null
+        val cutoffMs = capturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+        val latestClosed = klines.lastOrNull { it.closeTime <= cutoffMs } ?: return null
+        return boundedNetDeltaPct(
+            buyVol = latestClosed.takerBuyBaseVolume,
+            sellVol = latestClosed.takerSellBaseVolume
+        )
+    }
 
     fun barElapsedRatio(
         openTimeMs: Long?,
@@ -204,6 +240,205 @@ object TelemetryDerivedMetrics {
 
         val distPct = ((close - minLow) / minLow) * 100.0
         return if (distPct.isFinite()) distPct else null
+    }
+
+    /**
+     * Strictly causal contiguous closed-5m geometry features (`closeTime <= capturedAtMs - settleMargin`,
+     * `abs(dt - 300_000L) <= 1_000L` across the required lookback window).
+     */
+    fun closed5mSrRangePos50(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        val window = trailingContiguousClosed5m(klines, capturedAtMs, requiredBars = 50, closeSettleMarginMs = closeSettleMarginMs)
+            ?: return null
+        val close = window.last().close
+        if (!close.isFinite()) return null
+
+        var minLow = Double.POSITIVE_INFINITY
+        var maxHigh = Double.NEGATIVE_INFINITY
+        for (bar in window) {
+            if (bar.low < minLow) minLow = bar.low
+            if (bar.high > maxHigh) maxHigh = bar.high
+        }
+        val denom = maxHigh - minLow
+        if (!minLow.isFinite() || !maxHigh.isFinite() || !denom.isFinite() || denom <= 0.0) return null
+
+        val value = (close - minLow) / denom
+        return if (value.isFinite()) value else null
+    }
+
+    fun closed5mSrDistToLow20Pct(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        val window = trailingContiguousClosed5m(klines, capturedAtMs, requiredBars = 20, closeSettleMarginMs = closeSettleMarginMs)
+            ?: return null
+        val close = window.last().close
+        if (!close.isFinite() || close <= 0.0) return null
+
+        var minLow = Double.POSITIVE_INFINITY
+        for (bar in window) {
+            if (bar.low < minLow) minLow = bar.low
+        }
+        if (!minLow.isFinite()) return null
+
+        val value = ((close - minLow) / close) * 100.0
+        return if (value.isFinite()) value else null
+    }
+
+    fun closed5mRangeWidth20Pct(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        val window = trailingContiguousClosed5m(klines, capturedAtMs, requiredBars = 20, closeSettleMarginMs = closeSettleMarginMs)
+            ?: return null
+        val close = window.last().close
+        if (!close.isFinite() || close <= 0.0) return null
+
+        var minLow = Double.POSITIVE_INFINITY
+        var maxHigh = Double.NEGATIVE_INFINITY
+        for (bar in window) {
+            if (bar.low < minLow) minLow = bar.low
+            if (bar.high > maxHigh) maxHigh = bar.high
+        }
+        val width = maxHigh - minLow
+        if (!minLow.isFinite() || !maxHigh.isFinite() || !width.isFinite()) return null
+
+        val value = (width / close) * 100.0
+        return if (value.isFinite()) value else null
+    }
+
+    fun closed5mRet1Pct(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS
+    ): Double? {
+        val window = trailingContiguousClosed5m(klines, capturedAtMs, requiredBars = 2, closeSettleMarginMs = closeSettleMarginMs)
+            ?: return null
+        val prevClose = window[0].close
+        val curClose = window[1].close
+        if (!prevClose.isFinite() || !curClose.isFinite() || prevClose <= 0.0) return null
+
+        val value = ((curClose / prevClose) - 1.0) * 100.0
+        return if (value.isFinite()) value else null
+    }
+
+    /**
+     * Strictly causal contiguous closed-5m OI deltas aligned backward-asof to each closed bar's
+     * `closeTime` (`timestamp <= bar.closeTime`, ignoring future OI timestamps and `<= 0` / non-finite values).
+     */
+    fun closed5mOiDeltaPct(
+        klines: List<KlineCandle>,
+        oiHist: List<OpenInterestHistResponse>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS,
+        maxAgeMs: Long = ASOF_OI_TOLERANCE_5M_MS
+    ): Double? {
+        val window = trailingContiguousClosed5m(klines, capturedAtMs, requiredBars = 2, closeSettleMarginMs = closeSettleMarginMs)
+            ?: return null
+        val sortedOi = prepareValidOiSeries(oiHist)
+        if (sortedOi.isEmpty()) return null
+        val oiCur = asofBackwardOi(sortedOi, window[1].closeTime, maxAgeMs) ?: return null
+        val oiPrev1 = asofBackwardOi(sortedOi, window[0].closeTime, maxAgeMs) ?: return null
+        if (oiPrev1 <= 0.0) return null
+        val value = ((oiCur / oiPrev1) - 1.0) * 100.0
+        return if (value.isFinite()) value else null
+    }
+
+    fun closed5mOiDelta20Pct(
+        klines: List<KlineCandle>,
+        oiHist: List<OpenInterestHistResponse>,
+        capturedAtMs: Long,
+        closeSettleMarginMs: Long = CLOSE_SETTLE_MARGIN_MS,
+        maxAgeMs: Long = ASOF_OI_TOLERANCE_5M_MS
+    ): Double? {
+        val window = trailingContiguousClosed5m(klines, capturedAtMs, requiredBars = 21, closeSettleMarginMs = closeSettleMarginMs)
+            ?: return null
+        val sortedOi = prepareValidOiSeries(oiHist)
+        if (sortedOi.isEmpty()) return null
+        val oiCur = asofBackwardOi(sortedOi, window[20].closeTime, maxAgeMs) ?: return null
+        val oiPrev20 = asofBackwardOi(sortedOi, window[0].closeTime, maxAgeMs) ?: return null
+        if (oiPrev20 <= 0.0) return null
+        val value = ((oiCur / oiPrev20) - 1.0) * 100.0
+        return if (value.isFinite()) value else null
+    }
+
+    private data class TimedOi(val timestampMs: Long, val sumOpenInterest: Double?)
+
+    private fun prepareValidOiSeries(raw: List<OpenInterestHistResponse>): List<TimedOi> {
+        if (raw.isEmpty()) return emptyList()
+        val dedup = LinkedHashMap<Long, Double?>()
+        for (item in raw) {
+            if (item.timestamp <= 0L) continue
+            val oi = item.sumOpenInterest.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
+            dedup[item.timestamp] = oi
+        }
+        if (dedup.isEmpty()) return emptyList()
+        return dedup.entries
+            .map { TimedOi(it.key, it.value) }
+            .sortedBy { it.timestampMs }
+    }
+
+    private fun asofBackwardOi(
+        sorted: List<TimedOi>,
+        targetCloseTimeMs: Long,
+        maxAgeMs: Long
+    ): Double? {
+        var lo = 0
+        var hi = sorted.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (sorted[mid].timestampMs <= targetCloseTimeMs) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        val idx = lo - 1
+        if (idx < 0) return null
+        val candidate = sorted[idx]
+        if (maxAgeMs >= 0L && (targetCloseTimeMs - candidate.timestampMs) > maxAgeMs) return null
+        return candidate.sumOpenInterest
+    }
+
+    private fun trailingContiguousClosed5m(
+        klines: List<KlineCandle>,
+        capturedAtMs: Long,
+        requiredBars: Int,
+        closeSettleMarginMs: Long
+    ): List<KlineCandle>? {
+        if (requiredBars <= 0 || klines.isEmpty()) return null
+        val cutoffMs = capturedAtMs - closeSettleMarginMs.coerceAtLeast(0L)
+        if (cutoffMs <= 0L) return null
+
+        val deduped = LinkedHashMap<Long, KlineCandle>()
+        for (k in klines) {
+            if (k.closeTime in 1L..cutoffMs) {
+                deduped[k.closeTime] = k
+            }
+        }
+        if (deduped.size < requiredBars) return null
+
+        val closed = deduped.values.sortedBy { it.closeTime }
+        val startIdx = closed.size - requiredBars
+        val window = closed.subList(startIdx, closed.size)
+        for (i in window.indices) {
+            val bar = window[i]
+            if (!bar.high.isFinite() || !bar.low.isFinite() || !bar.close.isFinite() || bar.close <= 0.0) {
+                return null
+            }
+            if (i > 0) {
+                val dt = bar.closeTime - window[i - 1].closeTime
+                if (kotlin.math.abs(dt - STEP_5M_MS) > STEP_5M_TOL_MS) {
+                    return null
+                }
+            }
+        }
+        return window
     }
 }
 

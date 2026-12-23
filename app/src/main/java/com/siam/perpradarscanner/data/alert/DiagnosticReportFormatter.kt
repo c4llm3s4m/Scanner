@@ -41,7 +41,8 @@ object DiagnosticReportFormatter {
                 "SMPE: ${c3.regimeLabel} (${"%.2f".format(Locale.US, c3.capitalRatio)}x)"
         )
         appendLine(
-            "Wyckoff: ${c7.activeRegime} | Delta ${TelemetryFormat.signedPct(c7.deltaPct)} | " +
+            "Wyckoff: ${c7.activeRegime} | Delta ${TelemetryFormat.signedPct(c7.deltaPct, 1)} " +
+                "(${"%.1f".format(Locale.US, c7.buySharePct)}%B / ${"%.1f".format(Locale.US, c7.sellSharePct)}%S) | " +
                 "Effort ${TelemetryFormat.effort(c7.debugState.effortRatio)} | ${c7.persistenceLabel}"
         )
         appendLine(

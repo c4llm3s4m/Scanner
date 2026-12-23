@@ -12,12 +12,16 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.decodeFromStream
 import kotlinx.serialization.json.encodeToStream
 import java.io.BufferedOutputStream
+import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.OutputStream
 import java.io.OutputStreamWriter
+import java.io.Reader
 import java.io.Writer
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -97,7 +101,10 @@ data class RecordedScanPoint(
     val closedEffortRatio: Double? = null,
     val barElapsedRatio: Double? = null,
     val effortPace: Double? = null,
-    val oiDeltaStreakScans: Int? = null
+    val oiDeltaStreakScans: Int? = null,
+    val closedDeltaPct: Double? = null,
+    val buySharePct: Double? = null,
+    val sellSharePct: Double? = null
 ) {
     companion object {
         fun fromRow(row: ScannerRowState): RecordedScanPoint = RecordedScanPoint(
@@ -174,7 +181,10 @@ data class RecordedScanPoint(
             closedEffortRatio = row.closedEffortRatio?.takeIf { it.isFinite() },
             barElapsedRatio = row.barElapsedRatio?.takeIf { it.isFinite() },
             effortPace = row.effortPace?.takeIf { it.isFinite() },
-            oiDeltaStreakScans = row.oiDeltaStreakScans
+            oiDeltaStreakScans = row.oiDeltaStreakScans,
+            closedDeltaPct = row.closedDeltaPct?.takeIf { it.isFinite() },
+            buySharePct = row.card7.buySharePct.takeIf { it.isFinite() },
+            sellSharePct = row.card7.sellSharePct.takeIf { it.isFinite() }
         )
     }
 }
@@ -232,7 +242,8 @@ data class TrackedOutcomeEvent(
     val maeAtMs: Long? = null,
     val ruleSnapshotJson: String? = null,
     val maxPostTriggerScans: Int? = null,
-    val postHistoryTrimmed: Boolean = false
+    val postHistoryTrimmed: Boolean = false,
+    val preTriggerPoints: List<RecordedScanPoint> = emptyList()
 ) {
     val effectiveReturnPct: Double?
         get() = forwardReturnPct?.let {
@@ -280,6 +291,12 @@ data class OutcomeTrajectory(
 data class BulkTrajectoryExportResult(
     val outcomeCount: Int,
     val rowCount: Int
+)
+
+data class PreTriggerBackfillResult(
+    val updatedOutcomes: Int,
+    val restoredScanPoints: Int,
+    val parsedRows: Int
 )
 
 @Serializable
@@ -850,6 +867,228 @@ class RuleEventRecorder(
         return result
     }
 
+    /**
+     * Safely restores missing pre-trigger scan points onto existing [TrackedOutcomeEvent]s
+     * from an exported PerpRadar trajectories CSV without modifying `recordedEvents`,
+     * `triggerFeatures` (`t0`), `postTriggerPoints`, or outcome returns.
+     *
+     * Idempotent: skips any outcome that already has `preTriggerPoints` or a paired
+     * `RecordedRuleEvent` with pre-trigger history. Persists atomically only if updated.
+     */
+    fun backfillPreTriggerPointsFromCsv(
+        inputStream: InputStream,
+        windowMs: Long = SPARSE_PRE_BACKFILL_WINDOW_MS,
+        maxPrePointsPerOutcome: Int = MAX_PRE_TRIGGER_SCANS
+    ): PreTriggerBackfillResult {
+        val safeMaxPre = maxPrePointsPerOutcome.coerceIn(1, MAX_PRE_TRIGGER_SCANS)
+        val safeWindowMs = windowMs.coerceAtLeast(60_000L)
+
+        val candidates: List<TrackedOutcomeEvent>
+        val eventsSnapshot: List<RecordedRuleEvent>
+        synchronized(lock) {
+            if (readOnly) {
+                return PreTriggerBackfillResult(updatedOutcomes = 0, restoredScanPoints = 0, parsedRows = 0)
+            }
+            eventsSnapshot = _recordedEvents.value
+            candidates = _trackedOutcomes.value.filter { out ->
+                if (out.preTriggerPoints.isNotEmpty()) return@filter false
+                val traj = resolveOutcomeTrajectory(out, eventsSnapshot)
+                traj.preTriggerPoints.size <= 1
+            }
+        }
+        if (candidates.isEmpty()) {
+            return PreTriggerBackfillResult(updatedOutcomes = 0, restoredScanPoints = 0, parsedRows = 0)
+        }
+
+        // Only retain CSV scan points matching (symbol, timeframe) windows we actually need
+        val windowsByKey = HashMap<Pair<String, String>, MutableList<LongRange>>()
+        for (out in candidates) {
+            val key = out.symbol.trim().uppercase(Locale.US) to out.timeframe.trim().lowercase(Locale.US)
+            val start = (out.triggeredAtMs - safeWindowMs).coerceAtLeast(0L)
+            val end = out.triggeredAtMs - 1L
+            if (end >= start) {
+                windowsByKey.getOrPut(key) { ArrayList(2) }.add(start..end)
+            }
+        }
+
+        val pointsByKeyAndTs = HashMap<Pair<String, String>, LinkedHashMap<Long, RecordedScanPoint>>()
+        var parsedRows = 0
+
+        BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8), STREAM_BUFFER_BYTES).use { reader ->
+            val headerFields = readNextRfc4180Record(reader)
+                ?: throw IllegalArgumentException("Selected CSV file is empty.")
+            val colIdx = headerFields.withIndex().associate { (idx, name) -> name.trim() to idx }
+            val required = listOf("symbol", "timeframe", "timestampMs", "livePrice", "confirmedStage")
+            val missing = required.filter { it !in colIdx }
+            if (missing.isNotEmpty()) {
+                throw IllegalArgumentException(
+                    "Invalid trajectories CSV — missing required columns: ${missing.joinToString(", ")}"
+                )
+            }
+
+            fun strAt(row: List<String>, col: String): String =
+                colIdx[col]?.let { row.getOrNull(it) } ?: ""
+
+            fun dblAt(row: List<String>, col: String, default: Double = 0.0): Double =
+                strAt(row, col).toDoubleOrNull()?.takeIf { it.isFinite() } ?: default
+
+            fun dblOrNullAt(row: List<String>, col: String): Double? =
+                strAt(row, col).takeIf { it.isNotBlank() }?.toDoubleOrNull()?.takeIf { it.isFinite() }
+
+            fun intAt(row: List<String>, col: String, default: Int = 0): Int =
+                strAt(row, col).toIntOrNull() ?: default
+
+            fun intOrNullAt(row: List<String>, col: String): Int? =
+                strAt(row, col).takeIf { it.isNotBlank() }?.toIntOrNull()
+
+            fun boolAt(row: List<String>, col: String): Boolean =
+                strAt(row, col).equals("true", ignoreCase = true)
+
+            while (true) {
+                val fields = readNextRfc4180Record(reader) ?: break
+                if (fields.size < required.size) continue
+                parsedRows++
+
+                val sym = strAt(fields, "symbol").trim().uppercase(Locale.US)
+                val tf = strAt(fields, "timeframe").trim().lowercase(Locale.US)
+                val key = sym to tf
+                val ranges = windowsByKey[key] ?: continue
+
+                val ts = strAt(fields, "timestampMs").toLongOrNull() ?: continue
+                if (ranges.none { ts in it }) continue
+                val livePrice = dblOrNullAt(fields, "livePrice") ?: continue
+                if (livePrice <= 0.0) continue
+
+                val bucket = pointsByKeyAndTs.getOrPut(key) { LinkedHashMap() }
+                if (ts in bucket) continue
+
+                val warningRaw = strAt(fields, "warningFlags")
+                val warnings = if (warningRaw.isBlank()) {
+                    emptyList()
+                } else {
+                    warningRaw.split("|").map { it.trim() }.filter { it.isNotEmpty() }
+                }
+
+                bucket[ts] = RecordedScanPoint(
+                    timestampMs = ts,
+                    livePrice = livePrice,
+                    struct = intAt(fields, "struct"),
+                    tact = intAt(fields, "tact"),
+                    inv = intAt(fields, "inv"),
+                    crowd = intAt(fields, "crowd"),
+                    trade = intAt(fields, "trade"),
+                    oiDeltaPct = dblAt(fields, "oiDeltaPct"),
+                    oi20bPct = dblAt(fields, "oi20bPct"),
+                    effortRatio = dblAt(fields, "effortRatio"),
+                    volScale = dblAt(fields, "volScale"),
+                    change24hPct = dblAt(fields, "change24hPct"),
+                    confirmedStage = strAt(fields, "confirmedStage"),
+                    oiRegime = strAt(fields, "oiRegime"),
+                    flowRegime = strAt(fields, "flowRegime"),
+                    bearSubStage = strAt(fields, "bearSubStage"),
+                    pendingStage = strAt(fields, "pendingStage").takeIf { it.isNotBlank() },
+                    pendingCount = intAt(fields, "pendingCount"),
+                    warningFlags = warnings,
+                    isChoppy = boolAt(fields, "isChoppy"),
+                    isDeadMarket = boolAt(fields, "isDeadMarket"),
+                    isHighIntensity = boolAt(fields, "isHighIntensity"),
+                    isCleanBull = boolAt(fields, "isCleanBull"),
+                    isCleanBear = boolAt(fields, "isCleanBear"),
+                    isAPlusLong = boolAt(fields, "isAPlusLong"),
+                    isAPlusShort = boolAt(fields, "isAPlusShort"),
+                    isNearEarlyBull = boolAt(fields, "isNearEarlyBull"),
+                    isLeveragedStandoff = boolAt(fields, "isLeveragedStandoff"),
+                    smpeRatio = dblAt(fields, "smpeRatio", default = 1.0),
+                    smpeRegime = strAt(fields, "smpeRegime"),
+                    smpeDominance = strAt(fields, "smpeDominance"),
+                    longAccountPct = dblAt(fields, "longAccountPct", default = 0.5),
+                    shortAccountPct = dblAt(fields, "shortAccountPct", default = 0.5),
+                    longCapitalDeltaPct = dblAt(fields, "longCapitalDeltaPct"),
+                    shortCapitalDeltaPct = dblAt(fields, "shortCapitalDeltaPct"),
+                    deltaPct = dblAt(fields, "deltaPct"),
+                    priceDeltaPct = dblAt(fields, "priceDeltaPct"),
+                    priceDelta20Pct = dblAt(fields, "priceDelta20Pct"),
+                    oiRegime20 = strAt(fields, "oiRegime20"),
+                    oiPercentile50 = dblAt(fields, "oiPercentile50", default = 50.0),
+                    fundingRatePct = dblAt(fields, "fundingRatePct"),
+                    markIndexBasisPct = dblAt(fields, "markIndexBasisPct"),
+                    leverageScore = intAt(fields, "leverageScore"),
+                    globalLsRatio = dblAt(fields, "globalLsRatio", default = 1.0),
+                    crowdingSide = strAt(fields, "crowdingSide"),
+                    flowEfficiency = dblAt(fields, "flowEfficiency"),
+                    directionalEfficiency = dblAt(fields, "directionalEfficiency"),
+                    effSlope = dblAt(fields, "effSlope"),
+                    volSlope = dblAt(fields, "volSlope"),
+                    persistenceCount = intAt(fields, "persistenceCount", default = 1),
+                    currentRegimeAgeBars = intAt(fields, "currentRegimeAgeBars", default = 1),
+                    convictionBullPct = intAt(fields, "convictionBullPct", default = 50),
+                    consensusState = strAt(fields, "consensusState"),
+                    intentState = strAt(fields, "intentState"),
+                    invVsFlowBias = strAt(fields, "invVsFlowBias"),
+                    tradeabilityTier = strAt(fields, "tradeabilityTier"),
+                    totalConfidence = intAt(fields, "totalConfidence"),
+                    rawStruct = intAt(fields, "rawStruct", default = 50),
+                    rawTact = intAt(fields, "rawTact", default = 50),
+                    flowScore = intAt(fields, "flowScore", default = 50),
+                    rawIntensityYardstick = dblAt(fields, "rawIntensityYardstick"),
+                    latestRawMovePct = dblAt(fields, "latestRawMovePct"),
+                    intensityRatio = dblAt(fields, "intensityRatio"),
+                    quoteVolume24h = dblAt(fields, "quoteVolume24h"),
+                    activeCandleOpen = dblAt(fields, "activeCandleOpen"),
+                    exitClassification = strAt(fields, "exitClassification"),
+                    closedEffortRatio = dblOrNullAt(fields, "closedEffortRatio"),
+                    barElapsedRatio = dblOrNullAt(fields, "barElapsedRatio"),
+                    effortPace = dblOrNullAt(fields, "effortPace"),
+                    oiDeltaStreakScans = intOrNullAt(fields, "oiDeltaStreakScans"),
+                    closedDeltaPct = dblOrNullAt(fields, "closedDeltaPct"),
+                    buySharePct = dblOrNullAt(fields, "buySharePct"),
+                    sellSharePct = dblOrNullAt(fields, "sellSharePct")
+                )
+            }
+        }
+
+        if (pointsByKeyAndTs.isEmpty()) {
+            return PreTriggerBackfillResult(updatedOutcomes = 0, restoredScanPoints = 0, parsedRows = parsedRows)
+        }
+
+        var updatedCount = 0
+        var restoredPoints = 0
+        var snapshotToPersist: PersistSnapshot? = null
+        synchronized(lock) {
+            val currentOutcomes = _trackedOutcomes.value
+            val currentEvents = _recordedEvents.value
+            val updatedList = currentOutcomes.map { out ->
+                if (out.preTriggerPoints.isNotEmpty()) return@map out
+                val existingTraj = resolveOutcomeTrajectory(out, currentEvents)
+                if (existingTraj.preTriggerPoints.size > 1) return@map out
+
+                val key = out.symbol.trim().uppercase(Locale.US) to out.timeframe.trim().lowercase(Locale.US)
+                val bucket = pointsByKeyAndTs[key] ?: return@map out
+                val start = (out.triggeredAtMs - safeWindowMs).coerceAtLeast(0L)
+                val matched = bucket.values
+                    .filter { it.timestampMs in start until out.triggeredAtMs }
+                    .sortedBy { it.timestampMs }
+                    .takeLast(safeMaxPre)
+                if (matched.isEmpty()) return@map out
+
+                updatedCount++
+                restoredPoints += matched.size
+                out.copy(preTriggerPoints = matched)
+            }
+            if (updatedCount > 0) {
+                _trackedOutcomes.value = updatedList
+                snapshotToPersist = captureSnapshotLocked()
+            }
+        }
+        snapshotToPersist?.let { persistSnapshot(it) }
+
+        return PreTriggerBackfillResult(
+            updatedOutcomes = updatedCount,
+            restoredScanPoints = restoredPoints,
+            parsedRows = parsedRows
+        )
+    }
+
     fun exportTriggerPatternsJson(): String = synchronized(lock) {
         RuleJson.json.encodeToString(
             RuleEventsArchive(
@@ -1079,6 +1318,7 @@ class RuleEventRecorder(
         const val SINGLE_OUTCOME_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v1"
         const val BULK_TRAJECTORY_CSV_SCHEMA_VERSION = "scanner_outcome_trajectory_v2"
         const val HISTORY_SOURCE_RECORDED_EVENT = "RECORDED_EVENT"
+        const val HISTORY_SOURCE_CSV_BACKFILL = "CSV_BACKFILL"
         const val HISTORY_SOURCE_TRIGGER_FALLBACK = "TRIGGER_ONLY_FALLBACK"
         private const val EVENT_MATCH_TOLERANCE_MS = 2_000L
         private const val SPARSE_PRE_BACKFILL_WINDOW_MS = 30 * 60_000L
@@ -1185,7 +1425,7 @@ class RuleEventRecorder(
                     "targetAtMs,isResolved,entryPrice,resolvedPrice,forwardReturnPct," +
                     "struct,tact,inv,crowd,trade,oiDeltaPct,oi20bPct,effortRatio," +
                     "volScale,change24hPct,confirmedStage,oiRegime,flowRegime,expectedSide,directionalReturnPct," +
-                    "resolvedAtMs,exportSchemaVersion"
+                    "resolvedAtMs,exportSchemaVersion,closedDeltaPct,buySharePct,sellSharePct"
             )
             for (item in outcomes) {
                 val f = item.triggerFeatures
@@ -1219,7 +1459,10 @@ class RuleEventRecorder(
                 sb.append(csvCell(item.expectedSide ?: "")).append(',')
                 sb.append(item.effectiveReturnPct?.let { "%.4f".format(Locale.US, it) } ?: "").append(',')
                 sb.append(item.resolvedAtMs?.toString() ?: "").append(',')
-                sb.append(OUTCOMES_CSV_SCHEMA_VERSION)
+                sb.append(OUTCOMES_CSV_SCHEMA_VERSION).append(',')
+                sb.append(formatFixed4(f.closedDeltaPct)).append(',')
+                sb.append(formatFixed4(f.buySharePct)).append(',')
+                sb.append(formatFixed4(f.sellSharePct))
                 sb.appendLine()
             }
             return sb.toString()
@@ -1332,11 +1575,31 @@ class RuleEventRecorder(
             }
 
             val hasRecordedPre = matchedEvent != null && enrichedPre.isNotEmpty()
-            val prePoints = if (hasRecordedPre) enrichedPre else listOf(outcome.triggerFeatures)
-            val historySource = if (hasRecordedPre) {
-                HISTORY_SOURCE_RECORDED_EVENT
+            val validBackfillPre = if (outcome.preTriggerPoints.isNotEmpty()) {
+                outcome.preTriggerPoints
+                    .filter { it.timestampMs < outcome.triggerFeatures.timestampMs }
+                    .distinctBy { it.timestampMs }
+                    .sortedBy { it.timestampMs }
             } else {
-                HISTORY_SOURCE_TRIGGER_FALLBACK
+                emptyList()
+            }
+            val useCsvBackfill = validBackfillPre.isNotEmpty() && (!hasRecordedPre || enrichedPre.size <= 1)
+
+            val prePoints: List<RecordedScanPoint>
+            val historySource: String
+            when {
+                useCsvBackfill -> {
+                    prePoints = validBackfillPre + outcome.triggerFeatures
+                    historySource = HISTORY_SOURCE_CSV_BACKFILL
+                }
+                hasRecordedPre -> {
+                    prePoints = enrichedPre
+                    historySource = HISTORY_SOURCE_RECORDED_EVENT
+                }
+                else -> {
+                    prePoints = listOf(outcome.triggerFeatures)
+                    historySource = HISTORY_SOURCE_TRIGGER_FALLBACK
+                }
             }
 
             val t0Ts = prePoints.last().timestampMs
@@ -1438,7 +1701,7 @@ class RuleEventRecorder(
                     "mktMedianTradeability,mktMedianCrowding,mktMedianVolScale,mktMedianChange24hPct," +
                     "mktBtcLivePrice,mktBtcConfirmedStage,mktBtcFlowRegime,mktBtcOiRegime," +
                     "mktBtcChange24hPct,mktBtcFundingRatePct," +
-                    "ruleSnapshotJson,exportSchemaVersion"
+                    "ruleSnapshotJson,exportSchemaVersion,closedDeltaPct,buySharePct,sellSharePct"
             )
             for (idx in trajectory.steps.indices) {
                 val step = trajectory.steps[idx]
@@ -1584,7 +1847,10 @@ class RuleEventRecorder(
                 sb.append(formatFixed4(mkt?.btcChange24hPct)).append(',')
                 sb.append(formatFixed4(mkt?.btcFundingRatePct)).append(',')
                 sb.append(csvCell(outcome.ruleSnapshotJson ?: "")).append(',')
-                sb.append(SINGLE_OUTCOME_CSV_SCHEMA_VERSION)
+                sb.append(SINGLE_OUTCOME_CSV_SCHEMA_VERSION).append(',')
+                sb.append(formatFixed4(p.closedDeltaPct)).append(',')
+                sb.append(formatFixed4(p.buySharePct)).append(',')
+                sb.append(formatFixed4(p.sellSharePct))
                 sb.appendLine()
             }
             return sb.toString()
@@ -1687,7 +1953,7 @@ class RuleEventRecorder(
                     "mktMedianTradeability,mktMedianCrowding,mktMedianVolScale,mktMedianChange24hPct," +
                     "mktBtcLivePrice,mktBtcConfirmedStage,mktBtcFlowRegime,mktBtcOiRegime," +
                     "mktBtcChange24hPct,mktBtcFundingRatePct," +
-                    "ruleSnapshotJson,exportSchemaVersion\n"
+                    "ruleSnapshotJson,exportSchemaVersion,closedDeltaPct,buySharePct,sellSharePct\n"
             )
 
             val eventsByKey = HashMap<Triple<String, String, String>, MutableList<RecordedRuleEvent>>(recordedEvents.size)
@@ -1925,7 +2191,10 @@ class RuleEventRecorder(
                         repeat(BULK_TRIGGER_ONLY_TAIL_COLS) { sb.append(',') }
                     }
 
-                    sb.append(BULK_TRAJECTORY_CSV_SCHEMA_VERSION).append('\n')
+                    sb.append(BULK_TRAJECTORY_CSV_SCHEMA_VERSION).append(',')
+                    sb.append(formatFixed4(p.closedDeltaPct)).append(',')
+                    sb.append(formatFixed4(p.buySharePct)).append(',')
+                    sb.append(formatFixed4(p.sellSharePct)).append('\n')
                     writer.append(sb)
                     totalRows++
                 }
@@ -1943,6 +2212,60 @@ class RuleEventRecorder(
                 "\"${raw.replace("\"", "\"\"")}\""
             } else {
                 raw
+            }
+        }
+
+        private fun readNextRfc4180Record(reader: Reader): List<String>? {
+            val fields = ArrayList<String>(64)
+            val sb = StringBuilder(64)
+            var inQuotes = false
+            var sawAnyChar = false
+
+            while (true) {
+                val chInt = reader.read()
+                if (chInt == -1) {
+                    if (!sawAnyChar && fields.isEmpty() && sb.isEmpty()) return null
+                    fields.add(sb.toString())
+                    return fields
+                }
+                val ch = chInt.toChar()
+                sawAnyChar = true
+                if (inQuotes) {
+                    if (ch == '"') {
+                        reader.mark(1)
+                        val next = reader.read()
+                        if (next == '"'.code) {
+                            sb.append('"')
+                        } else {
+                            inQuotes = false
+                            if (next != -1) reader.reset()
+                        }
+                    } else {
+                        sb.append(ch)
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inQuotes = true
+                        ',' -> {
+                            fields.add(sb.toString())
+                            sb.setLength(0)
+                        }
+                        '\r' -> {
+                            reader.mark(1)
+                            val next = reader.read()
+                            if (next != '\n'.code && next != -1) {
+                                reader.reset()
+                            }
+                            fields.add(sb.toString())
+                            return fields
+                        }
+                        '\n' -> {
+                            fields.add(sb.toString())
+                            return fields
+                        }
+                        else -> sb.append(ch)
+                    }
+                }
             }
         }
 

@@ -49,6 +49,7 @@ import com.siam.perpradarscanner.data.rule.PaperBotAction
 import com.siam.perpradarscanner.data.rule.PaperBotEngine
 import com.siam.perpradarscanner.data.rule.PaperBotPosition
 import com.siam.perpradarscanner.data.rule.PaperBotSkipEntry
+import com.siam.perpradarscanner.data.rule.PreTriggerBackfillResult
 import com.siam.perpradarscanner.data.rule.RecordEventAction
 import com.siam.perpradarscanner.data.rule.RecordedRuleEvent
 import com.siam.perpradarscanner.data.rule.RuleEvaluationTrace
@@ -78,6 +79,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.InputStream
 import java.io.OutputStream
 import java.time.Instant
 import java.time.ZoneOffset
@@ -1365,6 +1367,11 @@ class ScannerRuntime(private val application: Application) {
             capturedAtMs = nowMs,
             closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
         )
+        val closedDeltaVal = TelemetryDerivedMetrics.closedDeltaPct(
+            klines = session.klines,
+            capturedAtMs = nowMs,
+            closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+        )
         val maxClosedEffort20Val = TelemetryDerivedMetrics.maxClosedEffortRatio20(
             klines = session.klines,
             capturedAtMs = nowMs,
@@ -1386,6 +1393,63 @@ class ScannerRuntime(private val application: Application) {
             capturedAtMs = nowMs,
             closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
         )
+        val is5m = timeframe.equals("5m", ignoreCase = true)
+        val closed5mSrRangePos50Val = if (is5m) {
+            TelemetryDerivedMetrics.closed5mSrRangePos50(
+                klines = bundle.klines,
+                capturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+        } else {
+            null
+        }
+        val closed5mSrDistToLow20PctVal = if (is5m) {
+            TelemetryDerivedMetrics.closed5mSrDistToLow20Pct(
+                klines = bundle.klines,
+                capturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+        } else {
+            null
+        }
+        val rangeWidth20PctVal = if (is5m) {
+            TelemetryDerivedMetrics.closed5mRangeWidth20Pct(
+                klines = bundle.klines,
+                capturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+        } else {
+            null
+        }
+        val ret1PctVal = if (is5m) {
+            TelemetryDerivedMetrics.closed5mRet1Pct(
+                klines = bundle.klines,
+                capturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+        } else {
+            null
+        }
+        val closed5mOiDeltaPctVal = if (is5m) {
+            TelemetryDerivedMetrics.closed5mOiDeltaPct(
+                klines = bundle.klines,
+                oiHist = bundle.openInterestHist,
+                capturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+        } else {
+            null
+        }
+        val closed5mOiDelta20PctVal = if (is5m) {
+            TelemetryDerivedMetrics.closed5mOiDelta20Pct(
+                klines = bundle.klines,
+                oiHist = bundle.openInterestHist,
+                capturedAtMs = nowMs,
+                closeSettleMarginMs = TelemetryDerivedMetrics.CLOSE_SETTLE_MARGIN_MS
+            )
+        } else {
+            null
+        }
         val pazBlendAbVal = blendAbModel?.evaluateLive(
             timeframe = timeframe,
             klines = bundle.klines,
@@ -1408,6 +1472,13 @@ class ScannerRuntime(private val application: Application) {
             srRangePos50 = srRangePos50Val,
             srRangePos20 = srRangePos20Val,
             srDistToLow20Pct = srDistToLow20PctVal,
+            closed5mSrRangePos50 = closed5mSrRangePos50Val,
+            closed5mSrDistToLow20Pct = closed5mSrDistToLow20PctVal,
+            rangeWidth20Pct = rangeWidth20PctVal,
+            ret1Pct = ret1PctVal,
+            closed5mOiDeltaPct = closed5mOiDeltaPctVal,
+            closed5mOiDelta20Pct = closed5mOiDelta20PctVal,
+            closedDeltaPct = closedDeltaVal,
             pazBlendAb = pazBlendAbVal,
             oiDeltaStreakScans = oiStreak,
             symbolCapturedAtMs = nowMs
@@ -1472,6 +1543,9 @@ class ScannerRuntime(private val application: Application) {
 
     fun exportBulkTrajectoriesCsvToStream(outputStream: OutputStream): BulkTrajectoryExportResult =
         ruleEventRecorder.streamBulkTrajectoriesCsv(outputStream)
+
+    fun backfillPreTriggerPointsFromCsv(inputStream: InputStream): PreTriggerBackfillResult =
+        ruleEventRecorder.backfillPreTriggerPointsFromCsv(inputStream)
 
     fun exportTriggerPatternsJson(): String = ruleEventRecorder.exportTriggerPatternsJson()
 
@@ -1658,6 +1732,7 @@ class ScannerRuntime(private val application: Application) {
                         action = RecordEventAction(
                             tag = autoTag,
                             includeHistoryScans = TelemetryHistoryBuffer.MAX_HISTORY_SCANS,
+                            preTriggerScans = (TelemetryHistoryBuffer.MAX_HISTORY_SCANS - 1).coerceAtLeast(0),
                             postTriggerScans = pairedTagPostScans
                         ),
                         historySnapshots = history,
