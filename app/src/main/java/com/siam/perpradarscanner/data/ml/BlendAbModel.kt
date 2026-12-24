@@ -568,7 +568,8 @@ class BlendAbModel private constructor(
             }
 
             val topLongSeries = prepareTimedSeries(topTraderPosition) { p ->
-                if (p.timestamp > 0L) p.timestamp to p.longAccount?.toDoubleOrNull()?.takeIf { it.isFinite() } else null
+                val rawLong = p.longAccount ?: p.longPosition
+                if (p.timestamp > 0L) p.timestamp to rawLong?.toDoubleOrNull()?.takeIf { it.isFinite() } else null
             }
             val laCur = asofBackward(topLongSeries, seg[n - 1].closeTime, ASOF_TOLERANCE_5M_MS)
             val laPrev6 = asofBackward(topLongSeries, seg[n - 7].closeTime, ASOF_TOLERANCE_5M_MS)

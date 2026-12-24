@@ -354,6 +354,66 @@ class BlendAbModelTest {
     }
 
     @Test
+    fun evaluateLive_supportsBinanceLongPositionFieldAndRejectsBothMissing() {
+        val model = loadModelAsset()
+        val klines55 = buildSynthetic5mKlines(count = 55)
+        val capturedAtMs = klines55[53].closeTime + 5_000L
+
+        val oiHist = klines55.mapIndexed { idx, k ->
+            OpenInterestHistResponse(
+                symbol = "BTCUSDT",
+                sumOpenInterest = (1_000.0 + idx * 10.0).toString(),
+                timestamp = k.openTime
+            )
+        }
+        val globalLs = klines55.mapIndexed { idx, k ->
+            GlobalLongShortRatioResponse(
+                symbol = "BTCUSDT",
+                longShortRatio = (1.0 + idx * 0.01).toString(),
+                timestamp = k.openTime
+            )
+        }
+        // Real Binance /futures/data/topLongShortPositionRatio returns longPosition/shortPosition (longAccount == null)
+        val topPosBinance = klines55.mapIndexed { idx, k ->
+            TopTraderLongShortRatioResponse(
+                symbol = "BTCUSDT",
+                longShortRatio = "1.2",
+                longAccount = null,
+                longPosition = (0.50 + idx * 0.001).toString(),
+                shortPosition = (0.50 - idx * 0.001).toString(),
+                timestamp = k.openTime
+            )
+        }
+        val topPosLegacyAccount = klines55.mapIndexed { idx, k ->
+            TopTraderLongShortRatioResponse(
+                symbol = "BTCUSDT",
+                longShortRatio = "1.2",
+                longAccount = (0.50 + idx * 0.001).toString(),
+                longPosition = null,
+                timestamp = k.openTime
+            )
+        }
+        val topPosMissingBoth = klines55.map { k ->
+            TopTraderLongShortRatioResponse(
+                symbol = "BTCUSDT",
+                longShortRatio = "1.2",
+                longAccount = null,
+                longPosition = null,
+                timestamp = k.openTime
+            )
+        }
+
+        val scoreFromPosition = model.evaluateLive("5m", klines55, oiHist, topPosBinance, globalLs, capturedAtMs)
+        val scoreFromAccount = model.evaluateLive("5m", klines55, oiHist, topPosLegacyAccount, globalLs, capturedAtMs)
+        assertNotNull(scoreFromPosition)
+        assertNotNull(scoreFromAccount)
+        assertEquals(scoreFromAccount!!, scoreFromPosition!!, 1e-12)
+
+        // When both longAccount and longPosition are null, keep missing (never silently coerce to 0.5)
+        assertNull(model.evaluateLive("5m", klines55, oiHist, topPosMissingBoth, globalLs, capturedAtMs))
+    }
+
+    @Test
     fun ruleJsonAndEvaluator_supportPazBlendAbWithNullSafety() {
         val rulesJson = """
             [
